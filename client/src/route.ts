@@ -1,13 +1,16 @@
 // Hash routes (#/…) <-> the view on screen. Pure: the space list is passed in.
 import { isSpTab, type SpTab } from './spaces.ts';
 import { isModuleView, type ModuleView } from './modules.ts';
+import { isPfTab, type PfTab } from './platformview.ts';
 
 export type View = { kind: 'now' } | { kind: 'space'; id: string } | { kind: 'lounge'; id: string } | { kind: 'overview'; id: string } | { kind: 'later'; id: string } | { kind: 'closed'; id: string }
   | { kind: 'settings'; id: string; tab?: SpTab } | { kind: 'metrics'; id: string } | { kind: 'memory'; id: string } | { kind: 'radar'; id: string } | { kind: 'applets'; id: string; pin?: string } | { kind: 'exchanges'; id: string } | { kind: 'lineage'; id: string } | { kind: 'workflow'; id: string } | { kind: 'newspace' }
+  | { kind: 'platform'; tab?: PfTab; item?: string } // global admins (client/src/platformview.ts): `#/platform[/accounts|/spaces[/<id>]]`, item = an account's or a space's sheet
   | { kind: ModuleView; id: string }; // a module in its own files (client/src/modules.ts): `#/<space>/<module>`
 
 export function routeOf(v: View, sel: string | null): string {
   if (v.kind === 'newspace') return '#/new-space';
+  if (v.kind === 'platform') return `#/platform${v.tab && v.tab !== 'requests' ? `/${v.tab}${v.item ? `/${encodeURIComponent(v.item)}` : ''}` : ''}`;
   const base = v.kind === 'now' ? '#/now' : `#/${encodeURIComponent(v.id)}${v.kind === 'lounge' ? '/lounge' : v.kind === 'overview' ? '/overview' : v.kind === 'later' ? '/later' : v.kind === 'closed' ? '/closed' : v.kind === 'settings' ? `/settings${v.tab && v.tab !== 'general' ? `/${v.tab}` : ''}` : v.kind === 'metrics' ? '/metrics' : v.kind === 'memory' ? '/memory' : v.kind === 'radar' ? '/radar' : v.kind === 'applets' ? `/applets${v.pin ? `/${encodeURIComponent(v.pin)}` : ''}` : v.kind === 'exchanges' ? '/exchanges' : v.kind === 'lineage' ? '/lineage' : v.kind === 'workflow' ? '/workflow' : isModuleView(v.kind) ? `/${v.kind}` : ''}`;
   return sel && sel !== 'new' ? `${base}/${encodeURIComponent(sel)}` : base;
 }
@@ -17,6 +20,7 @@ export function parseRoute(hash: string, spaces: string[] | null): { view: View;
   const [sp, a, b, c] = hash.replace(/^#\/?/, '').split('/').map(x => { try { return decodeURIComponent(x); } catch { return ''; } });
   if (!sp || sp === 'now') return { view: { kind: 'now' }, sel: a || null };
   if (sp === 'new-space') return { view: { kind: 'newspace' }, sel: null };
+  if (sp === 'platform') return { view: { kind: 'platform', ...(isPfTab(a) && a !== 'requests' ? { tab: a, ...(b ? { item: b } : {}) } : {}) }, sel: null };
   if (spaces && !spaces.includes(sp)) return { view: { kind: 'now' }, sel: null };
   if (a === 'settings') return { view: { kind: 'settings', id: sp, ...(isSpTab(b) && b !== 'general' ? { tab: b } : {}) }, sel: null };
   if (a === 'lounge') return { view: { kind: 'lounge', id: sp }, sel: b || null };

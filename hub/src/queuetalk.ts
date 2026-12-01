@@ -2,7 +2,7 @@
 // each message of a trusted human, with the Lounge's rights (read, test, throwaway spike; no commit, push, deploy,
 // cloud change). The thread keeps its place and stays Waiting; when the place comes, the hub relaunches the agent on
 // its own with that discussion as context (`handOver`). The hard gate is the hub's: while the thread is queued it
-// refuses `acquire_resource`, `turn_outcome` and `pushed_commits` (code `queued`); the rest is the plugin's prompt
+// refuses `acquire_action`, `turn_outcome` and `pushed_commits` (code `queued`); the rest is the plugin's prompt
 // rule, as in the Lounge (an agent ignoring it could still commit: accepted risk).
 import type { Message, QueuedTalk } from '../../protocol/frames.ts';
 import { type Deps, type Space, type StoredLock, type StoredThread, boardDriven, deliverPending, mutateLock, normLock } from './router.ts';

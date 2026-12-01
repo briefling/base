@@ -2,9 +2,13 @@
 // with `thread.background`, outside any turn too. The thread keeps the list (shown « In progress (background) » when
 // Quiet); the deadline lives in a `BGWATCH` record that each beat renews. The 5-min poller (`pollBackground`) turns a
 // passed deadline into a `waiting` outcome marked `lost`: Your turn + Web Push, never a silent Quiet thread.
-import { BG_GOAL_MAX, BG_ID_MAX, BG_LEASE_MS, BG_MAX_TASKS, MAX_ACTION, type BgTask, type Outcome } from '../../protocol/frames.ts';
-import { broadcast, mutateThread, need, publicThread, type Deps, type StoredThread } from './router.ts';
+// The same pass ends a turn whose agent is gone (`pollLostTurns`): without it the thread stayed « working » for good
+// and the messages held for that turn never reached anyone.
+import { BG_GOAL_MAX, BG_ID_MAX, BG_LEASE_MS, BG_MAX_TASKS, MAX_ACTION, TURN_LOST_MS, type BgTask, type Outcome } from '../../protocol/frames.ts';
+import { broadcast, mutateThread, need, publicThread, turnsOf, type Deps, type StoredThread } from './router.ts';
+import { freeActions } from './actions.ts';
 import { logEvent } from './details.ts';
+import { log, logError, errOf } from './log.ts';
 
 /** Deadline of a thread's background work (`BGWATCH`/<thread>): renewed by each `thread.background` beat. */
 export interface StoredBgWatch { thread: string; space: string; deadline: number }
@@ -78,9 +82,71 @@ export async function pollBackground(deps: Deps): Promise<{ open: number; lost: 
       lost++;
       const o: Outcome = out;
       await logEvent(deps, next, { at: now, kind: 'outcome', agent: next.owner, outcome: 'waiting', ...(o.action ? { action: o.action } : {}) });
-      console.log('background_lost', next.id, cur.background.tasks.length);
+      log('background_lost', { space: next.space, thread: next.id, tasks: cur.background.tasks.length });
     }
     await broadcast(deps, next.space, { v: 2, type: 'event', event: 'thread.upserted', data: publicThread(next) });
   }
   return { open: watches.length - lost, lost };
+}
+
+/** Turn in progress of `agent` in `thread` (`TURNWATCH`/<thread>#<agent>): written at a fresh turn start, deleted at its end. */
+export interface StoredTurnWatch { thread: string; space: string; agent: string; since: number }
+
+/** Agents served by an instance subscribed to `space` right now. */
+async function connectedAgents(deps: Deps, space: string): Promise<Set<string>> {
+  const out = new Set<string>();
+  for (const i of new Set((await deps.store.listSubs(space)).filter(s => s.kind === 'instance').map(s => s.principal)))
+    for (const a of (await deps.store.getInstance(i))?.agents ?? []) out.add(a);
+  return out;
+}
+
+/**
+ * Poller pass (every 5 min): a turn whose agent has had no connection to its space for TURN_LOST_MS ends there. The
+ * watch is deleted first, only if it still follows that turn (a newer start wins); then, if that very turn is still
+ * running, the agent's turn ends without a reply to see, the stop request goes, a board task turn is over (the messages
+ * held for it reach the agent with the next one), the actions it held are freed, and the owner's turn makes the thread
+ * Your turn (`waiting` + `lost` + `offline`, Web Push), unless it was closed, put Later or archived meanwhile.
+ */
+export async function pollLostTurns(deps: Deps): Promise<{ open: number; lost: number }> {
+  const watches = await deps.store.listTurnWatches();
+  const now = deps.now();
+  const bySpace = new Map<string, StoredTurnWatch[]>();
+  for (const w of watches) if (now - w.since >= TURN_LOST_MS) bySpace.set(w.space, [...bySpace.get(w.space) ?? [], w]);
+  let lost = 0;
+  for (const [space, ws] of bySpace) {
+    const on = await connectedAgents(deps, space), seen = await deps.store.lastSeen(space);
+    for (const w of ws) {
+      if (on.has(w.agent) || now - Math.max(seen[w.agent] ?? 0, w.since) < TURN_LOST_MS) continue;
+      if (!await deps.store.deleteTurnWatch(w.thread, w.agent, w.since)) continue;
+      try { if (await loseTurn(deps, w, now)) lost++; }
+      catch (e) { logError('turn_lost_failed', { space: w.space, thread: w.thread, agent: w.agent, err: errOf(e) }); }
+    }
+  }
+  return { open: watches.length - lost, lost };
+}
+
+async function loseTurn(deps: Deps, w: StoredTurnWatch, now: number): Promise<boolean> {
+  const cur = await deps.store.getThread(w.thread);
+  const running = (b: StoredThread) => { const t = turnsOf(b)[w.agent]; return !!t?.active && t.at === w.since };
+  if (!cur || !running(cur)) return false; // that turn ended (its end frame lost on the way): nothing to write
+  let hit = false, own = false;
+  const next = await mutateThread(deps, cur.id, b => {
+    hit = running(b);
+    if (!hit) return { type: 'noop' };
+    own = b.kind !== 'topic' && w.agent === b.owner;
+    const outcome: Outcome | null = own && !b.archived && !b.facts.manual && !b.memoryReview ? { kind: 'waiting', at: now, lost: true, offline: true } : null;
+    return { type: 'turn.lost', busy: Object.entries(turnsOf(b)).some(([a, x]) => a !== w.agent && x.active), outcome };
+  }, undefined, undefined, b => {
+    if (!hit) return b;
+    const { stopping: _, ...x } = b;
+    return { ...x, ...(b.turns ? { turns: { ...b.turns, [w.agent]: { at: w.since, active: false } } } : {}),
+      ...(own && b.flow?.turn ? { flow: { ...b.flow, turn: 0 } } : {}) };
+  });
+  if (!hit) return false;
+  await logEvent(deps, next, { at: now, kind: 'turn', agent: w.agent, phase: 'end', lost: true });
+  const space = await deps.store.getSpace(next.space);
+  if (space) await freeActions(deps, space, next.id, { held: true, queued: false, agent: w.agent });
+  await broadcast(deps, next.space, { v: 2, type: 'event', event: 'thread.upserted', data: publicThread(next) });
+  log('turn_lost', { space: next.space, thread: next.id, agent: w.agent, since: w.since });
+  return true;
 }

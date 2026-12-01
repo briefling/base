@@ -51,6 +51,20 @@ test('details timeline: opening first, a turn start and end on one line, running
   assert.deepEqual([refused.key, refused.tone, refused.who, refused.vars], ['det_refused', 'red', 'milan', { frame: 'thread.outcome', code: 'no_text' }]);
 });
 
+test('details timeline: an action take names its agent and the human of the go, closed by its release', () => {
+  const rows = timelineRows(det([
+    { at: 10, kind: 'resource', resource: 'stack:prod', op: 'acquired', agent: 'milan', by: 'blair', go: true },
+    { at: 11, kind: 'resource', resource: 'gpu', op: 'acquired', agent: 'gaston', by: 'blair' },
+    { at: 12, kind: 'resource', resource: 'gpu', op: 'queued', agent: 'milan' },
+    { at: 20, kind: 'resource', resource: 'stack:prod', op: 'released', agent: 'milan' },
+    { at: 30, kind: 'resource', resource: 'gpu', op: 'released' }, // Done: no agent, every take of it ends
+  ]));
+  assert.deepEqual(rows.map(r => [r.at, r.key, r.tone, r.who ?? '', r.by ?? '', r.end ?? 0]), [
+    [10, 'det_res_took_go', 'calm', 'milan', 'blair', 20], [11, 'det_res_took_for', 'calm', 'gaston', 'blair', 30], [12, 'det_res_queued', 'wait', '', '', 0]]);
+  const [held] = timelineRows(det([{ at: 1, kind: 'resource', resource: 'gpu', op: 'acquired', agent: 'gaston' }]));
+  assert.deepEqual([held.key, held.tone, held.end], ['det_res_took', 'run', undefined], 'still held');
+});
+
 test('details: turn duration', () => {
   assert.deepEqual([duration(40_000), duration(12 * 60_000), duration(65 * 60_000), duration(-5)], ['40 s', '12 min', '1 h 05', '0 s']);
 });

@@ -1,13 +1,16 @@
 // AWS adapters of the router: DynamoDB (Store) and API Gateway Management (Sender).
+import { agentsOf } from './agentowners.ts';
+import { PILOT_PK, type PilotItem } from './pilot.ts';
 import { randomUUID } from 'node:crypto';
+import { gzipSync, gunzipSync } from 'node:zlib';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, ScanCommand, DeleteCommand, UpdateCommand, BatchGetCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
-import { S3Client, HeadObjectCommand, GetObjectCommand, DeleteObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
+import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, DeleteCommand, UpdateCommand, BatchGetCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
+import { S3Client, HeadObjectCommand, GetObjectCommand, DeleteObjectCommand, PutObjectCommand, CreateMultipartUploadCommand, UploadPartCommand, CompleteMultipartUploadCommand, AbortMultipartUploadCommand } from '@aws-sdk/client-s3';
 import { createPresignedPost } from '@aws-sdk/s3-presigned-post';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { retryThrottled, frameKind } from './throttle.ts';
 import { ApiGatewayManagementApiClient, PostToConnectionCommand, DeleteConnectionCommand, GoneException } from '@aws-sdk/client-apigatewaymanagementapi';
-import { servedAs, publicThread, type Schedules, type Users, type Store, type Sender, type Sub, type Attachment, type Files, type Site, type StoredLock, type StoredResource, type Space, type Instance, type StoredAgentInvite, type AgentClients, type SearchThread, type SearchMessage, type StoredPreview, type StoredVisitor } from './router.ts';
+import { servedAs, publicThread, type Schedules, type Users, type Store, type Sender, type Sub, type Attachment, type Files, type FileWriter, type Site, type StoredLock, type StoredResource, type Space, type Instance, type StoredAgentInvite, type AgentClients, type SearchThread, type SearchMessage, type StoredPreview, type StoredVisitor, type StoredEmailInvite } from './router.ts';
 import { PREVIEW_SESSION_S, type IceServer } from '../../protocol/preview.ts';
 import { isCacheTtl, isUpdateBlock } from '../../protocol/plugin.ts';
 import { pinFileOk } from '../../protocol/pinapp.ts';
@@ -15,25 +18,28 @@ import { KinesisVideoClient, GetSignalingChannelEndpointCommand } from '@aws-sdk
 import { KinesisVideoSignalingClient, GetIceServerConfigCommand } from '@aws-sdk/client-kinesis-video-signaling';
 import type { ThreadActivity } from './metrics.ts';
 import type { StoredCiWatch } from './ci.ts';
-import type { StoredBgWatch } from './background.ts';
+import type { StoredBgWatch, StoredTurnWatch } from './background.ts';
 import type { DetailsRows } from './details.ts';
-import type { HiddenUsage, ThreadSummary, GhSnapshot, HubFrame, Message, Principal, PublicThread } from '../../protocol/frames.ts';
+import { Crypt, awsMasterKey, type MasterKey } from './crypt.ts';
+import { Sealer, encryptedStore } from './encstore.ts';
+import { SEARCH_BY_SPACE, TOMBSTONE_TTL_S, snapshotKey, mergeDelta, nextSnapshot, resumable, withFolded, lastMidnight, snapshotDue, sealSnapshot, openSnapshot, type Snapshot, type DeltaRow } from './searchsnap.ts';
+import { AGENT_ASK_TTL_MS, EMAIL_INVITE_TTL_MS, type AgentAsk, type HiddenUsage, type ThreadSummary, type GhSnapshot, type HubFrame, type Message, type Principal, type PublicThread } from '../../protocol/frames.ts';
 import { SQSClient, SendMessageCommand } from '@aws-sdk/client-sqs';
 import { LambdaClient, InvokeCommand } from '@aws-sdk/client-lambda';
+import { CloudWatchLogsClient, FilterLogEventsCommand } from '@aws-sdk/client-cloudwatch-logs';
+import type { LogsAnswer, RawLogEvent } from './logsread.ts';
 import { SchedulerClient, CreateScheduleCommand, UpdateScheduleCommand, DeleteScheduleCommand, type CreateScheduleCommandInput } from '@aws-sdk/client-scheduler';
 import { ROUTINE_TZ } from '../../protocol/routines.ts';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import type { PushJob } from './push.ts';
 import { vocabIn, type MemoryConfig, type MemoryEntry } from '../../protocol/memory.ts';
 import { EMPTY_TEAM, approvedColumn, workColumns } from '../../protocol/flowteam.ts';
+import { NOTIF_TTL_MS, type NotifRow } from '../../protocol/notiflog.ts';
 import { CognitoIdentityProviderClient, AdminCreateUserCommand, AdminGetUserCommand, ListUsersCommand, CreateUserPoolClientCommand, DeleteUserPoolClientCommand, type AttributeType } from '@aws-sdk/client-cognito-identity-provider';
 
 const TABLE = process.env.TABLE!;
 export const THREADS_BY_ACTIVITY = 'byActivity'; // GSI name, also in infra/app.ts
 const doc = DynamoDBDocumentClient.from(new DynamoDBClient({}), { marshallOptions: { removeUndefinedValues: true } });
-const SEARCH_SEGMENTS = 4; // parallel Scan segments of a search
-const SEARCH_QUERY_CONCURRENCY = 32; // thread Queries in flight in a one-space search (16: ~2x slower on 479 threads)
-const SEARCH_QUERY_MAX_THREADS = 100; // above, a one-space search Scans instead (~3 ms a thread in the Lambda vs ~450 ms the Scan)
 const TTL_S = 3 * 3600; // API Gateway drops connections at 2 h: keep 1 h of margin
 
 const ttl = () => Math.floor(Date.now() / 1000) + TTL_S;
@@ -72,14 +78,18 @@ async function putJson(pk: string, sk: string, x: { version: number }, expected:
 }
 
 // Spaces and instances: an index (INDEX/SPACES, INDEX/INSTANCES, string sets) avoids any table scan.
-const toSpace = (id: string, i: Record<string, any>): Space => ({ id, members: i.members ?? [], trusted: i.trusted ?? [], contributors: i.contributors ?? [], nontech: i.nontech ?? [], admins: i.admins ?? [], ...(i.modulesOff ? { modulesOff: [...i.modulesOff] } : {}), ...(i.modulesIn ? { modulesIn: [...i.modulesIn] } : {}), defaultAgent: i.defaultAgent, agents: i.agents,
-  names: i.names, roles: i.roles, agentRoles: i.agentRoles, avatars: i.avatars, agentAvatars: i.agentAvatars, github: i.github, about: i.about, name: i.name, archived: i.archived, parallel: i.parallel, version: i.version,
+const toSpace = (id: string, i: Record<string, any>): Space => ({ id, members: i.members ?? [], trusted: i.trusted ?? [], contributors: i.contributors ?? [], nontech: i.nontech ?? [], admins: i.admins ?? [], ...(i.modulesOff ? { modulesOff: [...i.modulesOff] } : {}), ...(i.modulesIn ? { modulesIn: [...i.modulesIn] } : {}), defaultAgent: i.defaultAgent || undefined, agents: i.agents, // '' = no agent (updateSpace writes '')
+  names: i.names, roles: i.roles, agentRoles: i.agentRoles, avatars: i.avatars, agentAvatars: i.agentAvatars, github: i.github, ...(i.gitlab === true ? { gitlab: true as const } : {}), about: i.about, name: i.name, archived: i.archived, parallel: i.parallel, version: i.version, ...(i.icon ? { icon: i.icon } : {}),
   ...(i.driver ? { driver: i.driver } : {}), ...(i.identities ? { identities: [...i.identities] } : {}),
   ...(i.repos ? { repos: [...i.repos] } : {}), ...(i.repoOrgs ? { repoOrgs: [...i.repoOrgs] } : {}), ...(typeof i.ci === 'boolean' ? { ci: i.ci } : {}),
   ...(i.memory ? { memory: i.memory } : {}), ...(i.memoryAgent ? { memoryAgent: i.memoryAgent } : {}), ...(i.memoryHidden === true ? { memoryHidden: true } : {}),
   ...(i.memoryBatch ? { memoryBatch: { n: Number(i.memoryBatch.n), minutes: Number(i.memoryBatch.minutes) } } : {}),
   ...(i.memoryCompact ? { memoryCompact: { n: Number(i.memoryCompact.n), words: Number(i.memoryCompact.words) } } : {}),
   ...(i.tagMax !== undefined ? { tagMax: Number(i.tagMax) } : {}), ...(i.relayMax !== undefined ? { relayMax: Number(i.relayMax) } : {}),
+  ...(typeof i.logsAgent === 'string' ? { logsAgent: i.logsAgent } : {}), // logs_read (protocol/logs.ts), '' = nobody
+  ...(i.agentOwners ? { agentOwners: i.agentOwners } : {}), // agents' owners (hub/src/agentowners.ts)
+  ...(typeof i.owner === 'string' ? { owner: i.owner } : {}), // owning account (hub/src/accounts.ts), written by setSpaceOwner
+  ...(i.approvals ? { approvals: i.approvals } : {}), // command approvals per agent (protocol/approval.ts): written by updateSpace, read back here
   ...(i.memPending !== undefined ? { memPending: Number(i.memPending) } : {}), ...(i.memArrivals !== undefined ? { memArrivals: Number(i.memArrivals) } : {}) });
 // `spaces` of an instance: a list (scripts); also read if it is a set.
 const toInstance = (id: string, i: Record<string, any>): Instance => ({ id, spaces: [...(i.spaces ?? [])], agents: [...(i.agents ?? [])],
@@ -87,11 +97,25 @@ const toInstance = (id: string, i: Record<string, any>): Instance => ({ id, spac
   ...(i.plugin?.version ? { plugin: { version: String(i.plugin.version), at: Number(i.plugin.at ?? 0), ...(typeof i.plugin.secretKey === 'string' ? { secretKey: i.plugin.secretKey } : {}),
     ...(i.plugin.kind === 'acp' ? { kind: 'acp' as const } : {}), // lost here, a bridge was judged against the plugin's release
     ...(i.plugin.voice === true ? { voice: true as const } : {}), ...(isUpdateBlock(i.plugin.update) ? { update: i.plugin.update } : {}),
-    ...(isCacheTtl(i.plugin.cacheTtl) ? { cacheTtl: i.plugin.cacheTtl } : {}) } } : {}) });
+    ...(isCacheTtl(i.plugin.cacheTtl) ? { cacheTtl: i.plugin.cacheTtl } : {}),
+    ...(Array.isArray(i.plugin.noUns) ? { noUns: i.plugin.noUns.map(String) } : {}),
+    ...(Array.isArray(i.plugin.tools) ? { tools: i.plugin.tools.map(String) } : {}) } } : {}) }); // tools: protocol/agentcaps.ts // noUns: flow pilot by default (hub/src/flowhub.ts)
 // Agent invitations: one partition (a handful of items, kept 30 days after expiry by TTL), sort key = code hash.
 const INVITES = 'AGENTINVITE';
 const toInvite = (i: Record<string, any>): StoredAgentInvite => ({ hash: String(i.sk), id: i.id, space: i.space, agent: i.agent, by: i.by, at: Number(i.at),
   expiresAt: Number(i.expiresAt), state: i.state, ...(i.usedAt ? { usedAt: Number(i.usedAt) } : {}), ...(i.instance ? { instance: i.instance } : {}), ...(i.renew ? { renew: true as const } : {}) });
+/** Every row of a partition whose sort key starts with `prefix`, all pages. */
+async function queryAll(pk: string, prefix: string): Promise<Record<string, any>[]> {
+  const out: Record<string, any>[] = [];
+  let start: Record<string, unknown> | undefined;
+  do {
+    const r = await doc.send(new QueryCommand({ TableName: TABLE, KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+      ExpressionAttributeValues: { ':p': pk, ':s': prefix }, ExclusiveStartKey: start }));
+    out.push(...(r.Items ?? [])); start = r.LastEvaluatedKey;
+  } while (start);
+  return out;
+}
+const emailInvite = (i: Record<string, any>): StoredEmailInvite => ({ space: String(i.space), email: String(i.email), user: String(i.user), by: String(i.by), at: Number(i.at) });
 const indexed = async (sk: string, attr: string): Promise<string[]> => [...((await get('INDEX', sk))?.[attr] ?? [])];
 async function batchGet(keys: { pk: string; sk: string }[]): Promise<Record<string, any>[]> {
   const out: Record<string, any>[] = [];
@@ -109,10 +133,29 @@ const failed = (e: any) => e?.name === 'ConditionalCheckFailedException' || e?.n
 // Expected version: 0 = item written before the guard (no attribute) or never modified.
 const versionIs = (expected: number) => expected === 0 ? 'attribute_not_exists(#v) OR #v = :e' : '#v = :e';
 
+/** A stored message row as the router sees it: no key, no search-index attributes (`space`, `wt`), no null `ask`. */
+function toMessage(i: Record<string, any>): Message {
+  const { pk, sk, space, wt, ...m } = i;
+  if (m.ask === null) delete m.ask;
+  return m as Message;
+}
+// Space of a thread, for the search attributes of its messages. Threads never change space: cached for the container's
+// life, filled by getThread/putThread (the router reads the thread before writing to it), else one META read.
+const threadSpaces = new Map<string, string>();
+const rememberSpace = (thread: string, space: unknown) => {
+  if (typeof space !== 'string') return;
+  if (threadSpaces.size >= 10_000) threadSpaces.clear();
+  threadSpaces.set(thread, space);
+};
+async function spaceOf(thread: string): Promise<string | undefined> {
+  if (!threadSpaces.has(thread)) rememberSpace(thread, (await doc.send(new GetCommand({ TableName: TABLE, Key: { pk: `THREAD#${thread}`, sk: 'META' }, ProjectionExpression: '#s', ExpressionAttributeNames: { '#s': 'space' } }))).Item?.space);
+  return threadSpaces.get(thread);
+}
+
 /** Id sortable in time, compatible with the router's ID_RE. */
 export const newId = () => Date.now().toString(36) + randomUUID().replaceAll('-', '').slice(0, 12);
 
-export const store: Store = {
+const raw: Store = {
   async getSpace(id) { const i = await get(`SPACE#${id}`, 'META'); return i ? toSpace(id, i) : null },
   async getInstance(id) { const i = await get(`INSTANCE#${id}`, 'META'); return i ? toInstance(id, i) : null },
   async listSpaces() {
@@ -127,31 +170,169 @@ export const store: Store = {
       await doc.send(new TransactWriteCommand({ TransactItems: [
         { Put: { TableName: TABLE, Item: { pk: `SPACE#${id}`, sk: 'META', ...item }, ConditionExpression: 'attribute_not_exists(pk)' } },
         { Update: { TableName: TABLE, Key: { pk: 'INDEX', sk: 'SPACES' }, UpdateExpression: 'ADD #s :s', ExpressionAttributeNames: { '#s': 'spaces' }, ExpressionAttributeValues: { ':s': new Set([id]) } } },
+        // Its owner's counter, under the quota (same condition as setSpaceOwner): no orphan nor uncounted space.
+        ...(s.owner ? [{ Update: { TableName: TABLE, Key: { pk: `USER#${s.owner}`, sk: 'PROFILE' }, UpdateExpression: 'ADD #n :one',
+          ConditionExpression: 'attribute_not_exists(#q.#s) OR (attribute_exists(#n) AND #n < #q.#s) OR (attribute_not_exists(#n) AND #q.#s > :zero)',
+          ExpressionAttributeNames: { '#n': 'owned', '#q': 'quota', '#s': 'spaces' }, ExpressionAttributeValues: { ':one': 1, ':zero': 0 } } }] : []),
+      ] }));
+      return true;
+    } catch (e: any) {
+      // Cancellation reasons in item order: the space's put first, the owner's counter third.
+      if (s.owner && e?.name === 'TransactionCanceledException' && e.CancellationReasons?.[0]?.Code === 'None' && e.CancellationReasons?.[2]?.Code === 'ConditionalCheckFailed') return 'quota';
+      if (failed(e)) return false; throw e;
+    }
+  },
+  async getSpaceKey(space) {
+    const i = (await doc.send(new GetCommand({ TableName: TABLE, Key: { pk: `SPACE#${space}`, sk: 'META' }, ProjectionExpression: 'dek', ConsistentRead: true }))).Item;
+    return typeof i?.dek === 'string' ? i.dek : null;
+  },
+  async putSpaceKey(space, wrapped) {
+    try {
+      await doc.send(new UpdateCommand({ TableName: TABLE, Key: { pk: `SPACE#${space}`, sk: 'META' }, UpdateExpression: 'SET dek = :k',
+        ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(dek)', ExpressionAttributeValues: { ':k': wrapped } }));
+      return true;
+    } catch (e: any) { if (failed(e)) return false; throw e; }
+  },
+  // Invitations by e-mail (hub/src/members.ts): the space's row and the account's pointer, written and taken together.
+  async putEmailInvite(i) {
+    const ttl = Math.floor((i.at + EMAIL_INVITE_TTL_MS) / 1000);
+    await doc.send(new TransactWriteCommand({ TransactItems: [
+      { Put: { TableName: TABLE, Item: { pk: `INVITE#${i.space}`, sk: `EMAIL#${i.email}`, ...i, ttl } } },
+      { Put: { TableName: TABLE, Item: { pk: `USER#${i.user}`, sk: `INVITE#${i.space}`, ...i, ttl } } },
+    ] }));
+  },
+  async listEmailInvites(space) { return (await queryAll(`INVITE#${space}`, 'EMAIL#')).map(emailInvite) },
+  // « My agents » (hub/src/myagents.ts): AGENT#<agent>/OWNER says who owns it (one account, by its condition), the
+  // USER#<owner>/AGENT#<agent> twin lists an account's agents; both written and dropped in one transaction.
+  async getAgentOwner(agent) { const i = await get(`AGENT#${agent}`, 'OWNER'); return typeof i?.owner === 'string' ? i.owner : null },
+  async ownedAgents(user) { return (await queryAll(`USER#${user}`, 'AGENT#')).map(i => ({ agent: String(i.agent), at: Number(i.at) })).sort((a, b) => a.at - b.at) },
+  async claimAgent(agent, owner, at) {
+    if ((await get(`AGENT#${agent}`, 'OWNER'))?.owner === owner) return true;
+    try {
+      await doc.send(new TransactWriteCommand({ TransactItems: [
+        { Put: { TableName: TABLE, Item: { pk: `AGENT#${agent}`, sk: 'OWNER', owner, at }, ConditionExpression: 'attribute_not_exists(pk)' } },
+        { Put: { TableName: TABLE, Item: { pk: `USER#${owner}`, sk: `AGENT#${agent}`, agent, at } } },
+      ] }));
+      return true;
+    } catch (e: any) { if (failed(e)) return (await get(`AGENT#${agent}`, 'OWNER'))?.owner === owner; throw e; }
+  },
+  async releaseAgent(agent, owner) {
+    try {
+      await doc.send(new TransactWriteCommand({ TransactItems: [
+        { Delete: { TableName: TABLE, Key: { pk: `AGENT#${agent}`, sk: 'OWNER' }, ConditionExpression: '#o = :o', ExpressionAttributeNames: { '#o': 'owner' }, ExpressionAttributeValues: { ':o': owner } } },
+        { Delete: { TableName: TABLE, Key: { pk: `USER#${owner}`, sk: `AGENT#${agent}` } } },
+      ] }));
+    } catch (e: any) { if (!failed(e)) throw e; }
+  },
+  async putAgentAsk(a) {
+    await doc.send(new PutCommand({ TableName: TABLE, Item: { pk: `ASK#${a.space}`, sk: `AGENT#${a.agent}`, space: a.space, agent: a.agent, by: a.by, at: a.at, ttl: Math.floor((a.at + AGENT_ASK_TTL_MS) / 1000) } }));
+  },
+  async listAgentAsks(space) { return (await queryAll(`ASK#${space}`, 'AGENT#')).map((i): AgentAsk => ({ space: String(i.space), agent: String(i.agent), by: String(i.by), at: Number(i.at) })) },
+  async takeAgentAsk(space, agent, by) {
+    try {
+      await doc.send(new DeleteCommand({ TableName: TABLE, Key: { pk: `ASK#${space}`, sk: `AGENT#${agent}` }, ConditionExpression: '#b = :b', ExpressionAttributeNames: { '#b': 'by' }, ExpressionAttributeValues: { ':b': by } }));
+      return true;
+    } catch (e: any) { if (failed(e)) return false; throw e; }
+  },
+  async emailInvitesOf(user) { return (await queryAll(`USER#${user}`, 'INVITE#')).map(emailInvite) },
+  async takeEmailInvite(space, email, user) {
+    try {
+      await doc.send(new TransactWriteCommand({ TransactItems: [
+        { Delete: { TableName: TABLE, Key: { pk: `INVITE#${space}`, sk: `EMAIL#${email}` }, ConditionExpression: '#u = :u', ExpressionAttributeNames: { '#u': 'user' }, ExpressionAttributeValues: { ':u': user } } },
+        { Delete: { TableName: TABLE, Key: { pk: `USER#${user}`, sk: `INVITE#${space}` }, ConditionExpression: 'email = :e', ExpressionAttributeValues: { ':e': email } } },
       ] }));
       return true;
     } catch (e: any) { if (failed(e)) return false; throw e; }
+  },
+  async bumpRate(pk, sk, max, ttl) { // same counter as the pilot Lambda's (handlers/pilot.ts)
+    try {
+      await doc.send(new UpdateCommand({ TableName: TABLE, Key: { pk, sk }, UpdateExpression: 'ADD n :one SET #t = :ttl',
+        ConditionExpression: 'attribute_not_exists(n) OR n < :max', ExpressionAttributeNames: { '#t': 'ttl' },
+        ExpressionAttributeValues: { ':one': 1, ':max': max, ':ttl': ttl } }));
+      return true;
+    } catch (e: any) { if (failed(e)) return false; throw e; }
+  },
+  // Account profile (hub/src/accounts.ts). `owned` is only ever moved by setSpaceOwner, in the transaction that sets the owner.
+  async listPilots() {
+    const out: PilotItem[] = [];
+    let start: Record<string, unknown> | undefined;
+    do {
+      const r = await doc.send(new QueryCommand({ TableName: TABLE, KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+        ExpressionAttributeValues: { ':p': PILOT_PK, ':s': 'PILOT#' }, ExclusiveStartKey: start }));
+      out.push(...(r.Items ?? []) as PilotItem[]); start = r.LastEvaluatedKey;
+    } while (start);
+    return out;
+  },
+  async setPilotAccepted(id, account, at) {
+    try {
+      await doc.send(new UpdateCommand({ TableName: TABLE, Key: { pk: PILOT_PK, sk: `PILOT#${id}` }, ConditionExpression: 'attribute_exists(pk)',
+        UpdateExpression: 'SET #s = :s, #a = :a, #at = :at REMOVE #t', ExpressionAttributeNames: { '#s': 'status', '#a': 'account', '#at': 'acceptedAt', '#t': 'ttl' },
+        ExpressionAttributeValues: { ':s': 'accepted', ':a': account, ':at': at } }));
+      return true;
+    } catch (e: any) { if (failed(e)) return false; throw e; }
+  },
+  async getProfile(user) {
+    const i = await get(`USER#${user}`, 'PROFILE');
+    if (!i) return null;
+    return { validated: i.validated === true, ...(typeof i.quota?.spaces === 'number' ? { quota: { spaces: Number(i.quota.spaces) } } : {}), owned: Number(i.owned ?? 0) };
+  },
+  async putProfile(user, p) {
+    const q = p.quota?.spaces !== undefined;
+    await doc.send(new UpdateCommand({ TableName: TABLE, Key: { pk: `USER#${user}`, sk: 'PROFILE' },
+      UpdateExpression: `SET #v = :v${q ? ', #q = :q' : ''}${q ? '' : ' REMOVE #q'}`,
+      ExpressionAttributeNames: { '#v': 'validated', '#q': 'quota' }, ExpressionAttributeValues: { ':v': p.validated, ...(q ? { ':q': { spaces: p.quota!.spaces } } : {}) } }));
+  },
+  async setSpaceOwner(space, owner, from) {
+    if (owner === from) { const i = await get(`SPACE#${space}`, 'META'); return i && (i.owner ?? null) === from ? 'ok' : 'stale' }
+    const prof = (u: string) => ({ pk: `USER#${u}`, sk: 'PROFILE' });
+    try {
+      await doc.send(new TransactWriteCommand({ TransactItems: [
+        { Update: { TableName: TABLE, Key: { pk: `SPACE#${space}`, sk: 'META' }, UpdateExpression: 'SET #o = :o',
+          ConditionExpression: from === null ? 'attribute_exists(pk) AND attribute_not_exists(#o)' : 'attribute_exists(pk) AND #o = :f',
+          ExpressionAttributeNames: { '#o': 'owner' }, ExpressionAttributeValues: { ':o': owner, ...(from === null ? {} : { ':f': from }) } } },
+        // Quota: no `quota.spaces` = unlimited; else the count before this one must stay below it (a missing count is 0).
+        { Update: { TableName: TABLE, Key: prof(owner), UpdateExpression: 'ADD #n :one',
+          ConditionExpression: 'attribute_not_exists(#q.#s) OR (attribute_exists(#n) AND #n < #q.#s) OR (attribute_not_exists(#n) AND #q.#s > :zero)',
+          ExpressionAttributeNames: { '#n': 'owned', '#q': 'quota', '#s': 'spaces' }, ExpressionAttributeValues: { ':one': 1, ':zero': 0 } } },
+        ...(from === null ? [] : [{ Update: { TableName: TABLE, Key: prof(from), UpdateExpression: 'ADD #n :m',
+          ExpressionAttributeNames: { '#n': 'owned' }, ExpressionAttributeValues: { ':m': -1 } } }]),
+      ] }));
+      return 'ok';
+    } catch (e: any) {
+      if (e?.name !== 'TransactionCanceledException') throw e;
+      const codes = (e.CancellationReasons ?? []).map((r: any) => r?.Code);
+      if (codes[0] === 'ConditionalCheckFailed') return 'stale';
+      if (codes[1] === 'ConditionalCheckFailed') return 'quota';
+      throw e; // a conflict with a concurrent transaction: the caller retries
+    }
   },
   async updateSpace(s, expected) {
     try {
       await doc.send(new UpdateCommand({ TableName: TABLE, Key: { pk: `SPACE#${s.id}`, sk: 'META' },
         // Every name aliased (DynamoDB reserved words: `name`…; see the skill, `spaces` pitfall).
-        UpdateExpression: 'SET #n = :n, #ab = :about, #m = :m, #t = :t, #co = :co, #ag = :a, #d = :d, #names = :names, #roles = :roles, #ar2 = :ar2, #av = :av, #aav = :aav, #nt = :nt, #adm = :adm, #v = :v'
+        UpdateExpression: 'SET #n = :n, #ab = :about, #m = :m, #t = :t, #co = :co, #ag = :a, #d = :d, #names = :names, #roles = :roles, #ar2 = :ar2, #av = :av, #aav = :aav, #nt = :nt, #adm = :adm, #v = :v, #ic = :ic'
           + (s.parallel ? ', #par = :par' : '') + (s.driver ? ', #drv = :drv' : '') + (s.identities ? ', #ids = :ids' : '')
           + (s.repos ? ', #repos = :repos' : '') + (s.repoOrgs ? ', #rorg = :rorg' : '') + (typeof s.ci === 'boolean' ? ', #ci = :ci' : '') + (s.memory ? ', #mem = :mem' : '') + (s.memoryAgent ? ', #mag = :mag' : '') + (typeof s.memoryHidden === 'boolean' ? ', #mh = :mh' : '')
-          + (s.memoryBatch ? ', #mb = :mb' : '') + (s.memoryCompact ? ', #mc = :mc' : '') + (s.tagMax !== undefined ? ', #tm = :tm' : '') + (s.relayMax !== undefined ? ', #rx = :rx' : '') + (s.modulesOff ? ', #mo = :mo' : '') + (s.modulesIn ? ', #mi = :mi' : '')
+          + (s.memoryBatch ? ', #mb = :mb' : '') + (s.memoryCompact ? ', #mc = :mc' : '') + (s.tagMax !== undefined ? ', #tm = :tm' : '') + (s.relayMax !== undefined ? ', #rx = :rx' : '') + (typeof s.logsAgent === 'string' ? ', #lga = :lga' : '') + (s.modulesOff ? ', #mo = :mo' : '') + (s.modulesIn ? ', #mi = :mi' : '') + (s.approvals ? ', #apv = :apv' : '') + (s.agentOwners ? ', #aow = :aow' : '')
           + (s.archived ? ', #ar = :ar' : ' REMOVE #ar'),
         ConditionExpression: `attribute_exists(pk) AND (${versionIs(expected)})`,
-        ExpressionAttributeNames: { '#n': 'name', '#ab': 'about', '#m': 'members', '#t': 'trusted', '#co': 'contributors', '#ag': 'agents', '#d': 'defaultAgent', '#names': 'names', '#roles': 'roles', '#ar2': 'agentRoles', '#av': 'avatars', '#aav': 'agentAvatars', '#nt': 'nontech', '#adm': 'admins', '#v': 'version', '#ar': 'archived', ...(s.parallel ? { '#par': 'parallel' } : {}),
+        ExpressionAttributeNames: { '#n': 'name', '#ab': 'about', '#m': 'members', '#t': 'trusted', '#co': 'contributors', '#ag': 'agents', '#d': 'defaultAgent', '#names': 'names', '#roles': 'roles', '#ar2': 'agentRoles', '#av': 'avatars', '#aav': 'agentAvatars', '#nt': 'nontech', '#adm': 'admins', '#v': 'version', '#ic': 'icon', '#ar': 'archived', ...(s.parallel ? { '#par': 'parallel' } : {}),
           ...(s.driver ? { '#drv': 'driver' } : {}), ...(s.identities ? { '#ids': 'identities' } : {}),
           ...(s.repos ? { '#repos': 'repos' } : {}), ...(s.repoOrgs ? { '#rorg': 'repoOrgs' } : {}), ...(typeof s.ci === 'boolean' ? { '#ci': 'ci' } : {}), ...(s.memory ? { '#mem': 'memory' } : {}), ...(s.memoryAgent ? { '#mag': 'memoryAgent' } : {}), ...(typeof s.memoryHidden === 'boolean' ? { '#mh': 'memoryHidden' } : {}),
-          ...(s.memoryBatch ? { '#mb': 'memoryBatch' } : {}), ...(s.memoryCompact ? { '#mc': 'memoryCompact' } : {}), ...(s.tagMax !== undefined ? { '#tm': 'tagMax' } : {}), ...(s.relayMax !== undefined ? { '#rx': 'relayMax' } : {}), ...(s.modulesOff ? { '#mo': 'modulesOff' } : {}), ...(s.modulesIn ? { '#mi': 'modulesIn' } : {}) },
-        ExpressionAttributeValues: { ':n': s.name ?? s.id, ':about': s.about ?? '', ':m': s.members, ':t': s.trusted, ':co': s.contributors ?? [], ':a': s.agents ?? [s.defaultAgent], ':d': s.defaultAgent,
-          ':names': s.names ?? {}, ':roles': s.roles ?? {}, ':ar2': s.agentRoles ?? {}, ':av': s.avatars ?? {}, ':aav': s.agentAvatars ?? {}, ':nt': s.nontech ?? [], ':adm': s.admins ?? [], ':v': s.version, ':e': expected, ...(s.archived ? { ':ar': s.archived } : {}), ...(s.parallel ? { ':par': s.parallel } : {}),
+          ...(s.memoryBatch ? { '#mb': 'memoryBatch' } : {}), ...(s.memoryCompact ? { '#mc': 'memoryCompact' } : {}), ...(s.tagMax !== undefined ? { '#tm': 'tagMax' } : {}), ...(s.relayMax !== undefined ? { '#rx': 'relayMax' } : {}), ...(typeof s.logsAgent === 'string' ? { '#lga': 'logsAgent' } : {}), ...(s.modulesOff ? { '#mo': 'modulesOff' } : {}), ...(s.modulesIn ? { '#mi': 'modulesIn' } : {}), ...(s.approvals ? { '#apv': 'approvals' } : {}), ...(s.agentOwners ? { '#aow': 'agentOwners' } : {}) },
+        ExpressionAttributeValues: { ':n': s.name ?? s.id, ':about': s.about ?? '', ':m': s.members, ':t': s.trusted, ':co': s.contributors ?? [], ':a': agentsOf(s), ':d': s.defaultAgent ?? '',
+          ':names': s.names ?? {}, ':roles': s.roles ?? {}, ':ar2': s.agentRoles ?? {}, ':av': s.avatars ?? {}, ':aav': s.agentAvatars ?? {}, ':nt': s.nontech ?? [], ':adm': s.admins ?? [], ':v': s.version, ':ic': s.icon ?? '', ':e': expected, ...(s.archived ? { ':ar': s.archived } : {}), ...(s.parallel ? { ':par': s.parallel } : {}),
           ...(s.driver ? { ':drv': s.driver } : {}), ...(s.identities ? { ':ids': s.identities } : {}),
           ...(s.repos ? { ':repos': s.repos } : {}), ...(s.repoOrgs ? { ':rorg': s.repoOrgs } : {}), ...(typeof s.ci === 'boolean' ? { ':ci': s.ci } : {}), ...(s.memory ? { ':mem': s.memory } : {}), ...(s.memoryAgent ? { ':mag': s.memoryAgent } : {}), ...(typeof s.memoryHidden === 'boolean' ? { ':mh': s.memoryHidden } : {}),
-          ...(s.memoryBatch ? { ':mb': s.memoryBatch } : {}), ...(s.memoryCompact ? { ':mc': s.memoryCompact } : {}), ...(s.tagMax !== undefined ? { ':tm': s.tagMax } : {}), ...(s.relayMax !== undefined ? { ':rx': s.relayMax } : {}), ...(s.modulesOff ? { ':mo': s.modulesOff } : {}), ...(s.modulesIn ? { ':mi': s.modulesIn } : {}) } }));
+          ...(s.memoryBatch ? { ':mb': s.memoryBatch } : {}), ...(s.memoryCompact ? { ':mc': s.memoryCompact } : {}), ...(s.tagMax !== undefined ? { ':tm': s.tagMax } : {}), ...(s.relayMax !== undefined ? { ':rx': s.relayMax } : {}), ...(typeof s.logsAgent === 'string' ? { ':lga': s.logsAgent } : {}), ...(s.modulesOff ? { ':mo': s.modulesOff } : {}), ...(s.modulesIn ? { ':mi': s.modulesIn } : {}), ...(s.approvals ? { ':apv': s.approvals } : {}), ...(s.agentOwners ? { ':aow': s.agentOwners } : {}) } }));
       return true;
     } catch (e: any) { if (failed(e)) return false; throw e; }
+  },
+  async setSpaceGitlab(space, on) {
+    try {
+      await doc.send(new UpdateCommand({ TableName: TABLE, Key: { pk: `SPACE#${space}`, sk: 'META' }, UpdateExpression: on ? 'SET #g = :t' : 'REMOVE #g',
+        ConditionExpression: 'attribute_exists(pk)', ExpressionAttributeNames: { '#g': 'gitlab' }, ...(on ? { ExpressionAttributeValues: { ':t': true } } : {}) }));
+    } catch (e: any) { if (!failed(e)) throw e; }
   },
   async setProfile(space, user, name, role, avatar) {
     const Key = { pk: `SPACE#${space}`, sk: 'META' };
@@ -304,8 +485,9 @@ export const store: Store = {
     const now = Math.floor(Date.now() / 1000);
     return (r.Items ?? []).filter(i => i.ttl > now).map(i => String(i.sk).slice(5));
   },
-  async getThread(id) { const i = await get(`THREAD#${id}`, 'META'); if (!i) return null; const { pk, sk, ...t } = i; return t as any },
+  async getThread(id) { const i = await get(`THREAD#${id}`, 'META'); if (!i) return null; const { pk, sk, ...t } = i; rememberSpace(id, t.space); return t as any },
   async putThread(thread, expected) {
+    rememberSpace(thread.id, thread.space);
     try {
       await doc.send(new PutCommand({
         TableName: TABLE, Item: { pk: `THREAD#${thread.id}`, sk: 'META', ...thread },
@@ -358,8 +540,9 @@ export const store: Store = {
     let start: Record<string, any> | undefined;
     do {
       const r = await doc.send(new QueryCommand({ TableName: TABLE, KeyConditionExpression: 'pk = :p AND begins_with(sk, :t)', ExclusiveStartKey: start,
-        FilterExpression: 'updatedAt >= :s', ProjectionExpression: 'id, #sp, #k, #f, title, author, #o, #st, archived, outcome, #u, updatedAt, version, #tg, #hd',
-        ExpressionAttributeNames: { '#sp': 'space', '#k': 'kind', '#f': 'from', '#o': 'owner', '#st': 'state', '#u': 'usage', '#tg': 'tags', '#hd': 'heading' },
+        // `access` (private conversation): every reader of this list filters on it (hub/src/access.ts).
+        FilterExpression: 'updatedAt >= :s', ProjectionExpression: 'id, #sp, #k, #f, title, author, #o, #st, archived, outcome, #u, updatedAt, version, #tg, #hd, #ac',
+        ExpressionAttributeNames: { '#sp': 'space', '#k': 'kind', '#f': 'from', '#o': 'owner', '#st': 'state', '#u': 'usage', '#tg': 'tags', '#hd': 'heading', '#ac': 'access' },
         ExpressionAttributeValues: { ':p': `SPACE#${space}`, ':t': 'THREAD#', ':s': since } }));
       out.push(...(r.Items ?? []) as PublicThread[]);
       start = r.LastEvaluatedKey;
@@ -386,22 +569,22 @@ export const store: Store = {
   async upsertMessage(m: Message) {
     // sk = MSG#<id>: ids are sortable in time, a rewrite (streaming) keeps its place and its timestamp.
     const rev = m.rev ?? 0;
+    const sp = await spaceOf(m.thread); // search delta (GSI bySpace): space + last write time
     let r;
     try {
       r = await doc.send(new UpdateCommand({
         TableName: TABLE, Key: { pk: `THREAD#${m.thread}`, sk: `MSG#${m.id}` },
         // files: written only when provided (a re-edit without attachments does not erase them)
-        UpdateExpression: 'SET #t = :t, #id = :id, #th = :th, author = :a, #ty = :ty, ask = :ask, propose = :pr, #at = if_not_exists(#at, :at), #rev = :rev' + (m.files?.length ? ', files = :files' : '') + (m.about ? ', #ab = :ab' : '') + (m.gh ? ', gh = :gh' : '') + (m.newIssue ? ', newIssue = :ni' : '') + (m.plan ? ', #pl = :pl' : '') + (m.elevation ? ', #el = :el' : '') + (m.stop ? ', #sp = :sp' : '') + (m.secret ? ', #sc = :sc' : '') + (m.preview ? ', #pv = :pv' : '') + (m.ci ? ', ci = :ci' : '') + (m.edited ? ', edited = :ed' : '') + (m.notice ? ', notice = :nt' : '') + (m.plugin ? ', #pg = :pg' : '') + (m.origin ? ', #og = :og' : '') + (m.applet ? ', #ap = :ap' : '') + (m.reminder ? ', #rm = :rm' : '') + (m.voiceAsk ? ', voiceAsk = :va' : '') + (m.relayCap !== undefined ? ', relayCap = :rc' : ''),
+        UpdateExpression: 'SET #t = :t, #id = :id, #th = :th, author = :a, #ty = :ty, ask = :ask, propose = :pr, #at = if_not_exists(#at, :at), #rev = :rev' + (m.files?.length ? ', files = :files' : '') + (m.about ? ', #ab = :ab' : '') + (m.gh ? ', gh = :gh' : '') + (m.newIssue ? ', newIssue = :ni' : '') + (m.newAction ? ', newAction = :na' : '') + (m.plan ? ', #pl = :pl' : '') + (m.elevation ? ', #el = :el' : '') + (m.stop ? ', #sp = :sp' : '') + (m.secret ? ', #sc = :sc' : '') + (m.preview ? ', #pv = :pv' : '') + (m.ci ? ', ci = :ci' : '') + (m.edited ? ', edited = :ed' : '') + (m.notice ? ', notice = :nt' : '') + (m.plugin ? ', #pg = :pg' : '') + (m.origin ? ', #og = :og' : '') + (m.replyTo ? ', replyTo = :rt' : '') + (m.applet ? ', #ap = :ap' : '') + (m.reminder ? ', #rm = :rm' : '') + (m.doc ? ', #dc = :dc' : '') + (m.voiceAsk ? ', voiceAsk = :va' : '') + (m.voiceReply ? ', voiceReply = :vr' : '') + (m.relayCap !== undefined ? ', relayCap = :rc' : '') + (m.welcome ? ', #wl = :wl' : '') + (sp ? ', #spc = :spc, wt = :wt' : ''),
         // An older edit (lower rev) must never overwrite the latest one.
         ConditionExpression: 'attribute_not_exists(#rev) OR #rev < :rev OR :rev = :zero',
-        ExpressionAttributeNames: { '#t': 'text', '#id': 'id', '#th': 'thread', '#ty': 'type', '#at': 'at', '#rev': 'rev', ...(m.about ? { '#ab': 'about' } : {}), ...(m.stop ? { '#sp': 'stop' } : {}), ...(m.secret ? { '#sc': 'secret' } : {}), ...(m.preview ? { '#pv': 'preview' } : {}), ...(m.plugin ? { '#pg': 'plugin' } : {}), ...(m.plan ? { '#pl': 'plan' } : {}), ...(m.elevation ? { '#el': 'elevation' } : {}), ...(m.origin ? { '#og': 'origin' } : {}), ...(m.applet ? { '#ap': 'applet' } : {}), ...(m.reminder ? { '#rm': 'reminder' } : {}) },
-        ExpressionAttributeValues: { ':t': m.text, ':id': m.id, ':th': m.thread, ':a': m.author, ':ty': m.type, ':ask': m.ask ?? null, ':pr': m.propose ?? null, ':at': m.at, ...(m.files?.length ? { ':files': m.files } : {}), ...(m.about ? { ':ab': m.about } : {}), ...(m.gh ? { ':gh': m.gh } : {}), ...(m.newIssue ? { ':ni': m.newIssue } : {}), ...(m.plan ? { ':pl': m.plan } : {}), ...(m.elevation ? { ':el': m.elevation } : {}), ...(m.stop ? { ':sp': m.stop } : {}), ...(m.secret ? { ':sc': m.secret } : {}), ...(m.preview ? { ':pv': m.preview } : {}), ...(m.ci ? { ':ci': m.ci } : {}), ...(m.edited ? { ':ed': m.edited } : {}), ...(m.notice ? { ':nt': true } : {}), ...(m.plugin ? { ':pg': m.plugin } : {}), ...(m.origin ? { ':og': m.origin } : {}), ...(m.applet ? { ':ap': m.applet } : {}), ...(m.reminder ? { ':rm': m.reminder } : {}), ...(m.voiceAsk ? { ':va': true } : {}), ...(m.relayCap !== undefined ? { ':rc': m.relayCap } : {}), ':rev': rev, ':zero': 0 },
+        ExpressionAttributeNames: { '#t': 'text', '#id': 'id', '#th': 'thread', '#ty': 'type', '#at': 'at', '#rev': 'rev', ...(m.about ? { '#ab': 'about' } : {}), ...(m.stop ? { '#sp': 'stop' } : {}), ...(m.secret ? { '#sc': 'secret' } : {}), ...(m.preview ? { '#pv': 'preview' } : {}), ...(m.plugin ? { '#pg': 'plugin' } : {}), ...(m.plan ? { '#pl': 'plan' } : {}), ...(m.elevation ? { '#el': 'elevation' } : {}), ...(m.origin ? { '#og': 'origin' } : {}), ...(m.applet ? { '#ap': 'applet' } : {}), ...(m.reminder ? { '#rm': 'reminder' } : {}), ...(m.doc ? { '#dc': 'doc' } : {}), ...(m.welcome ? { '#wl': 'welcome' } : {}), ...(sp ? { '#spc': 'space' } : {}) },
+        ExpressionAttributeValues: { ':t': m.text, ':id': m.id, ':th': m.thread, ':a': m.author, ':ty': m.type, ':ask': m.ask ?? null, ':pr': m.propose ?? null, ':at': m.at, ...(m.files?.length ? { ':files': m.files } : {}), ...(m.about ? { ':ab': m.about } : {}), ...(m.gh ? { ':gh': m.gh } : {}), ...(m.newIssue ? { ':ni': m.newIssue } : {}), ...(m.newAction ? { ':na': m.newAction } : {}), ...(m.plan ? { ':pl': m.plan } : {}), ...(m.elevation ? { ':el': m.elevation } : {}), ...(m.stop ? { ':sp': m.stop } : {}), ...(m.secret ? { ':sc': m.secret } : {}), ...(m.preview ? { ':pv': m.preview } : {}), ...(m.ci ? { ':ci': m.ci } : {}), ...(m.edited ? { ':ed': m.edited } : {}), ...(m.notice ? { ':nt': true } : {}), ...(m.plugin ? { ':pg': m.plugin } : {}), ...(m.origin ? { ':og': m.origin } : {}), ...(m.replyTo ? { ':rt': m.replyTo } : {}), ...(m.applet ? { ':ap': m.applet } : {}), ...(m.reminder ? { ':rm': m.reminder } : {}), ...(m.doc ? { ':dc': m.doc } : {}), ...(m.voiceAsk ? { ':va': true } : {}), ...(m.voiceReply ? { ':vr': true } : {}), ...(m.relayCap !== undefined ? { ':rc': m.relayCap } : {}), ...(m.welcome ? { ':wl': m.welcome } : {}), ...(sp ? { ':spc': sp, ':wt': Date.now() } : {}), ':rev': rev, ':zero': 0 },
         ReturnValues: 'ALL_NEW',
       }));
     } catch (e: any) { if (e?.name === 'ConditionalCheckFailedException') return null; throw e; }
-    const { pk, sk, ...stored } = r.Attributes as any;
-    if (stored.ask === null) delete stored.ask;
-    return { created: stored.at === m.at, message: stored as Message };
+    const stored = toMessage(r.Attributes!);
+    return { created: stored.at === m.at, message: stored };
   },
   // CI follow-up: one item per thread and repo, TTL one day after the deadline (a watch the poller never ended goes).
   async putCiWatch(w) {
@@ -461,6 +644,26 @@ export const store: Store = {
       return true;
     } catch (e: any) { if (failed(e)) return false; throw e; }
   },
+  // Turns in progress: one item per agent and thread, TTL a week after the start (a watch whose end never came goes).
+  async putTurnWatch(w) {
+    await doc.send(new PutCommand({ TableName: TABLE, Item: { pk: 'TURNWATCH', sk: `${w.thread}#${w.agent}`, ...w, ttl: Math.floor(w.since / 1000) + 7 * 86_400 } }));
+  },
+  async listTurnWatches() {
+    const out: StoredTurnWatch[] = [];
+    let start: Record<string, any> | undefined;
+    do {
+      const r = await doc.send(new QueryCommand({ TableName: TABLE, KeyConditionExpression: 'pk = :p', ExpressionAttributeValues: { ':p': 'TURNWATCH' }, ExclusiveStartKey: start }));
+      for (const { pk, sk, ttl: _, ...w } of r.Items ?? []) out.push(w as StoredTurnWatch);
+      start = r.LastEvaluatedKey;
+    } while (start);
+    return out;
+  },
+  async deleteTurnWatch(thread, agent, since) {
+    try {
+      await doc.send(new DeleteCommand({ TableName: TABLE, Key: { pk: 'TURNWATCH', sk: `${thread}#${agent}` }, ...(since === null ? {} : { ConditionExpression: 'since = :s', ExpressionAttributeValues: { ':s': since } }) }));
+      return true;
+    } catch (e: any) { if (failed(e)) return false; throw e; }
+  },
   async deleteCiWatch(thread, repo, sha) {
     try {
       await doc.send(new DeleteCommand({ TableName: TABLE, Key: { pk: 'CIWATCH', sk: `${thread}#${repo}` }, ConditionExpression: 'sha = :s', ExpressionAttributeValues: { ':s': sha } }));
@@ -512,6 +715,17 @@ export const store: Store = {
   },
   async getGithub(space) { const i = await get(`SPACE#${space}`, 'GITHUB'); if (!i) return null; const { pk, sk, ...s } = i; return s as GhSnapshot },
   async putGithub(s) { await doc.send(new PutCommand({ TableName: TABLE, Item: { pk: `SPACE#${s.space}`, sk: 'GITHUB', ...s } })) },
+  async setSpaceGithub(space, github) {
+    try {
+      // The space and the poller's index together (like scripts/attach-github.ts, without the version bump).
+      await doc.send(new TransactWriteCommand({ TransactItems: [
+        { Update: { TableName: TABLE, Key: { pk: `SPACE#${space}`, sk: 'META' }, ConditionExpression: 'attribute_exists(pk)',
+          ...(github ? { UpdateExpression: 'SET #g = :g', ExpressionAttributeValues: { ':g': github } } : { UpdateExpression: 'REMOVE #g' }), ExpressionAttributeNames: { '#g': 'github' } } },
+        { Update: { TableName: TABLE, Key: { pk: 'INDEX', sk: 'GITHUB' }, UpdateExpression: github ? 'ADD #s :s' : 'DELETE #s :s', ExpressionAttributeNames: { '#s': 'spaces' }, ExpressionAttributeValues: { ':s': new Set([space]) } } },
+      ] }));
+      return true;
+    } catch (e: any) { if (failed(e)) return false; throw e; }
+  },
   // Personal pins: USER#<sub> / PIN#<thread>, kept even when unpinned (on: false) for the `at` guard.
   async listPins(user, space) {
     const r = await doc.send(new QueryCommand({ TableName: TABLE, KeyConditionExpression: 'pk = :p AND begins_with(sk, :k)', FilterExpression: '#s = :s',
@@ -543,6 +757,19 @@ export const store: Store = {
       return true;
     } catch (e: any) { if (e?.name === 'ConditionalCheckFailedException') return false; throw e; }
   },
+  // Personal groups of spaces (hub/src/spacegroups.ts): USER#<sub> / SPGROUPS {groups, order, at}, one item per person,
+  // replaced whole, only by a more recent edit (same `at` guard as the mutes).
+  async getSpaceGroups(user) {
+    const i = await get(`USER#${user}`, 'SPGROUPS');
+    return i && Array.isArray(i.groups) && typeof i.at === 'number' ? { groups: i.groups, ...(Array.isArray(i.order) ? { order: i.order } : {}), at: i.at } : null;
+  },
+  async putSpaceGroups(user, g) {
+    try {
+      await doc.send(new PutCommand({ TableName: TABLE, Item: { pk: `USER#${user}`, sk: 'SPGROUPS', groups: g.groups, ...(g.order ? { order: g.order } : {}), at: g.at },
+        ConditionExpression: 'attribute_not_exists(#at) OR #at < :at', ExpressionAttributeNames: { '#at': 'at' }, ExpressionAttributeValues: { ':at': g.at } }));
+      return true;
+    } catch (e: any) { if (e?.name === 'ConditionalCheckFailedException') return false; throw e; }
+  },
   // Personal read marks: USER#<sub> / SEEN#<space>#<thread> {at}, only moving forward (same guard as pins).
   async seenMarks(user, space, threads) {
     return (await batchGet([...new Set(threads)].map(t => ({ pk: `USER#${user}`, sk: `SEEN#${space}#${t}` })))).map(i => ({ thread: i.thread, at: i.at }));
@@ -558,13 +785,39 @@ export const store: Store = {
   // re-subscribes while alerts are on): a device nobody opens for PUSH_TTL_S disappears by itself.
   async listPushes(user) {
     const r = await doc.send(new QueryCommand({ TableName: TABLE, KeyConditionExpression: 'pk = :p AND begins_with(sk, :k)', ExpressionAttributeValues: { ':p': `USER#${user}`, ':k': 'PUSH#' } }));
-    return (r.Items ?? []).map(i => ({ id: i.id, endpoint: i.endpoint, keys: { p256dh: i.p256dh, auth: i.auth }, lang: i.lang, at: i.at }));
+    return (r.Items ?? []).map(i => ({ id: i.id, endpoint: i.endpoint, keys: { p256dh: i.p256dh, auth: i.auth }, lang: i.lang, at: i.at, ...(typeof i.visibleAt === 'number' ? { visibleAt: i.visibleAt } : {}), ...(typeof i.visibleThread === 'string' ? { visibleThread: i.visibleThread } : {}) }));
   },
   async putPush(user, x) {
     await doc.send(new PutCommand({ TableName: TABLE, Item: { pk: `USER#${user}`, sk: `PUSH#${x.id}`, id: x.id, endpoint: x.endpoint, p256dh: x.keys.p256dh, auth: x.keys.auth,
-      lang: x.lang, at: x.at, ttl: Math.floor(x.at / 1000) + PUSH_TTL_S } }));
+      lang: x.lang, at: x.at, ...(x.visibleAt ? { visibleAt: x.visibleAt } : {}), ...(x.visibleThread ? { visibleThread: x.visibleThread } : {}), ttl: Math.floor(x.at / 1000) + PUSH_TTL_S } }));
   },
   async deletePush(user, id) { await doc.send(new DeleteCommand({ TableName: TABLE, Key: { pk: `USER#${user}`, sk: `PUSH#${id}` } })) },
+  // History of the notifications (protocol/notiflog.ts): USER#<sub> / NOTIF#<13-digit ms>-<hash>, one item per recipient,
+  // gone by the table's TTL NOTIF_TTL_MS after it rang; USER#<sub> / NOTIFSEEN {at} = the menu last opened.
+  async putNotifs(users, n) {
+    const ttl = Math.floor((n.at + NOTIF_TTL_MS) / 1000);
+    await Promise.all([...new Set(users)].map(u => doc.send(new PutCommand({ TableName: TABLE, Item: { pk: `USER#${u}`, sk: `NOTIF#${n.id}`, ...n, ttl } }))));
+  },
+  async listNotifs(user, limit) {
+    const r = await doc.send(new QueryCommand({ TableName: TABLE, KeyConditionExpression: 'pk = :p AND begins_with(sk, :k)',
+      ExpressionAttributeValues: { ':p': `USER#${user}`, ':k': 'NOTIF#' }, ScanIndexForward: false, Limit: limit }));
+    return (r.Items ?? []).map(({ pk: _p, sk: _s, ttl: _t, ...n }) => n as NotifRow);
+  },
+  async readNotif(user, id) {
+    try {
+      await doc.send(new UpdateCommand({ TableName: TABLE, Key: { pk: `USER#${user}`, sk: `NOTIF#${id}` }, UpdateExpression: 'SET #r = :t',
+        ConditionExpression: 'attribute_exists(pk)', ExpressionAttributeNames: { '#r': 'read' }, ExpressionAttributeValues: { ':t': true } }));
+      return true;
+    } catch (e: any) { if (e?.name === 'ConditionalCheckFailedException') return false; throw e; }
+  },
+  async notifSeen(user) { const i = await get(`USER#${user}`, 'NOTIFSEEN'); return typeof i?.at === 'number' ? i.at : 0 },
+  async putNotifSeen(user, at) {
+    try {
+      await doc.send(new PutCommand({ TableName: TABLE, Item: { pk: `USER#${user}`, sk: 'NOTIFSEEN', at },
+        ConditionExpression: 'attribute_not_exists(#at) OR #at < :at', ExpressionAttributeNames: { '#at': 'at' }, ExpressionAttributeValues: { ':at': at } }));
+      return true;
+    } catch (e: any) { if (e?.name === 'ConditionalCheckFailedException') return false; throw e; }
+  },
   async putPreview(x) {
     await doc.send(new PutCommand({ TableName: TABLE, Item: { pk: `PREVIEW#${x.session}`, sk: 'META', ...x, ttl: Math.floor(x.at / 1000) + PREVIEW_SESSION_S } }));
   },
@@ -907,7 +1160,13 @@ export const store: Store = {
   async putFlowStatus(space, st) {
     await doc.send(new PutCommand({ TableName: TABLE, Item: { pk: `SPACE#${space}`, sk: `FLOWSTAT#${st.agent}`, ...st } }));
   },
-  async deleteMessage(thread, id) { await doc.send(new DeleteCommand({ TableName: TABLE, Key: { pk: `THREAD#${thread}`, sk: `MSG#${id}` } })) },
+  async deleteMessage(thread, id) {
+    const r = await doc.send(new DeleteCommand({ TableName: TABLE, Key: { pk: `THREAD#${thread}`, sk: `MSG#${id}` }, ReturnValues: 'ALL_OLD' }));
+    // Tombstone in the search delta (GSI bySpace): the nightly snapshot and the search drop the message.
+    const sp = r.Attributes?.space;
+    if (typeof sp === 'string') await doc.send(new PutCommand({ TableName: TABLE, Item: { pk: `GONE#${sp}`, sk: `${thread}#${id}`, space: sp, wt: Date.now(), id, thread, gone: true,
+      ttl: Math.floor(Date.now() / 1000) + TOMBSTONE_TTL_S } }));
+  },
   async setSubtopic(thread, id, topic) {
     try {
       await doc.send(new UpdateCommand({ TableName: TABLE, Key: { pk: `THREAD#${thread}`, sk: `MSG#${id}` }, UpdateExpression: 'SET subtopic = :t',
@@ -915,90 +1174,53 @@ export const store: Store = {
       return true;
     } catch (e: any) { if (e?.name === 'ConditionalCheckFailedException') return false; throw e; }
   },
-  async eraseMessage(thread, id, rev, deleted) {
+  async pollWrite(thread, id, w) {
+    const vote = 'key' in w;
     try {
       const r = await doc.send(new UpdateCommand({ TableName: TABLE, Key: { pk: `THREAD#${thread}`, sk: `MSG#${id}` },
-        UpdateExpression: 'SET #t = :e, #rev = :rev, deleted = :d REMOVE files, edited',
-        ConditionExpression: 'attribute_exists(sk) AND (#rev = :old OR (attribute_not_exists(#rev) AND :old = :zero))',
-        ExpressionAttributeNames: { '#t': 'text', '#rev': 'rev' },
-        ExpressionAttributeValues: { ':e': '', ':rev': rev, ':old': rev - 1, ':zero': 0, ':d': deleted }, ReturnValues: 'ALL_NEW' }));
-      const { pk, sk, ...m } = r.Attributes as any;
-      if (m.ask === null) delete m.ask; // like upsertMessage
-      return m as Message;
+        UpdateExpression: (vote ? 'SET #ask.#poll.#votes.#k = :v' : 'SET #ask.#poll.#closed = :v') + ' ADD #rev :one',
+        ConditionExpression: 'attribute_exists(#ask.#poll.#votes) AND attribute_not_exists(#ask.#poll.#closed)',
+        ExpressionAttributeNames: { '#ask': 'ask', '#poll': 'poll', '#votes': 'votes', '#closed': 'closed', '#rev': 'rev', ...(vote ? { '#k': w.key } : {}) },
+        ExpressionAttributeValues: { ':v': vote ? w.vote : w.closed, ':one': 1 }, ReturnValues: 'ALL_NEW' }));
+      return toMessage(r.Attributes!);
     } catch (e: any) { if (e?.name === 'ConditionalCheckFailedException') return null; throw e; }
   },
-  async getMessage(thread, id) { const i = await get(`THREAD#${thread}`, `MSG#${id}`); if (!i) return null; const { pk, sk, ...m } = i; return m as Message },
+  async eraseMessage(thread, id, rev, deleted) {
+    const sp = await spaceOf(thread); // search delta: the erasure is a write like any other
+    try {
+      const r = await doc.send(new UpdateCommand({ TableName: TABLE, Key: { pk: `THREAD#${thread}`, sk: `MSG#${id}` },
+        UpdateExpression: 'SET #t = :e, #rev = :rev, deleted = :d' + (sp ? ', #spc = :spc, wt = :wt' : '') + ' REMOVE files, edited',
+        ConditionExpression: 'attribute_exists(sk) AND (#rev = :old OR (attribute_not_exists(#rev) AND :old = :zero))',
+        ExpressionAttributeNames: { '#t': 'text', '#rev': 'rev', ...(sp ? { '#spc': 'space' } : {}) },
+        ExpressionAttributeValues: { ':e': '', ':rev': rev, ':old': rev - 1, ':zero': 0, ':d': deleted, ...(sp ? { ':spc': sp, ':wt': Date.now() } : {}) }, ReturnValues: 'ALL_NEW' }));
+      return toMessage(r.Attributes!);
+    } catch (e: any) { if (e?.name === 'ConditionalCheckFailedException') return null; throw e; }
+  },
+  async getMessage(thread, id) { const i = await get(`THREAD#${thread}`, `MSG#${id}`); if (!i) return null; return toMessage(i) },
   async lastMessages(thread, n, before) {
     // DynamoDB refuses a key attribute in a FilterExpression: `before` is a key range (BETWEEN is inclusive, so one
     // more item is read and `before` itself dropped here).
     const r = await doc.send(new QueryCommand({ TableName: TABLE, ScanIndexForward: false, Limit: before ? n + 1 : n,
       ...(before ? { KeyConditionExpression: 'pk = :p AND sk BETWEEN :m AND :b', ExpressionAttributeValues: { ':p': `THREAD#${thread}`, ':b': `MSG#${before}`, ':m': 'MSG#' } }
         : { KeyConditionExpression: 'pk = :p AND begins_with(sk, :m)', ExpressionAttributeValues: { ':p': `THREAD#${thread}`, ':m': 'MSG#' } }) }));
-    return (r.Items ?? []).filter(i => i.sk !== `MSG#${before}`).slice(0, n).reverse().map(({ pk, sk, ...m }) => m as Message);
+    return (r.Items ?? []).filter(i => i.sk !== `MSG#${before}`).slice(0, n).reverse().map(toMessage);
   },
-  // Search. One space with at most SEARCH_QUERY_MAX_THREADS threads (⌘K scoped to a space, or a person who sees only
-  // one): Query its thread index rows, then each thread's MSG# rows, SEARCH_QUERY_CONCURRENCY at a time. Otherwise one
-  // parallel Scan of the whole table (message rows + thread index rows; the router filters by membership). Measured
-  // Nov 2026 in the warm hub Lambda (table 9 MB, 11.8k messages): Scan 400-490 ms / 1104 read units; Query 6-70 ms and
-  // 1-4 units on spaces of 1-6 threads, but 1.7-2.7 s / 407 units on 722 threads (~3 ms a thread), hence the cap: a
-  // bigger space keeps the Scan (its index read is ~1 call, wasted). The Query path is CPU-bound, not network-bound: on
-  // 722 threads it burns 1.0-1.8 s of CPU (~1.5 ms per call: signing, TLS, parsing), ~58 % of its wall time, i.e. the
-  // whole vCPU share of 1024 MB; even a full vCPU (1769 MB) would stay above the Scan. Both paths log `search_read`
-  // (ms, cpu ms, read units).
-  async searchCorpus(spaces) {
-    const t0 = Date.now(), cpu0 = process.cpuUsage();
-    let threads: SearchThread[] = [], messages: SearchMessage[] = [], units = 0, calls = 0, path = 'scan';
-    const count = (r: { ConsumedCapacity?: { CapacityUnits?: number } }) => { units += r.ConsumedCapacity?.CapacityUnits ?? 0; calls++; };
-    if (spaces.length === 1) {
-      let start: Record<string, any> | undefined;
-      do {
-        const r = await doc.send(new QueryCommand({ TableName: TABLE, KeyConditionExpression: 'pk = :p AND begins_with(sk, :t)', ExclusiveStartKey: start,
-          ProjectionExpression: 'id, #sp, title, #k, updatedAt', ExpressionAttributeNames: { '#sp': 'space', '#k': 'kind' },
-          ExpressionAttributeValues: { ':p': `SPACE#${spaces[0]}`, ':t': 'THREAD#' }, ReturnConsumedCapacity: 'TOTAL' }));
-        count(r); threads.push(...(r.Items ?? []) as SearchThread[]);
-        start = r.LastEvaluatedKey;
-      } while (start);
-      if (threads.length <= SEARCH_QUERY_MAX_THREADS) {
-        path = 'query';
-        let next = 0;
-        await Promise.all(Array.from({ length: Math.min(SEARCH_QUERY_CONCURRENCY, threads.length) }, async () => {
-          while (next < threads.length) {
-            const thread = threads[next++].id;
-            let start: Record<string, any> | undefined;
-            do {
-              const r = await doc.send(new QueryCommand({ TableName: TABLE, KeyConditionExpression: 'pk = :p AND begins_with(sk, :m)', ExclusiveStartKey: start,
-                ProjectionExpression: 'id, #th, author, #ty, #tx, files, #at', ExpressionAttributeNames: { '#th': 'thread', '#ty': 'type', '#tx': 'text', '#at': 'at' },
-                ExpressionAttributeValues: { ':p': `THREAD#${thread}`, ':m': 'MSG#' }, ReturnConsumedCapacity: 'TOTAL' }));
-              count(r); messages.push(...(r.Items ?? []) as SearchMessage[]);
-              start = r.LastEvaluatedKey;
-            } while (start);
-          }
-        }));
-      } else threads = [];
-    }
-    if (path === 'scan') {
-      await Promise.all(Array.from({ length: SEARCH_SEGMENTS }, async (_, segment) => {
-        let start: Record<string, any> | undefined;
-        do {
-          const r = await doc.send(new ScanCommand({ TableName: TABLE, Segment: segment, TotalSegments: SEARCH_SEGMENTS, ExclusiveStartKey: start,
-            FilterExpression: 'begins_with(sk, :m) OR (begins_with(pk, :s) AND begins_with(sk, :t))',
-            ProjectionExpression: 'pk, sk, id, #th, author, #ty, #tx, files, #at, #sp, title, #k, updatedAt',
-            ExpressionAttributeNames: { '#th': 'thread', '#ty': 'type', '#tx': 'text', '#at': 'at', '#sp': 'space', '#k': 'kind' },
-            ExpressionAttributeValues: { ':m': 'MSG#', ':s': 'SPACE#', ':t': 'THREAD#' }, ReturnConsumedCapacity: 'TOTAL' }));
-          count(r);
-          for (const { pk, sk, ...i } of r.Items ?? []) {
-            if (String(sk).startsWith('MSG#')) { if (String(pk).startsWith('THREAD#')) messages.push(i as SearchMessage); }
-            else threads.push(i as SearchThread);
-          }
-          start = r.LastEvaluatedKey;
-        } while (start);
-      }));
-    }
-    console.log('search_read', JSON.stringify({ path, spaces: spaces.length, threads: threads.length,
-      messages: messages.length, calls, units, ms: Date.now() - t0, cpu: Math.round((({ user, system }) => (user + system) / 1000)(process.cpuUsage(cpu0))) }));
-    return { threads, messages };
-  },
+  // Search: per space, the nightly snapshot on S3 plus the delta since its cutoff from the GSI bySpace, the delta
+  // winning (snapshotCorpus below, hub/src/searchsnap.ts). The router filters by membership and archive as before.
+  searchCorpus: spaces => snapshotCorpus(spaces),
 };
+
+// Content of the spaces sealed at the Store boundary (hub/src/encstore.ts) when the Lambda has the platform key
+// (KMS_KEY, infra/app.ts). Without it (a script, the Store contract on a sandbox table) the store is the raw one.
+const KMS_KEY = process.env.KMS_KEY;
+let kmsMaster: Promise<MasterKey> | null = null;
+const lazyKms: MasterKey = {
+  generate: async space => (await (kmsMaster ??= awsMasterKey(KMS_KEY!))).generate(space),
+  unwrap: async (space, wrapped) => (await (kmsMaster ??= awsMasterKey(KMS_KEY!))).unwrap(space, wrapped),
+};
+const crypt = KMS_KEY ? new Crypt(raw, lazyKms) : null;
+const sealer = crypt ? new Sealer(crypt) : null;
+export const store: Store = crypt ? encryptedStore(raw, crypt) : raw;
 
 export async function putConnection(connId: string, who: Principal) {
   await doc.send(new PutCommand({ TableName: TABLE, Item: { pk: `CONN#${connId}`, sk: 'META', principalKind: who.kind, principalId: who.id, ttl: ttl() } }));
@@ -1124,6 +1346,44 @@ async function elevationImpl(payload: Record<string, unknown>): Promise<any> {
 }
 export const elevation = ELEVATION_FUNCTION_ARN ? elevationImpl : undefined;
 
+/**
+ * `logs_read` (hub/src/logsread.ts): FilterLogEvents on each of the hub's log groups (LOG_GROUPS, infra/app.ts; the role
+ * may only FilterLogEvents on them), in parallel, LOGS_PAGES pages at most each, 8 s at most each. A group that fails is
+ * named in `failed`, the others still answer. `fn` = the Lambda's short name (`briefling-prod-message` → `message`).
+ */
+const LOG_GROUPS = (process.env.LOG_GROUPS ?? '').split(',').filter(Boolean);
+const LOGS_PAGES = 3;
+let cwl: CloudWatchLogsClient | undefined;
+async function readLogsImpl(q: { start: number; end: number; pattern: string }): Promise<LogsAnswer> {
+  cwl ??= new CloudWatchLogsClient({});
+  const one = async (group: string) => {
+    const fn = group.slice(group.lastIndexOf('-') + 1), events: RawLogEvent[] = [], signal = AbortSignal.timeout(8000);
+    let token: string | undefined, pages = 0;
+    do {
+      const r = await cwl!.send(new FilterLogEventsCommand({ logGroupName: group, startTime: q.start, endTime: q.end, filterPattern: q.pattern, nextToken: token, limit: 1000 }), { abortSignal: signal });
+      for (const e of r.events ?? []) if (typeof e.message === 'string' && typeof e.timestamp === 'number') events.push({ fn, at: e.timestamp, message: e.message });
+      token = r.nextToken;
+    } while (token && ++pages < LOGS_PAGES);
+    return { fn, events, more: !!token };
+  };
+  const got = await Promise.allSettled(LOG_GROUPS.map(one));
+  const out: LogsAnswer = { events: [], more: false, failed: [] };
+  got.forEach((g, i) => {
+    if (g.status === 'fulfilled') { out.events.push(...g.value.events); out.more ||= g.value.more; return; }
+    const fn = LOG_GROUPS[i].slice(LOG_GROUPS[i].lastIndexOf('-') + 1);
+    out.failed.push(fn); console.error('logs_group_failed', fn, (g.reason as Error)?.name);
+  });
+  return out;
+}
+export const readLogs = LOG_GROUPS.length ? readLogsImpl : undefined;
+
+/** Export of a space (hub/src/export.ts): the Export Lambda invoked asynchronously (no retry: a failed export is shown
+ *  failed, the lead starts another). */
+export const queueExport = process.env.EXPORT_FUNCTION ? async (job: { space: string; id: string }) => {
+  await exportLambda.send(new InvokeCommand({ FunctionName: process.env.EXPORT_FUNCTION, InvocationType: 'Event', Payload: new TextEncoder().encode(JSON.stringify(job)) }));
+} : undefined;
+const exportLambda = new LambdaClient({});
+
 export async function queueGithub(job: object) {
   if (!process.env.GITHUB_QUEUE_URL) return;
   await sqs.send(new SendMessageCommand({ QueueUrl: process.env.GITHUB_QUEUE_URL, MessageBody: JSON.stringify(job) }));
@@ -1146,6 +1406,16 @@ export const users: Users | undefined = POOL ? {
     do { // small pool (a few dozen people): 60 per page
       const r = await idp.send(new ListUsersCommand({ UserPoolId: POOL, Filter: 'cognito:user_status = "FORCE_CHANGE_PASSWORD"', AttributesToGet: ['sub'], PaginationToken: token }));
       for (const u of r.Users ?? []) { const s = subOf(u.Attributes); if (s) out.set(s, (u.UserLastModifiedDate ?? u.UserCreateDate ?? new Date()).getTime()); }
+      token = r.PaginationToken;
+    } while (token);
+    return out;
+  },
+  async emails() {
+    const out = new Map<string, string>();
+    let token: string | undefined;
+    do { // same small pool as pending(): 60 per page
+      const r = await idp.send(new ListUsersCommand({ UserPoolId: POOL, AttributesToGet: ['sub', 'email'], PaginationToken: token }));
+      for (const u of r.Users ?? []) { const s = subOf(u.Attributes), e = u.Attributes?.find(a => a.Name === 'email')?.Value; if (s && e) out.set(s, e); }
       token = r.PaginationToken;
     } while (token);
     return out;
@@ -1222,7 +1492,42 @@ export const files: Files | undefined = BUCKET ? {
     try { return await (await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }))).Body?.transformToByteArray() ?? null }
     catch (e) { if ((e as Error)?.name === 'NoSuchKey') return null; throw e }
   },
+  // Export (hub/src/export.ts): an attachment read as a stream. No ListBucket for the Export Lambda: a missing object
+  // answers AccessDenied, read as missing too.
+  async read(key) {
+    try { return ((await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }))).Body as AsyncIterable<Uint8Array> | undefined) ?? null }
+    catch (e) { if ((e as Error)?.name === 'NoSuchKey' || (e as Error)?.name === 'AccessDenied') return null; throw e }
+  },
+  writer: (key, mime) => s3Writer(BUCKET, key, mime),
+  async presignFor(key, f, seconds) {
+    const { type, disposition } = servedAs(f);
+    return getSignedUrl(s3, new GetObjectCommand({ Bucket: BUCKET, Key: key, ResponseContentType: type, ResponseContentDisposition: disposition }), { expiresIn: seconds });
+  },
 } : undefined;
+
+/** S3 multipart write: chunks buffered to PART_BYTES, one part sent at a time; under one part, a plain PutObject. */
+const PART_BYTES = 8 * 1024 * 1024;
+function s3Writer(Bucket: string, Key: string, ContentType: string): FileWriter {
+  let buf: Uint8Array[] = [], held = 0, total = 0, upload: string | undefined;
+  const parts: { ETag: string; PartNumber: number }[] = [];
+  const take = () => { const b = Buffer.concat(buf, held); buf = []; held = 0; return b };
+  async function send() {
+    if (!upload) upload = (await s3.send(new CreateMultipartUploadCommand({ Bucket, Key, ContentType }))).UploadId!;
+    const PartNumber = parts.length + 1;
+    const r = await s3.send(new UploadPartCommand({ Bucket, Key, UploadId: upload, PartNumber, Body: take() }));
+    parts.push({ ETag: r.ETag!, PartNumber });
+  }
+  return {
+    async write(chunk) { buf.push(chunk); held += chunk.length; total += chunk.length; if (held >= PART_BYTES) await send() },
+    async end() {
+      if (!upload) { await s3.send(new PutObjectCommand({ Bucket, Key, ContentType, Body: take() })); return total }
+      if (held) await send();
+      await s3.send(new CompleteMultipartUploadCommand({ Bucket, Key, UploadId: upload, MultipartUpload: { Parts: parts } }));
+      return total;
+    },
+    async abort() { buf = []; held = 0; if (upload) await s3.send(new AbortMultipartUploadCommand({ Bucket, Key, UploadId: upload })) },
+  };
+}
 // Site bucket (served by CloudFront): the pinned applets' manifests and icons only (hub/src/pinapp.ts). The role may
 // write `a/*` and nothing else of the site; 5 min of cache so a rename reaches the installed app soon.
 const SITE = process.env.SITE_BUCKET;
@@ -1233,3 +1538,95 @@ export const site: Site | undefined = SITE ? {
   },
   async remove(key) { if (!pinFileOk(key)) throw new Error('bad site key'); await s3.send(new DeleteObjectCommand({ Bucket: SITE, Key: key })) },
 } : undefined;
+
+
+// ---------------------------------------------------------------- search corpus: nightly snapshot + delta (hub/src/searchsnap.ts)
+// One gzipped JSON per space under `s/` of the files bucket, written by the first search after midnight; the search
+// reads it (kept in memory while its ETag holds) plus the GSI `bySpace` rows written since its cutoff.
+const snapshots = new Map<string, { etag: string; snap: Snapshot }>();
+type Meter = (r: { ConsumedCapacity?: { CapacityUnits?: number } }) => void;
+
+/** The stored snapshot of a space (null: none yet, or no bucket configured). */
+async function loadSnapshot(space: string): Promise<Snapshot | null> {
+  if (!BUCKET) return null;
+  const had = snapshots.get(space);
+  try {
+    const r = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: snapshotKey(space), ...(had ? { IfNoneMatch: had.etag } : {}) }));
+    const snap = JSON.parse(gunzipSync(await openSnapshot(crypt, space, Buffer.from(await r.Body!.transformToByteArray()))).toString('utf8')) as Snapshot;
+    snap.messages = snap.messages.map(withFolded); // a snapshot written before `folded`: folded once per container
+    snapshots.set(space, { etag: r.ETag ?? '', snap });
+    return snap;
+  } catch (e: any) {
+    if (had && e?.$metadata?.httpStatusCode === 304) return had.snap;
+    if (e?.name === 'NoSuchKey' || e?.$metadata?.httpStatusCode === 404) { snapshots.delete(space); return null; }
+    throw e;
+  }
+}
+
+/** Messages of a space written after `cutoff` (and the tombstones of the deleted ones), from the GSI. */
+async function readDelta(space: string, cutoff: number, meter: Meter): Promise<DeltaRow[]> {
+  const out: DeltaRow[] = [];
+  let start: Record<string, any> | undefined;
+  do {
+    const r = await doc.send(new QueryCommand({ TableName: TABLE, IndexName: SEARCH_BY_SPACE, ExclusiveStartKey: start,
+      KeyConditionExpression: '#sp = :s AND wt > :c', ProjectionExpression: 'id, #th, author, #ty, #tx, files, #at, wt, gone',
+      ExpressionAttributeNames: { '#sp': 'space', '#th': 'thread', '#ty': 'type', '#tx': 'text', '#at': 'at' },
+      ExpressionAttributeValues: { ':s': space, ':c': cutoff }, ReturnConsumedCapacity: 'TOTAL' }));
+    meter(r); out.push(...(r.Items ?? []) as DeltaRow[]);
+    start = r.LastEvaluatedKey;
+  } while (start);
+  // Sealed texts opened here, below the Store: the snapshot folds and keeps the clear text (and is itself sealed).
+  return sealer ? Promise.all(out.map(m => m.gone ? m : sealer.openMessage(space, m))) : out;
+}
+
+/** The thread index rows of a space (what search filters by: membership and archive are checked by the router). */
+async function searchThreads(space: string, meter: Meter): Promise<SearchThread[]> {
+  const out: SearchThread[] = [];
+  let start: Record<string, any> | undefined;
+  do {
+    const r = await doc.send(new QueryCommand({ TableName: TABLE, KeyConditionExpression: 'pk = :p AND begins_with(sk, :t)', ExclusiveStartKey: start,
+      ProjectionExpression: 'id, #sp, title, #k, updatedAt, #ac', ExpressionAttributeNames: { '#sp': 'space', '#k': 'kind', '#ac': 'access' },
+      ExpressionAttributeValues: { ':p': `SPACE#${space}`, ':t': 'THREAD#' }, ReturnConsumedCapacity: 'TOTAL' }));
+    meter(r); out.push(...(r.Items ?? []) as SearchThread[]);
+    start = r.LastEvaluatedKey;
+  } while (start);
+  return out;
+}
+
+/**
+ * Search corpus of a space: snapshot merged with the delta since its cutoff, the delta winning. The first search after
+ * midnight UTC also folds the delta up to that midnight into a new snapshot and writes it (searchsnap.ts).
+ */
+async function spaceCorpus(space: string, meter: Meter, now: number) {
+  // A snapshot already in memory: its delta is read at the same time as the ETag check. A newer snapshot only moves the
+  // cutoff forward, so that delta is a superset of the right one and stays valid.
+  const had = snapshots.get(space)?.snap;
+  const early = had && resumable(had, now) ? had : null;
+  const [threads, stored, first] = await Promise.all([searchThreads(space, meter), loadSnapshot(space), early ? readDelta(space, early.cutoff, meter) : null]);
+  const snap = resumable(stored, now) ? stored : null; // too old: its tombstones expired, rebuilt from the whole index
+  const delta = first && snap && early && snap.cutoff >= early.cutoff ? first : await readDelta(space, snap?.cutoff ?? 0, meter);
+  let base = snap, wrote = false;
+  const midnight = lastMidnight(now);
+  if (BUCKET && snapshotDue(snap, midnight)) {
+    const next = nextSnapshot(space, snap, delta, new Set(threads.map(t => t.id)), midnight);
+    if (next) {
+      // Two Lambdas may both write it the same morning: each is a valid snapshot as of that midnight.
+      const r = await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: snapshotKey(space), Body: await sealSnapshot(crypt, space, gzipSync(JSON.stringify(next))), ContentType: 'application/octet-stream' }));
+      snapshots.set(space, { etag: r.ETag ?? '', snap: next });
+      base = next; wrote = true;
+    }
+  }
+  return { threads, messages: mergeDelta(base?.messages ?? [], delta), snap: !!snap, wrote, delta: delta.length };
+}
+
+export async function snapshotCorpus(spaces: string[]): Promise<{ threads: SearchThread[]; messages: SearchMessage[] }> {
+  const t0 = Date.now(), cpu0 = process.cpuUsage();
+  let units = 0, calls = 0;
+  const meter: Meter = r => { units += r.ConsumedCapacity?.CapacityUnits ?? 0; calls++; };
+  const parts = await Promise.all(spaces.map(s => spaceCorpus(s, meter, t0)));
+  const threads = parts.flatMap(p => p.threads), messages = parts.flatMap(p => p.messages);
+  console.log('search_read', JSON.stringify({ path: 'snap', spaces: spaces.length, threads: threads.length, messages: messages.length,
+    snaps: parts.filter(p => p.snap).length, wrote: parts.filter(p => p.wrote).length, delta: parts.reduce((n, p) => n + p.delta, 0), calls, units,
+    ms: Date.now() - t0, cpu: Math.round((({ user, system }) => (user + system) / 1000)(process.cpuUsage(cpu0))) }));
+  return { threads, messages };
+}

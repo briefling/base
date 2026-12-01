@@ -3,8 +3,8 @@
 //   briefling url          the admin's sign-in link (the token stays in the data folder, never in a service log)
 //   briefling install      a user service that starts it with the session (launchd / systemd --user, hub/src/service.ts)
 //   briefling uninstall    removes that service (the data stays)
-// Options: --port N, --data DIR (else BRIEFLING_PORT, BRIEFLING_DATA; every other setting is a BRIEFLING_* variable,
-// docs/self-hosted.md).
+// Options: --port N, --data DIR, --master-key FILE (else BRIEFLING_PORT, BRIEFLING_DATA, BRIEFLING_MASTER_KEY_FILE; every other setting is a BRIEFLING_* variable,
+// briefling.app/docs/self-hosted).
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -17,25 +17,27 @@ const VERSION = typeof __BRIEFLING_VERSION__ === 'string' ? __BRIEFLING_VERSION_
 
 const HELP = `briefling ${VERSION}: a hub where people and AI agents work together, on this machine.
 
-Usage: briefling [command] [--port N] [--data DIR]
+Usage: briefling [command] [--port N] [--data DIR] [--master-key FILE]
 
   start       run the server (default): http://127.0.0.1:8787, data in ${defaultDataDir(process.platform, {}, '~')}
   url         print the sign-in link of this machine's server
   install     start the server with your session (launchd on macOS, systemd --user on Linux)
   uninstall   remove that service (your data stays)
   --version   print the version
+  --master-key FILE   the content's master key, kept out of the data folder (openssl rand -base64 32 > FILE)
 
 Settings: BRIEFLING_* environment variables (port, data folder, OIDC sign-in...), see the README.
 `;
 
-export function parseArgs(argv: string[]): { cmd: string; port?: string; data?: string } {
-  const out: { cmd: string; port?: string; data?: string } = { cmd: 'start' };
+export function parseArgs(argv: string[]): { cmd: string; port?: string; data?: string; masterKey?: string } {
+  const out: { cmd: string; port?: string; data?: string; masterKey?: string } = { cmd: 'start' };
   let cmdSet = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const val = (name: string) => { const v = argv[++i]; if (v === undefined || v.startsWith('--')) throw new Error(`${name} needs a value`); return v };
     if (a === '--port') { out.port = val(a); if (!/^\d{1,5}$/.test(out.port) || Number(out.port) > 65535) throw new Error(`--port: a number from 0 to 65535, not ${out.port}`) }
     else if (a === '--data') out.data = val(a);
+    else if (a === '--master-key') out.masterKey = val(a);
     else if (a === '-h' || a === '--help') { out.cmd = 'help'; cmdSet = true }
     else if (a === '-v' || a === '--version') { out.cmd = 'version'; cmdSet = true }
     else if (!a.startsWith('-') && !cmdSet && ['start', 'url', 'install', 'uninstall', 'help', 'version'].includes(a)) { out.cmd = a; cmdSet = true }
@@ -49,6 +51,7 @@ async function main() {
   try { args = parseArgs(process.argv.slice(2)) } catch (e) { console.error(`briefling: ${(e as Error).message}`); process.exit(2) }
   const env = { ...process.env };
   if (args.port) env.BRIEFLING_PORT = args.port;
+  if (args.masterKey) env.BRIEFLING_MASTER_KEY_FILE = resolve(args.masterKey); // absolute: a service starts elsewhere
   const dataDir = resolve(args.data ?? defaultDataDir(process.platform, env, homedir()));
   const here = fileURLToPath(import.meta.url);
   // The package: the PWA next to the bundle. A checkout (node hub/src/cli.ts): client/dist.

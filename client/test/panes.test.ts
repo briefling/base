@@ -55,11 +55,11 @@ test('css variables: px widths rounded, the split as the pane fr weight, an abse
   assert.deepEqual(colVars({}), { '--w-side': null, '--w-list': null, '--w-info': null, '--split': null });
 });
 
-test('grips: sidebar always; the list outside the Lounge; the split in a Lounge split; the right column with info or Recents', () => {
-  const L = { lounge: '' as const, list: true, info: false, recents: false };
+test('grips: sidebar always; the list outside the Lounge; the split in a Lounge split; the info column', () => {
+  const L = { lounge: '' as const, list: true, info: false };
   assert.deepEqual(gripsOf(L), ['side', 'list']);
   assert.deepEqual(gripsOf({ ...L, list: false }), ['side']);
   assert.deepEqual(gripsOf({ ...L, info: true }), ['side', 'list', 'info']);
   assert.deepEqual(gripsOf({ ...L, lounge: 'lounge-full' }), ['side']);
-  assert.deepEqual(gripsOf({ ...L, lounge: 'lounge-split', recents: true }), ['side', 'split', 'info']);
+  assert.deepEqual(gripsOf({ ...L, lounge: 'lounge-split', info: true }), ['side', 'split', 'info']);
 });

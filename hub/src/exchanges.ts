@@ -383,7 +383,7 @@ export const REQUEST_TOPIC_NOTE = 'Summarised from mails written outside the tea
  */
 async function topicFromRequest(deps: Deps, who: Principal, sp: Space, x: Exchange, r: ExchangeRequest, f: any, reply: (f: HubFrame) => Promise<boolean>) {
   need(!r.topic, 'stale');
-  const agent = sp.defaultAgent; need(!!agent && visibleAgents(sp).includes(agent), 'no_agent');
+  const agent = sp.defaultAgent ?? ''; need(!!agent && visibleAgents(sp).includes(agent), 'no_agent');
   const topicId = deps.newId();
   const next: Exchange = { ...x, requests: x.requests!.map(y => y.id === r.id ? { ...y, topic: topicId } : y), version: x.version + 1 };
   need(await deps.store.putExchange(next, x.version), 'stale');
@@ -410,7 +410,7 @@ async function topicFromRequest(deps: Deps, who: Principal, sp: Space, x: Exchan
 async function threadFromRequest(deps: Deps, who: Principal, sp: Space, x: Exchange, r: ExchangeRequest, f: any, reply: (f: HubFrame) => Promise<boolean>) {
   need(!r.thread, 'stale');
   need(modOn(sp, 'threads'), 'module_off'); // « threads » module off: no new thread (a topic from the request still works)
-  const agent = sp.defaultAgent; need(!!agent && visibleAgents(sp).includes(agent), 'no_agent');
+  const agent = sp.defaultAgent ?? ''; need(!!agent && visibleAgents(sp).includes(agent), 'no_agent');
   const threadId = deps.newId();
   const next: Exchange = { ...x, requests: x.requests!.map(y => y.id === r.id ? { ...y, thread: threadId } : y), version: x.version + 1 };
   need(await deps.store.putExchange(next, x.version), 'stale');

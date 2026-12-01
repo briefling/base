@@ -66,6 +66,7 @@ test('sign-in: admins of the config, invitations (verified e-mail, 7 days), nobo
   assert.equal(created, true);
   assert.deepEqual(await o.users.findByEmail('ann@example.org'), [id]);
   assert.ok((await o.users.pending()).has(id));
+  assert.equal((await o.users.emails!()).get(id), 'ann@example.org', 'the platform console reads her address');
   assert.equal(o.resolve(me('a', 'ann@example.org', false), now), null, 'invited, e-mail not verified: refused');
   now += 8 * DAY;
   assert.equal(o.resolve(me('a', 'ann@example.org'), now), null, 'invitation past 7 days: refused');

@@ -2,15 +2,24 @@ import type { SQSEvent } from 'aws-lambda';
 import { createAppAuth } from '@octokit/auth-app';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import { store, newId, githubSpaces, makeSenderFromEndpoint, queuePush } from '../aws.ts';
-import { makeGitHub, makeInstallations, NOT_INSTALLED } from '../github.ts';
+import { makeGitHub, makeInstallations } from '../github.ts';
+import { NOT_INSTALLED } from '../forge.ts';
 import { makeCiReader, pollCi } from '../ci.ts';
+import { pollGitlabCi } from '../gitlabci.ts';
+import { pollGitlabFlowGit } from '../gitlabsource.ts';
 import { detailsPrs, makePrReader } from '../details.ts';
 import { memoryPass } from '../router.ts';
-import { pollBackground } from '../background.ts';
+import { pollBackground, pollLostTurns } from '../background.ts';
+import { log, logError, errOf } from '../log.ts';
 import { pollSpace, createIssue, reportIssueFailure, labelIssue, repoLabels, createProposedIssue, createPlanIssues, mergeInfo, mergePr } from '../githubJobs.ts';
 import { flowCommit, flowGitRead, refreshFlowGit } from '../flowgit.ts';
 import { memoryImport } from '../memimport.ts';
 import { radarPassSources } from '../radar.ts';
+import { attachProject } from '../ghproject.ts';
+import { pollGitlabSpace, pollGitlabSpaces } from '../gitlabboard.ts';
+import { gitlabJob } from '../gitlabwrites.ts';
+import { gitlabBoardSync } from '../glboardsync.ts';
+import { githubBoardSync } from '../ghboardsync.ts';
 
 const sender = makeSenderFromEndpoint(process.env.WS_ENDPOINT!);
 const ssm = new SSMClient({});
@@ -76,7 +85,7 @@ const deps = async () => {
     }
   });
   // queuePush: a label sync can make a thread Your turn (needs:human), notified like a turn end.
-  return { store, sender, now: () => Date.now(), newId, gh, ci, prs, sources, queuePush };
+  return { store, sender, now: () => Date.now(), newId, forge: gh, ci, prs, sources, queuePush };
 };
 
 /** Every 5 min (EventBridge). */
@@ -87,15 +96,27 @@ export const poll = async () => {
   // Background work whose plugin went silent (container restarted, gateway down): Your turn « background work lost ».
   try { console.log('background_poll', JSON.stringify(await pollBackground({ store, sender, now: () => Date.now(), newId, queuePush }))); }
   catch (e) { console.error('background_poll_failed', (e as Error)?.message?.slice(0, 200)); }
+  // Turns whose agent is gone for 10 min (container dead, gateway down): Your turn « turn lost », held messages freed.
+  try { console.log('turn_poll', JSON.stringify(await pollLostTurns({ store, sender, now: () => Date.now(), newId, queuePush }))); }
+  catch (e) { console.error('turn_poll_failed', (e as Error)?.message?.slice(0, 200)); }
+  // Spaces driven by their GitLab board (hub/src/gitlabdriver.ts): the space's own token, no GitHub App needed.
+  try { console.log('gitlab_poll', JSON.stringify(await pollGitlabSpaces({ store, sender, now: () => Date.now(), newId, queuePush }))); }
+  catch (e) { console.error('gitlab_poll_failed', (e as Error)?.message?.slice(0, 200)); }
+  // CI of commits pushed to connected GitLab projects (hub/src/gitlabci.ts): the space's token, whoever is connected.
+  try { console.log('gitlab_ci_poll', JSON.stringify(await pollGitlabCi({ store, sender, now: () => Date.now(), newId, queuePush }))); }
+  catch (e) { console.error('gitlab_ci_poll_failed', (e as Error)?.message?.slice(0, 200)); }
+  // Flow config in a GitLab project (hub/src/gitlabsource.ts): the branch head read with the space's token.
+  try { const r = await pollGitlabFlowGit({ store, sender, now: () => Date.now(), newId, queuePush }); if (Object.keys(r).length) console.log('gitlab_flow_git', JSON.stringify(r)); }
+  catch (e) { console.error('gitlab_flow_git_failed', (e as Error)?.message?.slice(0, 200)); }
   const d = await deps();
   if (!d) { console.log('github_not_configured'); return; }
   for (const s of await githubSpaces()) {
-    try { console.log('github_poll', s, await pollSpace(d, s)); }
-    catch (e) { console.error('github_poll_failed', s, (e as Error)?.message?.slice(0, 200)); }
+    try { log('github_poll', { space: s, result: await pollSpace(d, s) }); }
+    catch (e) { logError('github_poll_failed', { space: s, err: errOf(e) }); }
     // Flow config on a git source: one read of the branch head; moved = bundle read again and pushed to the agents.
     // Only while someone (human or agent) is connected: an agent connecting later gets the cached bundle.
-    try { if ((await store.listSubs(s)).length) console.log('flow_git', s, JSON.stringify(await refreshFlowGit(d, s))); }
-    catch (e) { console.error('flow_git_failed', s, (e as Error)?.message?.slice(0, 200)); }
+    try { if ((await store.listSubs(s)).length) log('flow_git', { space: s, result: await refreshFlowGit(d, s) }); }
+    catch (e) { logError('flow_git_failed', { space: s, err: errOf(e) }); }
   }
   // CI follow-up: runs whoever is connected, but only reads GitHub while a declared commit is still followed.
   try { console.log('ci_poll', await pollCi(d)); }
@@ -107,64 +128,103 @@ export const jobs = async (event: SQSEvent) => {
   const d = await deps();
   for (const rec of event.Records) {
     const job = JSON.parse(rec.body);
+    // A thread's job logs its space (hub/src/log.ts), so the space's agent may read it back (logs_read).
+    const sp = typeof job.thread === 'string' ? (await store.getThread(job.thread).catch(() => null))?.space : undefined;
+    // Switch to the GitLab board driver: the import now (the space's token; no GitHub App needed).
+    if (job.kind === 'glpoll') {
+      try { log('gitlab_poll', { space: job.space, result: await pollGitlabSpace({ store, sender, now: () => Date.now(), newId, queuePush }, String(job.space), true) }); }
+      catch (e) { logError('gitlab_poll_failed', { space: job.space, err: errOf(e) }); }
+      continue;
+    }
+    // GitLab board writes (labels, column, picker, approved issue card, Merge button): the space's token; failures reported inside.
+    if (job.kind === 'gllabel' || job.kind === 'gllabels' || job.kind === 'glnewissue' || job.kind === 'glmergeinfo' || job.kind === 'glmerge' || job.kind === 'glassign') {
+      try { log(`gitlab_${job.kind}`, { space: sp, thread: job.thread, result: await gitlabJob({ store, sender, now: () => Date.now(), newId, queuePush }, job) }); }
+      catch (e) { logError(`gitlab_${job.kind}_failed`, { space: sp, thread: job.thread, err: errOf(e) }); }
+      continue;
+    }
+    // Flow columns written to the GitLab board after a save (hub/src/glboardsync.ts): the space's token, claimed per version.
+    if (job.kind === 'glboardsync') {
+      try { log('gitlab_glboardsync', { space: job.space, result: await gitlabBoardSync({ store, sender, now: () => Date.now(), newId, queuePush }, job) }); }
+      catch (e) { logError('gitlab_glboardsync_failed', { space: job.space, err: errOf(e) }); }
+      continue;
+    }
+    // Flow config and memory import on a GitLab project: the space's token, no GitHub App needed (gitForge picks it).
+    if (!d && (job.kind === 'flowcommit' || job.kind === 'flowgit' || job.kind === 'memimport')) {
+      const g = { store, sender, now: () => Date.now(), newId, queuePush };
+      try { log(`gitlab_${job.kind}`, { space: job.space, result: job.kind === 'memimport' ? await memoryImport(g, job) : job.kind === 'flowcommit' ? await flowCommit(g, job) : await flowGitRead(g, job) }); }
+      catch (e) { logError(`gitlab_${job.kind}_failed`, { space: job.space, err: errOf(e) }); }
+      continue;
+    }
     if (!d) { console.log('github_not_configured'); continue; }
     // Switch to the board driver: poll (= import) now. Same function as the schedule; a failure waits for the next run.
     if (job.kind === 'poll') {
-      try { console.log('github_poll', job.space, await pollSpace(d, String(job.space))); }
-      catch (e) { console.error('github_poll_failed', job.space, (e as Error)?.message?.slice(0, 200)); }
+      try { log('github_poll', { space: job.space, result: await pollSpace(d, String(job.space)) }); }
+      catch (e) { logError('github_poll_failed', { space: job.space, err: errOf(e) }); }
+      continue;
+    }
+    // Flow columns written to the Project's Status options after a save (hub/src/ghboardsync.ts): claimed per version.
+    if (job.kind === 'ghboardsync') {
+      try { log('github_ghboardsync', { space: job.space, result: await githubBoardSync(d, job) }); }
+      catch (e) { logError('github_ghboardsync_failed', { space: job.space, err: errOf(e) }); }
       continue;
     }
     // Labels: failures are reported inside (system line / error frame); never thrown, so SQS never redelivers them.
     if (job.kind === 'label' || job.kind === 'labels') {
-      try { console.log(`github_${job.kind}`, job.thread, job.kind === 'label' ? await labelIssue(d, job) : await repoLabels(d, job)); }
-      catch (e) { console.error(`github_${job.kind}_failed`, job.thread, (e as Error)?.message?.slice(0, 200)); }
+      try { log(`github_${job.kind}`, { space: sp, thread: job.thread, result: job.kind === 'label' ? await labelIssue(d, job) : await repoLabels(d, job) }); }
+      catch (e) { logError(`github_${job.kind}_failed`, { space: sp, thread: job.thread, err: errOf(e) }); }
       continue;
     }
     // Thread info panel: the PRs of the pushed heads, answered to the connection inside (errors per repo); never retried.
     if (job.kind === 'prs') {
-      try { console.log('github_prs', job.thread, await detailsPrs(d, job)); }
-      catch (e) { console.error('github_prs_failed', job.thread, (e as Error)?.message?.slice(0, 200)); }
+      try { log('github_prs', { space: sp, thread: job.thread, result: await detailsPrs(d, job) }); }
+      catch (e) { logError('github_prs_failed', { space: sp, thread: job.thread, err: errOf(e) }); }
       continue;
     }
     // Merge button: refusals and failures are reported inside (system line / error frame); never retried.
     if (job.kind === 'mergeinfo' || job.kind === 'merge') {
-      try { console.log(`github_${job.kind}`, job.thread, job.kind === 'merge' ? await mergePr(d, job) : await mergeInfo(d, job)); }
-      catch (e) { console.error(`github_${job.kind}_failed`, job.thread, (e as Error)?.message?.slice(0, 200)); }
+      try { log(`github_${job.kind}`, { space: sp, thread: job.thread, result: job.kind === 'merge' ? await mergePr(d, job) : await mergeInfo(d, job) }); }
+      catch (e) { logError(`github_${job.kind}_failed`, { space: sp, thread: job.thread, err: errOf(e) }); }
       continue;
     }
     // Flow config, git source: refusals and failures are answered to the editor inside; never retried (a commit twice
     // would be a second commit).
     if (job.kind === 'flowcommit' || job.kind === 'flowgit') {
-      try { console.log(`github_${job.kind}`, job.space, job.kind === 'flowcommit' ? await flowCommit(d, job) : await flowGitRead(d, job)); }
-      catch (e) { console.error(`github_${job.kind}_failed`, job.space, (e as Error)?.message?.slice(0, 200)); }
+      try { log(`github_${job.kind}`, { space: job.space, result: job.kind === 'flowcommit' ? await flowCommit(d, job) : await flowGitRead(d, job) }); }
+      catch (e) { logError(`github_${job.kind}_failed`, { space: job.space, err: errOf(e) }); }
       continue;
     }
     // Memory import: answered to the admin inside (refusals and failures included); never retried. A redelivery would
     // be harmless anyway: entries are written only if absent.
+    // Settings › GitHub Project: answered to the admin inside (refusals and failures included); never retried.
+    if (job.kind === 'ghproject') {
+      try { log('github_ghproject', { space: job.space, result: await attachProject(d, job) }); }
+      catch (e) { logError('github_ghproject_failed', { space: job.space, err: errOf(e) }); }
+      continue;
+    }
     if (job.kind === 'memimport') {
-      try { console.log('github_memimport', job.space, JSON.stringify(await memoryImport(d, job))); }
-      catch (e) { console.error('github_memimport_failed', job.space, (e as Error)?.message?.slice(0, 200)); }
+      try { log('github_memimport', { space: job.space, result: await memoryImport(d, job) }); }
+      catch (e) { logError('github_memimport_failed', { space: job.space, err: errOf(e) }); }
       continue;
     }
     // Radar pass: sources read, then the pass delivered (once: the hidden topic records it); never retried.
     if (job.kind === 'radarpass') {
-      try { console.log('github_radarpass', job.space, await radarPassSources(d, job)); }
-      catch (e) { console.error('github_radarpass_failed', job.space, (e as Error)?.message?.slice(0, 200)); }
+      try { log('github_radarpass', { space: job.space, result: await radarPassSources(d, job) }); }
+      catch (e) { logError('github_radarpass_failed', { space: job.space, err: errOf(e) }); }
       continue;
     }
     // Approved "Create this issue?" card: failures are shown on the card inside, never retried.
     // Approved board plan: failures are shown on the card inside, retried only by hand.
     if (job.kind === 'newplan') {
-      try { console.log('github_newplan', job.thread, await createPlanIssues(d, job)); }
-      catch (e) { console.error('github_newplan_failed', job.thread, (e as Error)?.message?.slice(0, 200)); }
+      try { log('github_newplan', { space: sp, thread: job.thread, result: await createPlanIssues(d, job) }); }
+      catch (e) { logError('github_newplan_failed', { space: sp, thread: job.thread, err: errOf(e) }); }
       continue;
     }
     if (job.kind === 'newissue') {
-      try { console.log('github_newissue', job.thread, await createProposedIssue(d, job)); }
-      catch (e) { console.error('github_newissue_failed', job.thread, (e as Error)?.message?.slice(0, 200)); }
+      try { log('github_newissue', { space: sp, thread: job.thread, result: await createProposedIssue(d, job) }); }
+      catch (e) { logError('github_newissue_failed', { space: sp, thread: job.thread, err: errOf(e) }); }
       continue;
     }
-    try { console.log('github_issue', job.thread, await createIssue(d, job)); }
-    catch (e) { console.error('github_issue_failed', job.thread, (e as Error)?.message?.slice(0, 200)); await reportIssueFailure(d, job.thread, (e as Error)?.message).catch(() => {}); }
+    try { log('github_issue', { space: sp, thread: job.thread, result: await createIssue(d, job) }); }
+    catch (e) { logError('github_issue_failed', { space: sp, thread: job.thread, err: errOf(e) }); await reportIssueFailure(d, job.thread, (e as Error)?.message).catch(() => {}); }
   }
 };

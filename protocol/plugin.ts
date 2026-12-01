@@ -35,6 +35,15 @@ export function compareVersions(a: string, b: string): number | null {
   return 0;
 }
 
+/** First plugin release that runs a flow with no BRIEFLING_FLOW entry (`subscribe.plugin.flow_auto`, design-flow § 15). */
+export const FLOW_AUTO_SINCE = '0.3.99';
+/** First ACP bridge release with a flow host (acp-bridge/briefling_acp/flowrunner.py): its `subscribe.bridge.no_uns`
+ *  counts from it on; an older bridge runs no board flow (flowwhy.ts cause `acp`). */
+export const BRIDGE_FLOW_SINCE = '0.3.62';
+/** Whether an instance runs a board flow at all: any Hermes plugin (its version is judged against FLOW_AUTO_SINCE
+ *  elsewhere), an ACP bridge from BRIDGE_FLOW_SINCE on. */
+export const runsFlow = (p: { kind?: string; version?: string } | undefined) =>
+  p?.kind !== 'acp' || (typeof p.version === 'string' && compareVersions(p.version, BRIDGE_FLOW_SINCE) !== -1);
 /** First release that installs newer ones by itself (hermes-plugin/briefling/selfupdate.py). */
 export const SELF_UPDATE_SINCE = '0.3.73';
 /** First ACP bridge release that installs newer ones by itself (acp-bridge/briefling_acp/selfupdate.py); older bridges

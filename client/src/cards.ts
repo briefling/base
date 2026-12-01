@@ -6,6 +6,7 @@
 import { ELEVATION_ROLE, type ElevationError, type Message, type PlanError, type PlanStep, type PublicThread, type SpaceSettings, type ThreadState } from '../../protocol/frames.ts';
 import { parseRepos, draftRequest, lineDiff, MAX_DRAFT_REPOS } from './about.ts';
 import { askStart, askAnswerText, askAnswered, type AskPick } from './ask.ts';
+import { pollCard } from './pollcard.ts';
 import { workingAgents } from './busy.ts';
 import { elevationPageUrl, elevationState } from './elevation.ts';
 import { aboutFold, foldsBrief, offCardLabel } from './fold.ts';
@@ -36,6 +37,7 @@ export interface CardsShared {
   askSent: Set<string>;
   briefOpen: Set<string>;
   aboutAsk: { space: string; repos: string; notes: string; err: string } | null;
+  github: Map<string, { forge?: 'gitlab' } | null>; // the Board snapshot of each space (GitLab wording of the issue card)
   aboutApply: { space: string; text: string; base: string; thread: string; msg: string } | null;
   newTopicCid: string;
 }
@@ -73,6 +75,8 @@ export interface CardsDeps {
   authorDot(a: Message['author'], space: string): HTMLElement | null;
   fullDate(ts: number): string;
   hhmm(ts: number): string;
+  /** « by <name> · <when> » line of an answered card. */
+  answeredByEl(ans: Message): HTMLElement;
 }
 export interface Cards {
   proposeEl(m: Message, all: Message[], f: PublicThread): HTMLElement;
@@ -81,8 +85,10 @@ export interface Cards {
   planCardEl(m: Message, f: PublicThread): HTMLElement;
   aboutEl(m: Message, all: Message[], f: PublicThread): HTMLElement;
   decideEl(m: Message, all: Message[], th: PublicThread): HTMLElement;
+  /** « Add this action? » card (`action.propose`): a space admin approves or refuses it. */
+  actionCardEl(m: Message, f: PublicThread): HTMLElement;
   /** Settings, « Draft with <agent> » panel under the brief. */
-  aboutAskEl(cur: SpaceSettings): HTMLElement;
+  aboutAskEl(cur: SpaceSettings): HTMLElement | null;
   topicCard(f: PublicThread, at: number, cont?: boolean): HTMLElement;
   /** The only words left on a thread line (also the Recents pane's). */
   rowLabel(x: PublicThread, m: RowMark): HTMLElement | null;
@@ -91,7 +97,8 @@ export interface Cards {
 export function cardsModule(kit: UiKit, S: CardsShared, d: CardsDeps): Cards {
   const { h, icon, t, tn, render, send, spaceName, personName, withIcon, ago, since, personAvatar, cardBand, go } = kit;
   const { spaceAdmin, open, goThread, chip, archivedTip, richText, mdOpts, who, ghLink, kindIc, dirty, unread, shown, label, pressAttrs, cardMenu, familyIndent, messageEl,
-    avatarClass, face, authorDot, fullDate, hhmm } = d;
+    avatarClass, face, authorDot, fullDate, hhmm, answeredByEl } = d;
+  const pollEl = pollCard(kit, { S, who, answeredByEl, richText, mdOpts, newCid }); // poll mode of the « To decide » card
   /** Topic in the feed: an author line, then the topic as a round bubble (unread
    *  dot, bubble icon, title, last activity, its threads' marks in miniature) and every thread opened from it as a plain
    *  line under the bubble (no frame, no link line) on a faded graph-paper layer; the bubble opens the topic, a line that
@@ -115,10 +122,12 @@ export function cardsModule(kit: UiKit, S: CardsShared, d: CardsDeps): Cards {
     const marks = kids.map(({ f: x }) => rowMark(x, shown(x))), cnt = markCount(marks);
     const block = h('div', { class: `fc-att ${state}`, ...pressAttrs({ kind: 'card', id: f.id }), tabindex: 0, role: 'link',
         onclick: (e: Event) => { e.stopPropagation(); go(); }, onkeydown: (e: KeyboardEvent) => e.key === 'Enter' && go() },
-      h('div', { class: 'fc-head' }, act.unread ? h('span', { class: 'fc-dot', 'aria-hidden': 'true' }) : null, icon('messageCircle', 13) as unknown as Node,
+      h('div', { class: 'fc-head' }, act.unread ? h('span', { class: 'fc-dot', 'aria-hidden': 'true' }) : null, icon(f.access ? 'lock' : 'messageCircle', 13) as unknown as Node, // lock: private (client/src/privateview.ts)
         h('span', { class: 'fc-title' }, topicName(f)), act.at ? h('span', { class: 'fc-when', title: fullDate(act.at) }, ago(act.at)) : null,
         cnt ? h('span', { class: 'fc-dots', role: 'img', 'aria-label': tn('fc_count_tip', cnt.total, { done: cnt.done }), title: tn('fc_count_tip', cnt.total, { done: cnt.done }) },
-          ...dotMarks(marks).map(d => d.n ? h('span', { class: `fc-mark m-${d.mark} fc-n`, 'data-n': String(d.n) }, `✓ ${d.n}`) : h('span', { class: `fc-mark m-${d.mark}` }, ...markIcon(d.mark)))) : null, f.state === 'run' ? chip(f) : null),
+          ...dotMarks(marks).map(d => d.n ? h('span', { class: `fc-mark m-${d.mark} fc-n`, 'data-n': String(d.n) }, `✓ ${d.n}`) : h('span', { class: `fc-mark m-${d.mark}` }, ...markIcon(d.mark)))) : null,
+        // The topic's own state: its agent works, or it waits for me (a question, an open card: hub/src/state.ts).
+        f.state === 'run' ? chip(f) : f.state === 'you' && !f.archived ? rowLabel(f, 'you') : null),
       cardMenu(f));
     // Its threads: plain lines under the bubble; the graph paper is a layer of its own so its fade never touches the text.
     const lines = kids.length ? h('div', { class: 'fc-threads' }, h('span', { class: 'fc-bg', 'aria-hidden': 'true' }),
@@ -200,7 +209,7 @@ export function cardsModule(kit: UiKit, S: CardsShared, d: CardsDeps): Cards {
 
   // "Create this issue?" card (`propose_issue`): repo, title and Markdown body as they will be published. Only a trusted
   // human creates it (the hub checks again); the GitHub Lambda then opens its thread and the card becomes a link to it.
-  const NI_ERR: Record<string, Key> = { not_installed: 'ni_err_not_installed', github: 'ni_err_github', refused: 'ni_err_refused', thread: 'ni_err_thread', project: 'ni_err_project' };
+  const NI_ERR: Record<string, Key> = { not_installed: 'ni_err_not_installed', github: 'ni_err_github', gitlab: 'ni_err_gitlab', refused: 'ni_err_refused', thread: 'ni_err_thread', project: 'ni_err_project' };
   function issueCardEl(m: Message, f: PublicThread) {
     const p = m.newIssue!;
     const ref = p.number ? `${p.repo}#${p.number}` : p.repo;
@@ -221,7 +230,7 @@ export function cardsModule(kit: UiKit, S: CardsShared, d: CardsDeps): Cards {
       h('div', { class: 'k-body' },
         h('div', { class: 'ni-title' }, p.title),
         p.body.trim() ? h('div', { class: 'pb md' }, renderMarkdown(p.body, x => richText(x, f.space), mdOpts(f.space))) : null,
-        h('div', { class: 'pc' }, t('ni_note', { repo: p.repo })),
+        h('div', { class: 'pc' }, t(S.github.get(f.space)?.forge === 'gitlab' ? 'gl_ni_note' : 'ni_note', { repo: p.repo })),
         err,
         h('div', { class: 'opts' },
           trusted ? h('button', { class: 'btn pri', onclick: () => send({ type: 'action', thread: f.id, kind: 'create_issue', msg: m.id }) }, ...go(t(p.status === 'failed' ? 'ni_retry' : 'ni_create'))) : null,
@@ -354,6 +363,44 @@ export function cardsModule(kit: UiKit, S: CardsShared, d: CardsDeps): Cards {
         spaceAdmin(f.space) ? h('div', { class: 'opts' }, h('button', { class: 'btn pri', onclick: apply }, ...go(t('about_card_apply')))) : h('div', { class: 'pc' }, t('about_card_admin'))));
   }
 
+  // « Add this action? » (`propose_action`, protocol ActionCard): what the agent proposes (name, rule, who, N, go), Approve
+  // / Refuse for a space admin (`action.decide`, answered `ack` or `error`). Approved: one line with who added it and a
+  // link to Settings › Agents, where it now is; refused: folded like a dismissed card.
+  const acBusy = new Set<string>(), acErr = new Map<string, string>();
+  const AC_ERR: Record<string, Key> = { exists: 'ac_err_exists', too_many: 'ac_err_too_many', forbidden: 'ac_err_forbidden', closed: 'ac_err_closed' };
+  async function acDecide(m: Message, ok: boolean) {
+    acBusy.add(m.id); acErr.delete(m.id); render();
+    const r = await kit.request({ type: 'action.decide', thread: m.thread, msg: m.id, ok }, 8000, true);
+    acBusy.delete(m.id);
+    if (r?.type !== 'ack') acErr.set(m.id, t(AC_ERR[r?.type === 'error' ? r.code : ''] ?? 'ac_err_retry'));
+    render();
+  }
+  function actionCardEl(m: Message, f: PublicThread) {
+    const c = m.newAction!;
+    const meta = h('div', { class: 'pc ac-meta', 'data-k': 'ac-meta' }, [`${t('act_agents')} ${c.opts.agents.length ? c.opts.agents.map(cap).join(', ') : t('act_all')}`,
+      `${t('act_max')}${t('ac_colon')}${c.opts.max}`, t(c.opts.go ? 'act_go' : 'ac_no_go')].join(' · '));
+    const rule = h('div', { class: 'pb ab-text ac-rule' }, c.rule);
+    if (c.status === 'refused') return offCardEl('lock', t('ac_refused'), c.name, rule, meta);
+    if (c.status === 'approved') {
+      const by = c.decided ? (c.decided.by === S.me ? t('you_lc') : personName(c.decided.by) ?? t('a_member')) : t('a_member');
+      const toSettings = (e: Event) => { e.preventDefault(); S.view = { kind: 'settings', id: f.space, tab: 'actions' }; S.sel = null; S.err = ''; render(); };
+      return h('div', { class: 'propose off ac-done' },
+        h('span', { 'data-k': 'ac-done' }, t('ac_added', { name: c.name, who: by })), ' · ', h('a', { href: '#', 'data-k': 'ac-open', onclick: toSettings }, t('ac_open_settings')));
+    }
+    const busy = acBusy.has(m.id), err = acErr.get(m.id);
+    return h('div', { class: 'propose k-action' }, cardBand('lock', t('ac_card_q'), t('card_by', { agent: cap(c.by) })),
+      h('div', { class: 'k-body' },
+        c.why ? h('div', { class: 'pw' }, c.why) : null,
+        h('div', { class: 'ni-title ac-name' }, h('code', {}, c.name)),
+        rule, meta,
+        h('div', { class: 'pc' }, t('ac_card_note')),
+        err ? h('div', { class: 'ni-err', role: 'status', 'data-k': 'ac-err' }, err) : null,
+        spaceAdmin(f.space) ? h('div', { class: 'opts' },
+          h('button', { class: 'btn pri', 'data-k': 'ac-approve', disabled: busy, onclick: () => void acDecide(m, true) }, ...go(t('ac_approve'))),
+          h('button', { class: 'btn ghost', 'data-k': 'ac-refuse', disabled: busy, onclick: () => void acDecide(m, false) }, t('ac_refuse')))
+          : h('div', { class: 'pc' }, t('ac_card_admin'))));
+  }
+
   // Conversation cards (question, thread proposed, issue to create, brief draft): one shape, the TYPE told by the icon
   // and the colour of the band (`.k-ask|k-thread|k-issue|k-about` set `--k`/`--ks` in style.css). The done state of a
   // card (link to the thread or issue) keeps the same round icon.
@@ -370,6 +417,7 @@ export function cardsModule(kit: UiKit, S: CardsShared, d: CardsDeps): Cards {
    * choice; closed by a message (or a newer card), it says so instead of looking broken.
    */
   function decideEl(m: Message, all: Message[], th: PublicThread) {
+    if (m.ask!.poll) return pollEl(m, all, th);
     const items = m.ask!.items!, id = m.id;
     const ans = all.find(x => x.type === 'answer' && x.ask?.id === id);
     const live = !ans && th.pendingAsk === id;
@@ -383,7 +431,8 @@ export function cardsModule(kit: UiKit, S: CardsShared, d: CardsDeps): Cards {
     if (ans) { // answered: the open card's row format, only the choice made, a box with a green tick
       const got = askAnswered(items, ans.text);
       return card(h('div', { class: 'dpts' }, ...items.map((it, i) => h('div', { class: 'dp' }, head(it),
-        h('div', { class: 'dr dk on' }, h('span', { class: 'dbox', 'aria-hidden': 'true' }, icon('check', 12)), h('span', { class: 'drt' }, got[i] ?? '—'))))));
+        h('div', { class: 'dr dk on' }, h('span', { class: 'dbox', 'aria-hidden': 'true' }, icon('check', 12)), h('span', { class: 'drt' }, got[i] ?? '—'))))),
+        answeredByEl(ans));
     }
     if (!live || !S.trusted.has(th.space)) return card(h('div', { class: 'dpts' }, ...items.map(it => h('div', { class: 'dp' }, head(it)))),
       live ? h('div', { class: 'ans' }, t('decide_trusted_only')) : null);
@@ -437,6 +486,7 @@ export function cardsModule(kit: UiKit, S: CardsShared, d: CardsDeps): Cards {
    * (a regular post: the hub's usual gates apply). Not while the form has unsaved changes (the page is left).
    */
   function aboutAskEl(cur: SpaceSettings) {
+    if (!cur.defaultAgent) return null; // a space without an agent yet: nobody to draft it
     const agent = cap(cur.defaultAgent);
     const blocked = dirty() ? t('about_draft_dirty') : !cur.trusted.includes(S.me) ? t('about_draft_untrusted', { agent }) : '';
     const a = S.aboutAsk?.space === cur.id ? S.aboutAsk : null;
@@ -454,7 +504,7 @@ export function cardsModule(kit: UiKit, S: CardsShared, d: CardsDeps): Cards {
         : !p.repos.length && !a.notes.trim() ? t('about_draft_empty') : '';
       if (a.err || blocked) { render(); return; }
       const cid = newCid();
-      const text = draftRequest(cur.defaultAgent, p.repos, a.notes, !!cur.about.trim());
+      const text = draftRequest(cur.defaultAgent!, p.repos, a.notes, !!cur.about.trim());
       // Lounge with nothing selected: the ack opens the new topic (S.newTopicCid), where the draft card will land.
       // Short title (spawned threads, notifications): the request itself starts with the mention, unreadable as a title.
       if (!send({ type: 'post', client_id: cid, space: cur.id, kind: 'topic', title: t('about_req_title', { agent }), text })) { render(); return; }
@@ -469,5 +519,5 @@ export function cardsModule(kit: UiKit, S: CardsShared, d: CardsDeps): Cards {
       h('div', { class: 'sp-actions' }, h('button', { class: 'btn pri', disabled: !!blocked, onclick: go }, t('about_draft_send', { agent })),
         h('button', { class: 'btn ghost', onclick: () => { S.aboutAsk = null; render(); } }, t('cancel'))));
   }
-  return { proposeEl, issueCardEl, elevationCardEl, planCardEl, aboutEl, decideEl, aboutAskEl, topicCard, rowLabel };
+  return { proposeEl, issueCardEl, elevationCardEl, planCardEl, aboutEl, decideEl, actionCardEl, aboutAskEl, topicCard, rowLabel };
 }

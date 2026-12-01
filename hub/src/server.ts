@@ -6,11 +6,16 @@
 // disk), hub/src/localsched.ts (routines, Radar, reminders) and a purge timer. Off here: Bedrock (summaries, memory
 // auto mode), preview and visitor links, elevation, Web Push, GitHub (no App), invitations by email.
 // Humans: the admin token on loopback (localauth.ts), or, with an OIDC issuer configured (hub/src/oidc.ts, Dex of the
-// compose `dex` profile), the ID token of an invited person; the admin token is then refused. Listens on loopback only
+// compose `dex` profile), the ID token of an invited person; the admin token is then refused, and an app with no
+// person's session (a hosting app) signs in as `admin` with BRIEFLING_SERVICE_TOKEN. Listens on loopback only
 // without OIDC (localauth.ts bindAllowed), except in the image (Dockerfile, docker-compose.yml), where the published
 // port decides; with OIDC, on any address behind an https BRIEFLING_URL (a TLS proxy in front). TURN (preview) only with a coturn secret.
+import { pollGitlabSpaces } from './gitlabboard.ts';
+import { pollGitlabCi } from './gitlabci.ts';
+import { pollGitlabFlowGit } from './gitlabsource.ts';
+import { pollLostTurns } from './background.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,9 +23,13 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { PROTOCOL, AGENT_CODE_RE, type HubFrame, type Principal } from '../../protocol/frames.ts';
 import { PLUGIN_RELEASE } from '../../protocol/plugin-release.ts';
 import { agentPage } from '../../infra/agent-page.ts';
+import { installScript } from './installscript.ts';
 import { handle, presenceLeft, type Deps, type Sender, type Space } from './router.ts';
 import { agentInvite } from './agents.ts';
+import { startFirstSteps } from './firststeps.ts';
 import { openSqliteStore } from './sqlite.ts';
+import { Crypt, bytesMasterKey, fileMasterKey, parseMasterKey, type MasterKey } from './crypt.ts';
+import { encryptedStore } from './encstore.ts';
 import { openLocalAuth, bindAllowed, publicUrlAllowed, ADMIN_USER } from './localauth.ts';
 import { openOidc, oidcFromEnv, type OidcConfig } from './oidc.ts';
 import { diskFiles, diskSite } from './localfiles.ts';
@@ -30,12 +39,14 @@ import { bodyKind } from './throttle.ts';
 import { LocalAgents, scan, BRIDGE_FROM, BRIDGE_TAG, CANDIDATES, type ModelPorts, type Scan } from './localagents.ts';
 import { createHash, createHmac } from 'node:crypto';
 import { makeUpdater, type InstallMode, type Updater } from './update.ts';
+import { nodeFetch } from './proxyfetch.ts';
 import { turnsOf, workingIn, type StoredThread } from './router.ts';
+import { runExport } from './export.ts';
 import type { IceServer } from '../../protocol/preview.ts';
 
 const MAX_FRAME = 128 * 1024; // API Gateway's WebSocket frame cap: an agent tested here behaves the same in production
 const CONN_MAX_MS = 2 * 3600_000; // API Gateway cuts at 2 h; subscriptions expire at 3 h (CONN_TTL_S): clients re-subscribe
-const TICK_MS = 15_000, PURGE_MS = 10 * 60_000;
+const TICK_MS = 15_000, PURGE_MS = 10 * 60_000, GITLAB_POLL_MS = 5 * 60_000;
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.md': 'text/markdown; charset=utf-8' };
 const LISTEN_ANY = new Set(['0.0.0.0', '::']); // a container's every address: never a Host header
@@ -53,14 +64,21 @@ export const newId = () => Date.now().toString(36) + randomUUID().replaceAll('-'
  * invitation is also written there (`join-link`, 0600), on the volume only the server and the `hermes` service share.
  * `turn`: coturn for previews (TURN REST credentials from its static-auth-secret, 5 minutes). */
 /** `oidc`: humans sign in at this issuer (hub/src/oidc.ts); off = the admin token. */
-export interface ServerOpts { dataDir: string; host?: string; port?: number; clientDir?: string; oidc?: OidcConfig; log?: (s: string) => void; tick?: boolean; agent?: string
-  machine?: { cwd?: string; from?: string; path?: string; ports?: ModelPorts; autoLaunch?: boolean }
+/** `serviceToken` (BRIEFLING_SERVICE_TOKEN, with OIDC only): a shared secret an app holding no person's session (e.g. a
+ *  hosting app sending `space.invite` / `agent.invite`) offers as its Bearer or WebSocket token; it signs in as the
+ *  `admin` user. Ignored without OIDC, where the admin token already plays that part. */
+/** `masterKey`: the 32-byte master key of the content, given from outside the data folder (BRIEFLING_MASTER_KEY,
+ *  --master-key); without it, `master.key` in the data folder (created at the first start). */
+export interface ServerOpts { masterKey?: Buffer; dataDir: string; host?: string; port?: number; clientDir?: string; oidc?: OidcConfig; serviceToken?: string; log?: (s: string) => void; tick?: boolean; agent?: string
+  machine?: { cwd?: string; from?: string; path?: string; ports?: ModelPorts; autoLaunch?: boolean; allow?: { home?: string } }
   publicUrl?: string; container?: boolean; inviteDir?: string; turn?: { urls: string[]; secret: string }
   update?: ServerUpdate }
 /** Updates from npm (hub/src/update.ts): the running version, how it was installed, the check on or off. `registry`: a
  *  test registry. `exit`: what ends the process once a new version is in place (default process.exit; the code is 75). */
 export interface ServerUpdate { current: string; mode: InstallMode; enabled: boolean; registry?: string; fetch?: typeof fetch; exit?: (code: number) => void }
 
+/** BRIEFLING_SERVICE_TOKEN: long enough to resist guessing, and only characters a Sec-WebSocket-Protocol value takes. */
+export const SERVICE_TOKEN_RE = /^[A-Za-z0-9_-]{32,512}$/;
 const TURN_TTL_S = 300; // like the KVS credentials of the AWS stack
 /** coturn's TURN REST credentials (`use-auth-secret`): username `<expiry>:<peer>`, password base64(HMAC-SHA1(secret, username)). */
 export function turnCredentials(turn: { urls: string[]; secret: string }, peer: string, nowMs: number): IceServer[] {
@@ -85,14 +103,35 @@ export async function startServer(o: ServerOpts): Promise<Running> {
   if (pub && !publicUrlAllowed(pub)) throw new Error(`refusing BRIEFLING_URL ${o.publicUrl}: an origin, http on loopback or https (a TLS proxy in front)`);
   // Beyond loopback, browsers need the address the provider sends them back to: the https one of the proxy.
   if (o.oidc && !o.container && !bindAllowed(host, false) && !pub) throw new Error(`refusing to listen on ${host} without BRIEFLING_URL (https, the TLS proxy in front)`);
+  if (o.serviceToken !== undefined && !SERVICE_TOKEN_RE.test(o.serviceToken)) throw new Error('refusing BRIEFLING_SERVICE_TOKEN: 32 to 512 characters among A-Z a-z 0-9 _ - (e.g. openssl rand -hex 32)');
   const dist = resolve(o.clientDir ?? fileURLToPath(new URL('../../client/dist/', import.meta.url)));
   mkdirSync(o.dataDir, { recursive: true, mode: 0o700 }); // database, keys and files: the owner only
+  // Content sealed per space (hub/src/encstore.ts, attachments in localfiles.ts) under a local master key: given from
+  // outside the data folder, a copy of that folder alone opens nothing; else `master.key` next to the database.
+  const keyFile = join(o.dataDir, 'master.key');
+  if (o.masterKey && existsSync(keyFile)) {
+    if (!parseMasterKey(readFileSync(keyFile, 'utf8'), keyFile).equals(o.masterKey)) throw new Error(`refusing to start: ${keyFile} is not the master key given (BRIEFLING_MASTER_KEY / --master-key); keep the one this data was written with`);
+    log(`warning: ${keyFile} is still in the data folder: once it is backed up elsewhere, delete it (briefling.app/docs/self-hosted)`);
+  }
   const sql = openSqliteStore(join(o.dataDir, 'briefling.db'));
+  // A space data key already stored: the data was written under a master key, which must be this one. Checked here,
+  // else a lost or wrong key would only show at the first read (and a missing `master.key` would be made anew).
+  let wrapped: { space: string; w: string } | null = null;
+  for (const sp of await sql.store.listSpaces()) { const w = await sql.store.getSpaceKey(sp.id); if (w) { wrapped = { space: sp.id, w }; break } }
+  const refuse = (why: string) => { sql.close(); return new Error(`refusing to start: ${why} (briefling.app/docs/self-hosted)`) };
+  if (wrapped && !o.masterKey && !existsSync(keyFile)) throw refuse(`this data was written under a master key that is not here: put back ${keyFile}, or give it with BRIEFLING_MASTER_KEY or --master-key`);
+  const master: MasterKey = o.masterKey ? bytesMasterKey(o.masterKey) : fileMasterKey(keyFile);
+  if (wrapped) try { await master.unwrap(wrapped.space, wrapped.w) } catch { throw refuse('the master key does not open this data (another key wrote it)') }
+  if (!o.masterKey) log(`warning: the master key is in the data folder (${keyFile}): a copy of that folder opens everything. Keep it elsewhere with BRIEFLING_MASTER_KEY or --master-key (briefling.app/docs/self-hosted)`);
+  const crypt = new Crypt(sql.store, master);
+  const store = encryptedStore(sql.store, crypt);
   const auth = openLocalAuth(sql.db, o.dataDir);
-  if (!(await sql.store.isAdmin(ADMIN_USER))) sql.seedAdmin(ADMIN_USER);
+  if (!(await store.isAdmin(ADMIN_USER))) sql.seedAdmin(ADMIN_USER);
   // With OIDC the first admin of the config who signs in takes the `admin` user (the Home space, or what an earlier
   // start without OIDC made); the next ones are new users.
   const oidc = o.oidc ? openOidc(sql.db, o.oidc, { firstAdmin: ADMIN_USER }) : null;
+  const service = oidc && o.serviceToken ? createHash('sha256').update(o.serviceToken).digest() : null;
+  if (o.serviceToken && !oidc) log('BRIEFLING_SERVICE_TOKEN ignored: without OIDC the admin token is the service token');
   const schedules = openSchedules(sql.db);
   const conns = new Map<string, WebSocket>();
   const sender: Sender = {
@@ -112,18 +151,23 @@ export async function startServer(o: ServerOpts): Promise<Running> {
   // DNS rebinding: only these Host headers (the public address, loopback IPs and localhost on the listening port)
   const hosts = new Set([...(pub ? [pub.host] : []), ...(LISTEN_ANY.has(host) ? [] : [listening]), `127.0.0.1:${port}`, `localhost:${port}`]);
   const wsOrigin = origin.replace(/^http/, 'ws');
-  const files = diskFiles(join(o.dataDir, 'files'), origin, readFileSync(join(o.dataDir, 'server-key'), 'utf8').trim());
+  const files = diskFiles(join(o.dataDir, 'files'), origin, readFileSync(join(o.dataDir, 'server-key'), 'utf8').trim(), Date.now, crypt);
   const site = diskSite(join(o.dataDir, 'site')); // pinned applets' manifests and icons (hub/src/pinapp.ts)
-  const deps: Deps = { store: sql.store, sender, now: () => Date.now(), newId, files, site, schedules, agentClients: auth.agentClients(`${origin}/oauth2/token`),
+  const deps: Deps = { store, sender, now: () => Date.now(), newId, files, site, schedules, agentClients: auth.agentClients(`${origin}/oauth2/token`),
     ...(oidc ? { users: oidc.users } : {}),
-    ...(o.turn ? { previewIce: async (peer: string) => turnCredentials(o.turn!, peer, Date.now()) } : {}) };
+    // GitLab: the admin's own instance (gitlab.com or an internal one), through the machine's proxy like the update check;
+    // node:https (not the global fetch) so a connection saved « without certificate check » is honoured on its calls only
+    gitlab: { privateOk: true, fetch: nodeFetch({ env: process.env }) },
+    ...(o.turn ? { previewIce: async (peer: string) => turnCredentials(o.turn!, peer, Date.now()) } : {}),
+    // Export of a space (hub/src/export.ts): no Lambda here, the job runs in this process once the frame is answered.
+    queueExport: async job => { setImmediate(() => { void runExport(deps, job).then(r => log('export_run', JSON.stringify(r)), e => log('export_failed', (e as Error)?.message?.slice(0, 200))) }) } };
   const csp = ["default-src 'self'", "script-src 'self'", "style-src 'self'", `img-src 'self' data: blob: ${origin}`, `media-src 'self' ${origin}`,
     `connect-src 'self' ${wsOrigin} ws://localhost:${port}${oidc ? ` ${new URL(oidc.config.issuer).origin}` : ''}`, "frame-src 'none'", "worker-src 'self'", "manifest-src 'self'",
     "frame-ancestors 'none'", "base-uri 'none'", "form-action 'none'", "object-src 'none'"].join('; ');
   const security = { 'Content-Security-Policy': csp, 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer' };
   const m = o.machine ?? {};
-  const machine = new LocalAgents(join(o.dataDir, 'agents'), resolve(m.cwd ?? process.cwd()), origin, m.from ?? BRIDGE_FROM, log);
-  const scanHere = () => scan({ path: m.path, ports: m.ports });
+  const machine = new LocalAgents(join(o.dataDir, 'agents'), resolve(m.cwd ?? process.cwd()), origin, m.from ?? BRIDGE_FROM, log, m.allow ?? null);
+  const scanHere = () => scan({ path: m.path, ports: m.ports, allow: !!m.allow });
   let updater: Updater | null = null;
 
   const readBody = async (req: IncomingMessage, max: number) => {
@@ -163,6 +207,10 @@ export async function startServer(o: ServerOpts): Promise<Running> {
         return void res.writeHead(200, { ...security, 'Content-Type': MIME['.md'], 'Cache-Control': 'no-cache' })
           .end(agentPage(origin, PLUGIN_RELEASE.version, PLUGIN_RELEASE.commit || 'unpublished'));
       }
+      if (url.pathname === '/install.sh') { // one-line setup of an ACP agent of a machine (hub/src/installscript.ts)
+        return void res.writeHead(200, { ...security, 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-cache' })
+          .end(installScript(origin));
+      }
       if (await site.serve(res, url.pathname, security)) return;
       staticFile(res, url.pathname);
     } catch (e) {
@@ -175,7 +223,7 @@ export async function startServer(o: ServerOpts): Promise<Running> {
   // and launch these agents (the app sends one, its row's button). POST /local/agents/stop {agent} = stop one, and keep
   // it stopped across restarts. Admin token only (Bearer), same-origin only: it starts processes on this machine. The
   // browser only sends agent ids, the commands come from the scan (CANDIDATES), never from the request.
-  const served = async (agent: string) => (await sql.store.listInstances()).some(i => i.agents.includes(agent));
+  const served = async (agent: string) => (await store.listInstances()).some(i => i.agents.includes(agent));
   const jsonOf = (res: ServerResponse) => (status: number, body: unknown) => void res.writeHead(status, { ...security, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(body));
   /** The admin's local API (/local/*): same origin only, a global admin's Bearer token; false = refused (answered). */
   async function localAdmin(req: IncomingMessage, json: (status: number, body: unknown) => void): Promise<boolean> {
@@ -184,7 +232,7 @@ export async function startServer(o: ServerOpts): Promise<Running> {
     // an ID token with OIDC: a JWT of a few kB
     const bearer = /^Bearer (\S{20,8192})$/.exec(String(req.headers.authorization ?? ''))?.[1];
     const user = bearer ? await humanOf(bearer).catch(() => null) : null;
-    if (!user || !(await sql.store.isAdmin(user))) { json(401, { error: 'unauthorized' }); return false }
+    if (!user || !(await store.isAdmin(user))) { json(401, { error: 'unauthorized' }); return false }
     return true;
   }
   async function localAgents(req: IncomingMessage, res: ServerResponse) {
@@ -242,7 +290,7 @@ export async function startServer(o: ServerOpts): Promise<Running> {
   }
   async function busyTurns(): Promise<number> {
     let n = 0;
-    for (const s of await sql.store.listSpaces()) n += runningTurns(await sql.store.listThreads(s.id, 0) as unknown as StoredThread[], Date.now());
+    for (const s of await store.listSpaces()) n += runningTurns(await store.listThreads(s.id, 0) as unknown as StoredThread[], Date.now());
     return n;
   }
   /** One agent: an invitation for the space (or the space only, when this machine's bridge already serves it), then the bridge. */
@@ -251,7 +299,7 @@ export async function startServer(o: ServerOpts): Promise<Running> {
     const isServed = await served(agent);
     if (isServed && !machine.joined(agent)) return 'served_elsewhere'; // the same name plugged in from another machine
     let code: string | undefined, result = '';
-    const sp = await sql.store.getSpace(space);
+    const sp = await store.getSpace(space);
     await agentInvite(deps, { kind: 'human', id: ADMIN_USER }, { client_id: 'local', space, agent, renew: !isServed && (sp?.agents ?? []).includes(agent) },
       async f => { if (f.type === 'agent.invited') { result = f.result; code = f.code } return true });
     if (code) await adoptDefault(space, agent);
@@ -261,13 +309,13 @@ export async function startServer(o: ServerOpts): Promise<Running> {
   /** The space's agent in charge is a name nobody serves (the first start's placeholder): the launched agent takes its place. */
   async function adoptDefault(space: string, agent: string) {
     for (let i = 0; i < 3; i++) {
-      const cur = await sql.store.getSpace(space);
-      if (!cur || cur.defaultAgent === agent || await served(cur.defaultAgent)) return;
+      const cur = await store.getSpace(space);
+      if (!cur || cur.defaultAgent === agent || (cur.defaultAgent && await served(cur.defaultAgent))) return;
       const agents = [agent, ...(cur.agents ?? []).filter(a => a !== agent && a !== cur.defaultAgent)];
-      if (!(await sql.store.updateSpace({ ...cur, agents, defaultAgent: agent, version: (cur.version ?? 0) + 1 }, cur.version ?? 0))) continue;
+      if (!(await store.updateSpace({ ...cur, agents, defaultAgent: agent, version: (cur.version ?? 0) + 1 }, cur.version ?? 0))) continue;
       // its pending link (printed at each start) has nothing left to join
-      for (const inv of await sql.store.listAgentInvites())
-        if (inv.space === space && inv.agent === cur.defaultAgent && inv.state === 'pending') await sql.store.setAgentInvite(inv.hash, 'pending', { state: 'revoked' });
+      for (const inv of await store.listAgentInvites())
+        if (inv.space === space && inv.agent === cur.defaultAgent && inv.state === 'pending') await store.setAgentInvite(inv.hash, 'pending', { state: 'revoked' });
       return;
     }
   }
@@ -276,18 +324,20 @@ export async function startServer(o: ServerOpts): Promise<Running> {
    *  them; an admin of the config gets the role, and the Home space when they are a new user). Throws = issuer unreachable. */
   async function humanOf(token: string): Promise<string | null> {
     if (!oidc) return auth.human(token);
+    // the service token: compared as fixed-length hashes (no length or prefix oracle), before any JWT parsing
+    if (service && timingSafeEqual(createHash('sha256').update(token).digest(), service)) return ADMIN_USER;
     const r = await oidc.human(token, Date.now());
     if (!r) return null;
-    if (r.admin && !(await sql.store.isAdmin(r.id))) sql.seedAdmin(r.id);
+    if (r.admin && !(await store.isAdmin(r.id))) sql.seedAdmin(r.id);
     if (r.first && r.admin && r.id !== ADMIN_USER) await joinHome(r.id, r.name);
     return r.id;
   }
   async function joinHome(id: string, name: string) {
     for (let i = 0; i < 3; i++) {
-      const cur = await sql.store.getSpace(HOME);
+      const cur = await store.getSpace(HOME);
       if (!cur || cur.archived || cur.members.includes(id)) return;
-      const next = { ...cur, members: [...cur.members, id], trusted: [...(cur.trusted ?? []), id], names: { ...(cur.names ?? {}), [id]: name }, version: (cur.version ?? 0) + 1 };
-      if (await sql.store.updateSpace(next, cur.version ?? 0)) return;
+      const next = { ...cur, members: [...cur.members, id], trusted: [...(cur.trusted ?? []), id], admins: [...(cur.admins ?? []), id], names: { ...(cur.names ?? {}), [id]: name }, version: (cur.version ?? 0) + 1 };
+      if (await store.updateSpace(next, cur.version ?? 0)) return void await startFirstSteps(deps, HOME, id); // their « Premiers pas »
     }
   }
   // The authorizer: who the offered token is, or null (refused before the upgrade).
@@ -296,11 +346,11 @@ export async function startServer(o: ServerOpts): Promise<Running> {
       const code = token.slice(5);
       if (!AGENT_CODE_RE.test(code)) return null;
       const hash = createHash('sha256').update(code).digest('hex');
-      return (await sql.store.getAgentInvite(hash)) ? { kind: 'join', id: hash } : null;
+      return (await store.getAgentInvite(hash)) ? { kind: 'join', id: hash } : null;
     }
     if (token.startsWith('bl1.')) {
       const id = auth.instance(token, Date.now());
-      return id && auth.hasKey(id) && await sql.store.getInstance(id) ? { kind: 'instance', id } : null;
+      return id && auth.hasKey(id) && await store.getInstance(id) ? { kind: 'instance', id } : null;
     }
     const human = await humanOf(token);
     return human ? { kind: 'human', id: human } : null;
@@ -338,28 +388,31 @@ export async function startServer(o: ServerOpts): Promise<Running> {
       // $disconnect: the subscriptions go (last input of an away one kept for the last seen), then presence.
       const left: { space: string; idle?: number }[] = [];
       try {
-        for (const s of await sql.store.connSpaces(connId)) {
-          const sub = (await sql.store.listSubs(s)).find(x => x.connId === connId);
-          await sql.store.deleteSub(s, connId);
+        for (const s of await store.connSpaces(connId)) {
+          const sub = (await store.listSubs(s)).find(x => x.connId === connId);
+          await store.deleteSub(s, connId);
           left.push({ space: s, ...(sub?.away && typeof sub.idle === 'number' ? { idle: sub.idle } : {}) });
         }
-        await presenceLeft({ store: sql.store, sender }, who, left, Date.now());
+        await presenceLeft({ store, sender }, who, left, Date.now());
       } catch (e) { log(`disconnect_failed ${(e as Error)?.name}`) }
     });
   }
 
   // First start: the admin's first space, with its agent (space.save only takes known members and served agents: the
-  // admin and the agent would otherwise have no way in, like scripts/bootstrap-spaces.ts on AWS). While no instance
-  // serves that agent, each start issues its invitation through the same path as the admin's « Invite » (agents.ts).
-  const firstStart = !(await sql.store.listSpaces()).length;
+  // admin and the agent would otherwise have no way in, like scripts/bootstrap-spaces.ts on AWS). The admin is its
+  // lead and its space admin. The Bar feed stays on, like on the team hub (the Bar is the
+  // space's shared discussion room; a Home created on Nov 20 with it off keeps it off until turned on by hand). While no instance serves that agent, each start issues its invitation through the same path as the admin's
+  // « Invite » (agents.ts).
+  const firstStart = !(await store.listSpaces()).length;
   if (firstStart) {
     const agent = o.agent ?? 'agent';
-    await sql.store.createSpace({ id: HOME, name: 'Home', members: [ADMIN_USER], trusted: [ADMIN_USER], agents: [agent], defaultAgent: agent,
-      names: { [ADMIN_USER]: 'Admin' }, version: 1 } as Space);
+    await store.createSpace({ id: HOME, name: 'Home', members: [ADMIN_USER], trusted: [ADMIN_USER], admins: [ADMIN_USER],
+      agents: [agent], defaultAgent: agent, names: { [ADMIN_USER]: 'Admin' }, version: 1 } as Space);
+    await startFirstSteps(deps, HOME, ADMIN_USER); // the admin's « Premiers pas » (hub/src/firststeps.ts)
   }
   let joinLink: string | null = null;
-  const home = await sql.store.getSpace(HOME);
-  if (home && !home.archived && !(await sql.store.listInstances()).some(i => i.agents.includes(home.defaultAgent))) {
+  const home = await store.getSpace(HOME);
+  if (home?.defaultAgent && !home.archived && !(await store.listInstances()).some(i => i.agents.includes(home.defaultAgent!))) {
     await agentInvite(deps, { kind: 'human', id: ADMIN_USER }, { client_id: 'boot', space: HOME, agent: home.defaultAgent, renew: true },
       async f => { if (f.type === 'agent.invited' && f.code) joinLink = `${origin}/agent.md?code=${f.code}`; return true });
   }
@@ -372,7 +425,7 @@ export async function startServer(o: ServerOpts): Promise<Running> {
     for (const a of found.uv ? found.agents.filter(x => !x.missing) : []) {
       try { await launch(HOME, a.id, a.command); autoLaunched.push(a.label) } catch (e) { log(`agent ${a.id}: not launched (${(e as Error)?.message})`) }
     }
-    if (autoLaunched.length && (await sql.store.getSpace(HOME))?.defaultAgent !== home.defaultAgent) joinLink = null; // revoked by adoptDefault
+    if (autoLaunched.length && (await store.getSpace(HOME))?.defaultAgent !== home.defaultAgent) joinLink = null; // revoked by adoptDefault
   }
 
   // The `hermes` service of docker-compose.yml joins with this file (read-only for it); none once the agent is served.
@@ -384,11 +437,16 @@ export async function startServer(o: ServerOpts): Promise<Running> {
 
   // Subscriptions left by the previous run (its connections are gone; a hard stop skips their cleanup): dropped, else
   // presence shows agents online that are not, and their deliveries go nowhere until a send fails.
-  for (const s of await sql.store.listSpaces()) for (const sub of await sql.store.listSubs(s.id)) await sql.store.deleteSub(s.id, sub.connId);
-  const servedNow = new Set((await sql.store.listInstances()).flatMap(i => i.agents));
+  for (const s of await store.listSpaces()) for (const sub of await store.listSubs(s.id)) await store.deleteSub(s.id, sub.connId);
+  const servedNow = new Set((await store.listInstances()).flatMap(i => i.agents));
   machine.resume(id => servedNow.has(id)); // the agents of this machine that joined before come back
-  const tick = (now = Date.now()) => schedules.tick(now, input => fireSchedule({ store: sql.store, sender, now: () => Date.now(), newId }, input as any));
-  const timers = o.tick === false ? [] : [setInterval(() => void tick().catch(() => {}), TICK_MS), setInterval(() => sql.purgeExpired(), PURGE_MS)];
+  const tick = (now = Date.now()) => schedules.tick(now, input => fireSchedule({ store, sender, now: () => Date.now(), newId, gitlab: deps.gitlab }, input as any));
+  // Spaces driven by their GitLab board (hub/src/gitlabdriver.ts): the same 5-minute pass as the team hub's GitHub Lambda.
+  const glPoll = () => pollGitlabSpaces(deps).then(r => { if (Object.keys(r).length) log(`gitlab poll ${JSON.stringify(r)}`); }).catch(() => {})
+    .then(() => pollGitlabCi(deps)).then(r => { if (r?.ended) log(`gitlab ci ${JSON.stringify(r)}`); }).catch(() => {})
+    .then(() => pollGitlabFlowGit(deps)).then(r => { if (Object.keys(r).some(k => r[k] !== 'same')) log(`gitlab flow ${JSON.stringify(r)}`); }).catch(() => {})
+    .then(() => pollLostTurns(deps)).then(r => { if (r.lost) log(`turns lost ${JSON.stringify(r)}`); }).catch(() => {});
+  const timers = o.tick === false ? [] : [setInterval(() => void tick().catch(() => {}), TICK_MS), setInterval(() => sql.purgeExpired(), PURGE_MS), setInterval(glPoll, GITLAB_POLL_MS)];
   const u = o.update;
   updater = u ? makeUpdater({ current: u.current, mode: u.mode, enabled: u.enabled, dataDir: o.dataDir, registry: u.registry, fetch: u.fetch, log,
     busy: busyTurns, backup: path => sql.db.exec(`VACUUM INTO '${path.replace(/'/g, "''")}'`),
@@ -408,6 +466,19 @@ export async function startServer(o: ServerOpts): Promise<Running> {
   return running;
 }
 
+/** The master key given from outside the data folder: BRIEFLING_MASTER_KEY (base64) or BRIEFLING_MASTER_KEY_FILE (a
+ *  file holding it, what --master-key sets); undefined = `master.key` in the data folder. Throws on both, an unreadable
+ *  file or a key that is not 32 bytes. */
+export function masterKeyFromEnv(e: NodeJS.ProcessEnv): Buffer | undefined {
+  const v = e.BRIEFLING_MASTER_KEY?.trim(), f = e.BRIEFLING_MASTER_KEY_FILE?.trim();
+  if (v && f) throw new Error('BRIEFLING_MASTER_KEY and --master-key (BRIEFLING_MASTER_KEY_FILE): one or the other');
+  if (v) return parseMasterKey(v, 'BRIEFLING_MASTER_KEY');
+  if (!f) return undefined;
+  let text: string;
+  try { text = readFileSync(f, 'utf8') } catch (err) { throw new Error(`master key file ${f}: ${(err as NodeJS.ErrnoException).code ?? 'unreadable'} (make one: openssl rand -base64 32 > ${f})`) }
+  return parseMasterKey(text, f);
+}
+
 /** The server as `npm run standalone`, the image and the `briefling` command (hub/src/cli.ts) start it, from the
  * BRIEFLING_* environment. `dataDir`/`clientDir`: where the data and the built PWA are (default `data` in the working
  * directory, `client/dist` of the checkout). `service`: started by launchd/systemd (`briefling install`): the admin
@@ -421,10 +492,14 @@ export async function runFromEnv(e: NodeJS.ProcessEnv, at: { dataDir?: string; c
   let oidcCfg: OidcConfig | null = null;
   try { oidcCfg = oidcFromEnv(e) } catch (err) { console.error((err as Error).message); process.exit(1) }
   const turnUrls = (e.BRIEFLING_TURN_URLS ?? '').split(',').map(s => s.trim()).filter(Boolean);
-  const s = await startServer({ dataDir, clientDir: at.clientDir, host: e.BRIEFLING_HOST, agent: e.BRIEFLING_AGENT, port: e.BRIEFLING_PORT ? Number(e.BRIEFLING_PORT) : undefined,
+  let masterKey: Buffer | undefined;
+  try { masterKey = masterKeyFromEnv(e) } catch (err) { console.error((err as Error).message); process.exit(1) }
+  const s = await startServer({ masterKey, dataDir, clientDir: at.clientDir, host: e.BRIEFLING_HOST, agent: e.BRIEFLING_AGENT, port: e.BRIEFLING_PORT ? Number(e.BRIEFLING_PORT) : undefined,
     // ACP_FROM: a bridge checkout (dev), else the pinned tag. AUTO_LAUNCH=0: the first start launches no agent.
-    machine: { cwd: e.BRIEFLING_AGENT_CWD, from: e.BRIEFLING_ACP_FROM, autoLaunch: e.BRIEFLING_AUTO_LAUNCH !== '0' },
-    ...(oidcCfg ? { oidc: oidcCfg } : {}), publicUrl: e.BRIEFLING_URL || undefined, container: e.BRIEFLING_CONTAINER === '1', inviteDir: e.BRIEFLING_INVITE_DIR || undefined,
+    // AGENT_ALLOW=0: the agents keep their own settings (no allow options, nothing merged: hub/src/agentallow.ts).
+    machine: { cwd: e.BRIEFLING_AGENT_CWD, from: e.BRIEFLING_ACP_FROM, autoLaunch: e.BRIEFLING_AUTO_LAUNCH !== '0',
+      ...(e.BRIEFLING_AGENT_ALLOW !== '0' ? { allow: {} } : {}) },
+    ...(oidcCfg ? { oidc: oidcCfg } : {}), ...(e.BRIEFLING_SERVICE_TOKEN ? { serviceToken: e.BRIEFLING_SERVICE_TOKEN.trim() } : {}), publicUrl: e.BRIEFLING_URL || undefined, container: e.BRIEFLING_CONTAINER === '1', inviteDir: e.BRIEFLING_INVITE_DIR || undefined,
     turn: turnUrls.length && e.BRIEFLING_TURN_SECRET ? { urls: turnUrls, secret: e.BRIEFLING_TURN_SECRET } : undefined,
     // BRIEFLING_UPDATE_CHECK=0: never asks npm. A checkout (dev) never does, unless =1 (tests, with a local registry).
     update: { current: version!, mode, enabled: e.BRIEFLING_UPDATE_CHECK !== '0' && (mode !== 'dev' || e.BRIEFLING_UPDATE_CHECK === '1'),

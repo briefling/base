@@ -20,6 +20,19 @@ test('every view reads back from its own route', () => {
   }
 });
 
+test('platform page: #/platform (Requests), /accounts, /spaces; an unknown pane is Requests; never read as a space', () => {
+  assert.deepEqual(parseRoute('#/platform', ['e2e']), { view: { kind: 'platform' }, sel: null });
+  assert.deepEqual(parseRoute('#/platform/spaces', ['e2e']), { view: { kind: 'platform', tab: 'spaces' }, sel: null });
+  assert.deepEqual(parseRoute('#/platform/bogus', ['e2e']), { view: { kind: 'platform' }, sel: null });
+  assert.deepEqual(parseRoute('#/platform/accounts/joachim', ['e2e']), { view: { kind: 'platform', tab: 'accounts', item: 'joachim' }, sel: null }, 'an account\'s sheet');
+  assert.deepEqual(parseRoute('#/platform/bogus/x', ['e2e']), { view: { kind: 'platform' }, sel: null });
+  for (const h of ['#/platform', '#/platform/accounts', '#/platform/spaces', '#/platform/spaces/e2e', '#/platform/accounts/a%2Fb']) {
+    const { view, sel } = parseRoute(h, ['e2e']);
+    assert.equal(routeOf(view, sel), h);
+  }
+  assert.equal(routeOf({ kind: 'platform', tab: 'requests' }, null), '#/platform');
+});
+
 test('pinned applet: one applet alone, its conversation inside it; the Applets list stays without a selection', () => {
   assert.deepEqual(parseRoute('#/e2e/applets/ap1', ['e2e']), { view: { kind: 'applets', id: 'e2e', pin: 'ap1' }, sel: null });
   assert.deepEqual(parseRoute('#/e2e/applets/ap1/t9', ['e2e']), { view: { kind: 'applets', id: 'e2e', pin: 'ap1' }, sel: 't9' });

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { advisoryItems, advisoryKey, BODY_MAX, clip, collectSources, ISSUES_MAX, issueItems, issueKey, keyKinds, manifestPaths, osvVuln, pinsOf, sourcesBlock, type SourceReader } from '../src/radarsources.ts';
+import { advisoryItems, advisoryKey, BODY_MAX, clip, collectSources, ISSUES_MAX, issueItems, issueKey, keyKinds, keyRepo, manifestPaths, osvVuln, pinsOf, sourcesBlock } from '../src/radarsources.ts';
+import type { SourceReader } from '../src/forge.ts';
 import { SIGNAL_KEY_MAX, normKey } from '../../protocol/radar.ts';
 
 const issue = (over: object = {}) => ({ number: 7, title: 'Login fails on Safari', body: 'Steps: open the app.', user: { login: 'someone' },
@@ -97,9 +98,16 @@ test('radar sources: collectSources reads issues and lockfiles, queries OSV once
   assert.deepEqual(calls, ['/querybatch', '/vulns/GHSA-L']);
   assert.deepEqual(r.items.map(i => [i.kind, i.key]), [['advisory', advisoryKey('o/r', 'npm', 'lodash', ['GHSA-L'])]]);
   assert.deepEqual(r.notes, ['1 item(s) already sorted by the team (thread or dismissed) left out.']);
+  assert.deepEqual([[...r.read.issues], [...r.read.advisories]], [['o/r'], [['o/r', 'c']]], 'read in full: the issues, the lockfiles at c');
+  const full = await collectSources({ ...gh, openIssues: async () => Array.from({ length: 100 }, (_, i) => issue({ number: i + 1 })), blobText: async () => { throw new Error('github_500') } },
+    ['O/R'], { issues: true, advisories: true, decided: new Set(), fetchFn });
+  assert.deepEqual([[...full.read.issues], [...full.read.advisories]], [[], []], 'a full page of issues, an unread lockfile: not read in full');
+  const short = await collectSources(gh, ['o/r'], { issues: false, advisories: true, decided: new Set(), fetchFn: (async () => new Response('{"results":[]}')) as typeof fetch });
+  assert.deepEqual([short.items, short.read.advisories.size, short.notes], [[], 0, ['Advisories of o/r unavailable (osv_partial).']], 'a short OSV answer never reads as « no advisory »');
+  assert.deepEqual([keyRepo(issueKey('O/R', 7)), keyRepo(advisoryKey('O/R', 'npm', 'x', ['A'])), keyRepo('tech x')], ['o/r', 'o/r', null]);
   const off = await collectSources(gh, ['o/r'], { issues: true, advisories: false, decided: new Set(), fetchFn });
   assert.deepEqual(off.items.map(i => i.kind), ['issue'], 'security off: no lockfile read');
   const down = await collectSources({ ...gh, commitTree: async () => { throw new Error('github_tree_truncated') } }, ['o/r'], { issues: false, advisories: true, decided: new Set(), fetchFn });
-  assert.deepEqual(down, { items: [], notes: ['Advisories of o/r unavailable (github_tree_truncated).'] });
+  assert.deepEqual([down.items, down.notes, down.read.advisories.size], [[], ['Advisories of o/r unavailable (github_tree_truncated).'], 0]);
   assert.equal(clip(' a\u202e\n b ', 10), 'a b');
 });

@@ -57,8 +57,8 @@ test('migrate: USER#/PIN# keeps its key, attribute fil -> thread (rewrite in pla
   assert.deepEqual(plan(pin), { type: 'pin', action: 'rewrite', put: { pk: 'USER#u1', sk: 'PIN#t1', thread: 't1', space: 'civic', on: true, at: 5 } });
 });
 
-test('migrate: SPACE#/LOCK# unchanged (holder and queue are ids)', () => {
-  const lock = { pk: 'SPACE#civic', sk: 'LOCK#gaston', space: 'civic', agent: 'gaston', holder: 't1', queue: ['t2'], since: 3, version: 7, by: { t2: 'blair' }, delivered: 2 };
+test('migrate: SPACE#/LOCK# unchanged (holders and queue are ids)', () => {
+  const lock = { pk: 'SPACE#civic', sk: 'LOCK#gaston', space: 'civic', agent: 'gaston', holders: ['t1'], queue: ['t2'], since: 3, version: 7, by: { t2: 'blair' }, delivered: { t1: 2 } };
   assert.equal(migrateItem(lock)[0], lock);
   assert.deepEqual(plan(lock), { type: 'lock', action: 'skip' });
 });

@@ -2,10 +2,12 @@
 // restore, edit tags, approve tag merges. Plain text only (never rendered as Markdown: an entry is agent-written data).
 // The hub checks every decision again. Always-on module (client/src/modules.ts): its view, sidebar entry and frames;
 // the « Import from repo » block of Settings › Memory also lives here (it shares the notices). Pure parts: memory.ts.
-import { agentReviews, MEMORY_LIVE_MAX, type MemoryRun, MEMORY_TAGS_MAX, memoryVolume, type MemoryAction, type MemoryFileError, type MemoryEntry, type MemoryMode, type MemoryReviewVerdict, type MemoryVocab } from '../../protocol/memory.ts';
+import { SKILL_LIVE_MAX } from '../../protocol/skills.ts';
+import { titleOf, agentReviews, MEMORY_LIVE_MAX, type MemoryRun, MEMORY_TAGS_MAX, memoryVolume, type MemoryAction, type MemoryFileError, type MemoryEntry, type MemoryReviewVerdict, type MemoryVocab } from '../../protocol/memory.ts';
 import { mailSourceOf } from '../../protocol/exchanges.ts';
 import type { HubFrame } from '../../protocol/frames.ts';
-import { MEMORY_TABS, actionsOf, compactBlock, counts as memCounts, defaultTab as memDefaultTab, importNotice, parseTags, queued as memQueued, replacedBy, sections as memSections, shown as memShown, tagColumn, untaggedCount, upsertEntry, vocabRows, newerVocab, wokenKey, runBanner, newerRun, type MemoryState, type MemoryTab } from './memory.ts';
+import type { SkillFileError, SpaceSkill } from '../../protocol/skills.ts';
+import { MEMORY_SECTIONS, defaultSection, skillActionsOf, skillChanges, skillReplaced, skillsImportNotice, skillsShown, tagGroups, upsertSkill, type SkillsState, ofSection, pinAction, pinUsage, sectionCounts, type MemorySection, MEMORY_TABS, actionsOf, compactBlock, counts as memCounts, defaultTab as memDefaultTab, importNotice, parseTags, queued as memQueued, replacedBy, sections as memSections, shown as memShown, tagColumn, untaggedCount, upsertEntry, vocabRows, newerVocab, wokenKey, runBanner, newerRun, type MemoryState, type MemoryTab } from './memory.ts';
 import type { ClientModule, UiKit } from './modules.ts';
 import { lang, type Key } from './i18n.ts';
 import { routeOf } from './route.ts';
@@ -31,23 +33,35 @@ export interface MemoryModule extends ClientModule {
 }
 
 /** `openMail`: opens a mail of the Exchanges view (a `mail:` source of an entry). */
+const narrow = () => matchMedia('(max-width:700px)').matches; // same breakpoint as style.css
+
 export function memoryModule(k: UiKit, openMail: (space: string, exchange: string, mail: string) => void): MemoryModule {
-  const { h, t, tn, render, send, since, withIcon, personName, menuBtn, spaceName, errText } = k;
+  const { h, t, tn, render, send, since, withIcon, icon, personName, menuBtn, spaceName, errText } = k;
   // What the hub sent per space (asked again on every entry), tab and filter, decision in flight.
   const M = {
     memPending: new Map<string, number>(),      // memory entries waiting for my review, per space (hub: reviewers only)
     memRun: new Map<string, MemoryRun>(),       // the memory agent's turn per space (banner): running, or its result until closed
-    memory: new Map<string, MemoryState>(), memTab: '' as MemoryTab | '', memQ: '', memBusy: '', memErr: '', memNotice: '',
+    memory: new Map<string, MemoryState>(), memSec: '' as MemorySection | '', memTab: '' as MemoryTab | '', memQ: '', memBusy: '', memErr: '', memNotice: '',
     memTag: '', memTagEdit: '', memTagDraft: '', memTagErr: '', // tag picked as filter; entry whose tags are being edited, typed text, refusal
     memOpen: '', memRare: false, memPane: 'tags' as 'tags' | 'list', memMenu: false, // unfolded entry, rare tags shown, phone screen, « Actions » menu
-    memRepo: '', memFailed: [] as { path: string; why: MemoryFileError }[], // « Import from repo » (admin): repo picked, files refused
+    memRepo: '', memFailed: [] as { path: string; why: MemoryFileError | SkillFileError; skill?: true }[], // « Import from repo » (admin): repo picked, files refused
+    skills: new Map<string, SkillsState>(), // the space's skills (every version), Skills section
   };
   let memoryFor = ''; // space whose list was last asked (asked again when re-entering the view)
+  // stickTop lays the header out per width: draw it again when the window crosses the phone breakpoint.
+  if (typeof matchMedia === 'function') matchMedia('(max-width:700px)').addEventListener?.('change', () => { if (memoryFor) render(); });
   const MEM_TAB: Record<MemoryTab, Key> = { pending: 'mem_tab_pending', published: 'mem_tab_published', archived: 'mem_tab_archived', rejected: 'mem_tab_rejected' };
-  const MEM_MODE: Record<MemoryMode, Key> = { agent: 'mem_mode_agent', agentAuto: 'mem_mode_agentAuto', auto: 'mem_mode_auto', human: 'mem_mode_human', trusted: 'mem_mode_trusted' };
   const MEM_REV: Record<MemoryReviewVerdict, Key> = { approve: 'mem_rev_approve', reject: 'mem_rev_reject', human: 'mem_rev_human' };
   const MEM_ACT: Record<MemoryAction, Key> = { approve: 'mem_approve', reject: 'mem_reject', archive: 'mem_archive', restore: 'mem_restore' };
   const MEM_BY: Record<MemoryAction, Key> = { approve: 'mem_by_approve', reject: 'mem_by_reject', archive: 'mem_by_archive', restore: 'mem_by_restore' };
+  /** First tab on opening: the default section's (the skills' To review when only skills wait). */
+  const firstTab = (space: string, entries: MemoryEntry[]): MemoryTab => defaultSection(entries, M.skills.get(space)?.skills ?? []) === 'skills' ? 'pending' : memDefaultTab(entries);
+  function upsertSkillOf(x: SpaceSkill) { const m = M.skills.get(x.space); if (m) m.skills = upsertSkill(m.skills, x); }
+  function skillDecide(x: SpaceSkill, action: MemoryAction) {
+    const cid = newCid();
+    if (!send({ type: 'skill.decide', client_id: cid, space: x.space, id: x.id, version: x.version, action })) return;
+    M.memBusy = cid; M.memErr = ''; render();
+  }
   function upsertMemory(e: MemoryEntry) { const m = M.memory.get(e.space); if (m) m.entries = upsertEntry(m.entries, e); }
   function upsertVocab(v: MemoryVocab) { const m = M.memory.get(v.space); if (m) m.vocab = newerVocab(m.vocab, v); }
   function memVocab(space: string, version: number, action: 'approve' | 'approve_all' | 'reject' | 'unalias', tag: string) {
@@ -55,6 +69,12 @@ export function memoryModule(k: UiKit, openMail: (space: string, exchange: strin
     if (!send({ type: 'memory.vocab', client_id: cid, space, version, action, tag })) return;
     M.memBusy = cid; M.memErr = ''; M.memNotice = ''; render();
   }
+  function memPin(e: MemoryEntry, pinned: boolean) {
+    const cid = newCid();
+    if (!send({ type: 'memory.pin', client_id: cid, space: e.space, id: e.id, version: e.version, pinned })) return;
+    M.memBusy = cid; M.memErr = ''; render();
+  }
+  const MEM_SEC: Record<MemorySection, { key: Key; icon: string }> = { facts: { key: 'mem_part_facts', icon: 'memory' }, rules: { key: 'mem_part_rules', icon: 'shield' }, skills: { key: 'mem_part_skills', icon: 'bot' }, tags: { key: 'mem_part_tags', icon: 'link' } };
   function memDecide(e: MemoryEntry, action: MemoryAction) {
     const cid = newCid();
     if (!send({ type: 'memory.decide', client_id: cid, space: e.space, id: e.id, version: e.version, action })) return;
@@ -67,16 +87,32 @@ export function memoryModule(k: UiKit, openMail: (space: string, exchange: strin
     if (!k.trusted(space)) return t('mem_src_mail_lead');
     return h('a', { href: routeOf({ kind: 'exchanges', id: space }, null), 'data-k': 'mem-src-mail', onclick: (e: Event) => { e.preventDefault(); openMail(space, m.exchange, m.mail); } }, t('mem_src_mail'));
   }
+  // Pinned top: sections, then the status tabs. Desktop: the filter and « Actions » share the tabs' line (four
+  // header lines ate a quarter of the screen). Phone: the filter stays below and scrolls away with the list.
+  function stickTop(secs: HTMLElement, tabs: HTMLElement | null, bar: HTMLElement | null): HTMLElement[] {
+    const stick = (...kids: (HTMLElement | null)[]) => h('div', { class: 'mem-stick', 'data-k': 'mem-stick' }, secs, ...kids);
+    if (!tabs || !bar || narrow()) return [stick(tabs), ...(bar ? [bar] : [])];
+    return [stick(h('div', { class: 'mem-tabrow' }, tabs, bar))];
+  }
   function memoryView(space: string) {
     const m = M.memory.get(space);
     const agentName = m ? cap(m.agent) : '';
     const vol = m ? memoryVolume(m.entries) : null;
+    // No gate sentence here: Settings › Memory describes it (the header ran three lines on a phone).
     const head = h('header', { class: 'mx-head' }, menuBtn(), h('div', {}, h('h2', {}, withIcon('memory', t('mem_title', { space: spaceName(space) }), 18)),
-      h('p', {}, m ? t(MEM_MODE[m.mode], { agent: agentName }) : t('ex_loading')),
+      m ? null : h('p', {}, t('ex_loading')),
       vol ? h('p', { class: 'mem-vol', 'data-k': 'mem-vol' }, t('mem_volume', { n: vol.n, words: vol.words.toLocaleString(lang()) })) : null));
     if (!m) return h('section', { class: 'overview memory' }, head);
-    const tab = M.memTab || memDefaultTab(m.entries), n = memCounts(m.entries), queued = memQueued(m.entries);
-    const tabs = h('div', { class: 'theme mem-tabs', role: 'group', 'aria-label': t('memory') },
+    // Sections like Radar's types: facts, rules, skills (empty for now); the status tabs then act inside the section.
+    const sk = M.skills.get(space), sks = sk?.skills ?? [];
+    const sec = M.memSec || defaultSection(m.entries, sks, m.vocab), ents = ofSection(m.entries, sec), sc = sectionCounts(m.entries, sks, m.vocab);
+    const secs = h('div', { class: 'rd-types mem-parts', role: 'group', 'aria-label': t('memory'), 'data-k': 'mem-parts' },
+      ...MEMORY_SECTIONS.map(s => h('button', { class: sec === s ? 'on' : '', type: 'button', 'aria-pressed': String(sec === s), 'data-k': `mem-part-${s}`,
+        title: sc[s].pending ? tn('mem_part_pending', sc[s].pending) : undefined,
+        onclick: () => { M.memSec = s; M.memTab = ''; M.memTag = ''; M.memOpen = ''; M.memPane = 'tags'; M.memTagEdit = ''; render(); } },
+        icon(MEM_SEC[s].icon, 13), t(MEM_SEC[s].key), h('span', { class: 'n' }, String(sc[s].n)), sc[s].pending ? h('span', { class: 'mem-part-dot', 'aria-hidden': 'true' }) : null)));
+    const tab = M.memTab || memDefaultTab(ents), n = memCounts(ents), queued = memQueued(m.entries);
+    const tabs = h('div', { class: 'theme mem-tabs', role: 'group', 'aria-label': t(MEM_SEC[sec].key) },
       ...MEMORY_TABS.map(k => h('button', { class: tab === k ? 'on' : '', 'aria-pressed': String(tab === k), 'data-k': `mem-tab-${k}`, 'data-n': k === 'pending' && n[k] ? String(n[k]) : undefined,
         onclick: () => { M.memTab = k; M.memOpen = ''; M.memPane = 'tags'; render(); } }, t(MEM_TAB[k]), h('span', { class: 'n' }, ` · ${n[k]}`))));
     const filter = h('input', { type: 'search', class: 'mem-q', 'data-draft': 'mem-q', placeholder: t('mem_filter'), 'aria-label': t('mem_filter'),
@@ -115,8 +151,9 @@ export function memoryModule(k: UiKit, openMail: (space: string, exchange: strin
         e.supersedes ? h('span', { class: `chip ${drop ? 'mem-drop' : 'mem-synth'}` }, drop ? t('mem_drop') : rewrite ? t('mem_rewrite') : t('mem_synth', { n: e.supersedes.length }))
           : e.replaces?.length ? h('span', { class: 'chip mem-synth mem-replaces' }, tn('mem_replaces', e.replaces.length)) : null,
         e.supersededBy ? h('span', { class: 'chip mem-superseded' }, t(by?.drop ? 'mem_dropped' : by?.replaces ? 'mem_replaced' : 'mem_superseded')) : null,
-        e.kind === 'rule' ? h('span', { class: 'chip mem-rule' }, t('mem_rule')) : null,
-        e.status === 'pending' ? h('span', { class: `chip mem-gate g-${e.gate}` }, gateText(e)) : null].filter((x): x is HTMLElement => !!x);
+        e.pinned && e.status === 'published' ? h('span', { class: 'chip mem-pinned', 'data-k': 'mem-pinned' }, icon('pin', 11), t('mem_pinned')) : null,
+        // `own` says nothing the card does not: the author is the memory agent and the origin « memory compaction ».
+        e.status === 'pending' && e.gate !== 'own' ? h('span', { class: `chip mem-gate g-${e.gate}` }, gateText(e)) : null].filter((x): x is HTMLElement => !!x);
     };
     const originOf = (e: MemoryEntry) => e.imported ? h('span', { class: 'mem-imp' }, t('mem_imported_by', { who: name(e.imported.by), repo: e.imported.repo, sha: e.imported.sha.slice(0, 7) }))
       : e.supersedes ? h('span', {}, t('mem_synth_by'))
@@ -128,15 +165,18 @@ export function memoryModule(k: UiKit, openMail: (space: string, exchange: strin
     const oldOf = (e: MemoryEntry) => {
       const old = replacedBy(m.entries, e), drop = !!e.drop, rewrite = !drop && (e.supersedes?.length === 1 || !!e.replaces?.length);
       const oldBlock = (label: Key) => h('div', { class: 'mem-old open', 'data-k': 'mem-old' }, h('div', { class: 'label' }, t(label)), ...old.map(x => h('div', { class: 'mem-old-e' }, x.text)));
-      return { first: drop ? oldBlock('mem_drop_what') : h('div', { class: 'mem-text' }, e.text),
+      return { first: drop ? oldBlock('mem_drop_what') : h('div', { class: 'mem-text' }, e.kind === 'rule' ? h('b', { class: 'mem-ttl' }, titleOf(e)) : null, e.kind === 'rule' ? h('br') : null, e.text),
         why: drop ? h('div', { class: 'mem-why' }, h('span', { class: 'label' }, t('mem_drop_why')), ' ', e.text) : null,
         after: drop || !old.length ? null : rewrite ? oldBlock('mem_rewrite_old') : h('details', { class: 'mem-old', 'data-k': 'mem-old' }, h('summary', {}, t('mem_synth_show', { n: old.length })),
           ...old.map(x => h('div', { class: 'mem-old-e' }, x.text))) };
     };
     const reviewOf = (e: MemoryEntry) => e.review ? h('div', { class: 'mem-dec mem-rev' }, t(MEM_REV[e.review.verdict], { agent: cap(e.review.agent) }), ' : ', h('i', {}, e.review.why)) : null;
     const decidedOf = (e: MemoryEntry) => e.decided ? h('span', { class: 'mem-dec' }, t(MEM_BY[e.decided.action], { who: name(e.decided.by) }), ' · ', since(e.decided.at)) : null;
-    const actsOf = (e: MemoryEntry) => actionsOf(e, m.review, m.trusted).map(a => h('button', { class: `btn ${a === 'approve' || a === 'restore' ? 'pri' : ''}`, disabled: !!M.memBusy,
-      'data-k': `mem-${a}`, onclick: () => memDecide(e, a) }, t((e.supersedes || e.replaces) && a === 'approve' ? (e.drop ? 'mem_approve_drop' : 'mem_approve_synth') : MEM_ACT[a])));
+    // A lead pins a published rule (joined whole to every turn) or unpins it; over the budget the button says why.
+    const pinOf = (e: MemoryEntry) => { const pa = pinAction(m.entries, e, m.trusted); return pa ? h('button', { class: `btn${pa.pin ? ' pri' : ''}`, disabled: !!M.memBusy || pa.full, 'data-k': pa.pin ? 'mem-pin' : 'mem-unpin',
+      title: pa.full ? t('mem_pin_full', { max: pinUsage(m.entries).max.toLocaleString(lang()) }) : t(pa.pin ? 'mem_pin_hint' : 'mem_unpin_hint'), onclick: () => memPin(e, pa.pin) }, icon('pin', 13), t(pa.pin ? 'mem_pin' : 'mem_unpin')) : null; };
+    const actsOf = (e: MemoryEntry) => [pinOf(e), ...actionsOf(e, m.review, m.trusted).map(a => h('button', { class: `btn ${a === 'approve' || a === 'restore' ? 'pri' : ''}`, disabled: !!M.memBusy,
+      'data-k': `mem-${a}`, onclick: () => memDecide(e, a) }, t((e.supersedes || e.replaces) && a === 'approve' ? (e.drop ? 'mem_approve_drop' : 'mem_approve_synth') : MEM_ACT[a])))].filter((x): x is HTMLElement => !!x);
     const when = (at: number) => h('span', { class: 'mem-date', title: new Date(at).toLocaleString(lang()) }, since(at));
     // To review: every entry waits for a decision, so all of it shows, buttons visible.
     const card = (e: MemoryEntry) => {
@@ -153,7 +193,7 @@ export function memoryModule(k: UiKit, openMail: (space: string, exchange: strin
     // it into a card with everything and its action in the footer. One unfolded at a time.
     const row = (e: MemoryEntry) => h('article', { class: `mem row ${e.status}`, 'data-k': `mem-${e.id}` },
       h('button', { class: 'mem-row', type: 'button', 'aria-expanded': 'false', onclick: () => { M.memOpen = e.id; M.memTagEdit = ''; render(); } },
-        h('span', { class: 'mem-text' }, e.drop ? t('mem_drop_why') + ' ' + e.text : e.text), when(e.at),
+        h('span', { class: 'mem-text' }, e.kind === 'rule' && !e.drop ? h('b', { class: 'mem-ttl' }, titleOf(e), ' ') : null, e.drop ? t('mem_drop_why') + ' ' + e.text : e.text), when(e.at),
         h('span', { class: 'mem-line' }, ...chipsOf(e), ...(e.tags ?? []).map(tg => h('span', { class: 'mem-ht' }, `#${tg}`)), h('span', {}, `· ${cap(e.author)}`))));
     const unfolded = (e: MemoryEntry) => {
       const o = oldOf(e), chips = chipsOf(e);
@@ -170,33 +210,19 @@ export function memoryModule(k: UiKit, openMail: (space: string, exchange: strin
     const block = compactBlock(m.entries), untagged = untaggedCount(m.entries);
     const acts = m.trusted ? [
       agentReviews(m.mode) ? h('button', { class: 'btn', 'data-k': 'mem-wake', disabled: !!M.memBusy || !queued, onclick: () => memWake(space, 'memory.wake') }, t('mem_wake', { n: queued })) : null,
-      h('button', { class: 'btn', 'data-k': 'mem-compact', disabled: !!M.memBusy || !!block, title: block ? t(block === 'pending' ? 'mem_compact_pending' : 'mem_compact_nothing') : t('mem_compact_hint', { agent: agentName }),
+      h('button', { class: 'btn', 'data-k': 'mem-compact', disabled: !!M.memBusy || !!block, title: block ? t('mem_compact_nothing') : t('mem_compact_hint', { agent: agentName }),
         onclick: () => memWake(space, 'memory.compact') }, t('mem_compact')),
+      // « Deep clean »: a one-off stricter sweep of the whole memory, applied at once in agentAuto (restorable).
+      h('button', { class: 'btn', 'data-k': 'mem-deep', disabled: !!M.memBusy || !!block, title: block ? t('mem_compact_nothing') : t('mem_deep_hint', { agent: agentName }),
+        onclick: () => { if (confirm(t('mem_deep_confirm', { agent: agentName }))) memWake(space, 'memory.compact', true); } }, t('mem_deep')),
       h('button', { class: 'btn', 'data-k': 'mem-autotag', disabled: !!M.memBusy || !untagged, title: untagged ? t('mem_autotag_hint', { agent: agentName, n: untagged }) : t('mem_tag_nothing'),
         onclick: () => memWake(space, 'memory.autotag') }, t('mem_autotag'))] : [];
     // « Compact », « Tag entries » and « Review now » are occasional: one « Actions » menu instead of three buttons.
     const menu = acts.length ? h('div', { class: 'mem-menu' },
       h('button', { class: 'btn', type: 'button', 'data-k': 'mem-actions', 'aria-haspopup': 'menu', 'aria-expanded': String(M.memMenu), onclick: () => { M.memMenu = !M.memMenu; render(); } }, t('mem_actions'), ' ▾'),
       M.memMenu ? h('div', { class: 'mem-pop', role: 'menu' }, ...acts) : null) : null;
-    const list = memShown(m.entries, tab, M.memQ, M.memTag);
-    const col = tagColumn(m.entries, tab, M.memTag);
-    // Tag merges (compaction): what the memory agent proposes, approved by a trusted human; approved ones stay as aliases.
-    const vr = vocabRows(m.entries, m.vocab), vv = m.vocab?.version ?? 0;
-    const vocabBlock = vr.merges.length || vr.aliases.length ? h('div', { class: 'mem-vocab', 'data-k': 'mem-vocab' },
-      vr.merges.length ? h('div', { class: 'mem-merges' }, h('div', { class: 'label' }, t('mem_merges', { n: vr.merges.length }),
-          // the compaction's revised list, applied in one go (each row still approves alone)
-          m.trusted && vr.merges.length > 1 ? h('button', { class: 'btn pri mem-merge-all', 'data-k': 'mem-merge-all', disabled: !!M.memBusy,
-            onclick: () => memVocab(space, vv, 'approve_all', '') }, t('mem_merge_all')) : null),
-        ...vr.merges.map(x => h('div', { class: 'mem-merge', 'data-k': `mem-merge-${x.from}` },
-          h('span', { class: 'mem-tag' }, x.from), ' → ', h('span', { class: 'mem-tag' }, x.to), h('span', { class: 'n' }, t(x.n === 1 ? 'mem_merge_1' : 'mem_merge_n', { n: x.n })),
-          m.trusted ? h('span', { class: 'mem-acts' },
-            h('button', { class: 'btn pri', 'data-k': 'mem-merge-ok', disabled: !!M.memBusy, onclick: () => memVocab(space, vv, 'approve', x.from) }, t('mem_merge_ok')),
-            h('button', { class: 'btn', 'data-k': 'mem-merge-no', disabled: !!M.memBusy, onclick: () => memVocab(space, vv, 'reject', x.from) }, t('mem_reject'))) : null))) : null,
-      vr.aliases.length ? h('details', { class: 'mem-aliases', 'data-k': 'mem-aliases' }, h('summary', {}, t('mem_aliases', { n: vr.aliases.length })),
-        h('p', { class: 'mx-note' }, t('mem_aliases_note')),
-        ...vr.aliases.map(x => h('div', { class: 'mem-alias' }, h('span', { class: 'mem-tag' }, x.alias), ' → ', h('span', { class: 'mem-tag' }, x.tag),
-          m.trusted ? h('button', { class: 'mem-tag-edit', 'data-k': `mem-unalias-${x.alias}`, disabled: !!M.memBusy, title: t('mem_unalias'),
-            onclick: () => memVocab(space, vv, 'unalias', x.alias) }, t('mem_unalias')) : null))) : null) : null;
+    const list = memShown(ents, tab, M.memQ, M.memTag);
+    const col = tagColumn(ents, tab, M.memTag);
     // Tags as a column of folders (desktop) or as the first screen (phone, CSS): picking one opens its list.
     const tocItem = (tg: string, n: number) => h('button', { class: `mem-ti${M.memTag === tg ? ' on' : ''}`, type: 'button', 'aria-pressed': String(M.memTag === tg), 'data-tag': tg,
       onclick: () => { M.memTag = tg; M.memOpen = ''; M.memPane = 'list'; render(); } }, h('span', { class: 'l' }, tg || t('mem_tags_all')), h('span', { class: 'n' }, String(n)), h('span', { class: 'chev', 'aria-hidden': 'true' }, '›'));
@@ -206,6 +232,10 @@ export function memoryModule(k: UiKit, openMail: (space: string, exchange: strin
       ...(M.memRare ? col.rare.map(x => tocItem(x.tag, x.n)) : []));
     // To review: everything visible, no sections; elsewhere decisions first inside a tag, rows unfold one at a time.
     const pending = tab === 'pending';
+    // Rules › Published: what every turn carries (the pinned rules whole, within the budget; the others by title).
+    const pu = pinUsage(m.entries);
+    const pinsNote = sec === 'rules' && tab === 'published' ? h('div', { class: `mem-pins${pu.used > pu.max * 0.9 ? ' full' : ''}`, 'data-k': 'mem-pins' }, icon('pin', 13),
+      h('span', {}, tn('mem_pins', pu.n, { used: pu.used.toLocaleString(lang()), max: pu.max.toLocaleString(lang()) }))) : null;
     const body = list.length ? memSections(list, pending ? '' : M.memTag).flatMap(sec => [
       sec.key ? h('div', { class: 'mem-sec', 'data-k': `mem-sec-${sec.key}` }, t(sec.key === 'decisions' ? 'mem_sec_decisions' : 'mem_sec_rest', { n: sec.entries.length })) : null,
       ...sec.entries.map(e => pending ? card(e) : M.memOpen === e.id ? unfolded(e) : row(e))]) : [h('div', { class: 'mx-empty' }, t('mem_none'))];
@@ -213,15 +243,108 @@ export function memoryModule(k: UiKit, openMail: (space: string, exchange: strin
     const lhead = pending ? null : h('div', { class: 'mem-lhead' },
       h('button', { class: 'btn ic', type: 'button', 'data-k': 'mem-back', title: t('mem_back'), 'aria-label': t('mem_back'), onclick: () => { M.memPane = 'tags'; M.memOpen = ''; render(); } }, '‹'),
       h('b', {}, M.memTag || t('mem_tags_all')), h('span', { class: 'n' }, tn('mem_n', list.length)));
+    if (sec === 'skills') return skillsView(space, head, secs, name, when, agentName);
+    if (sec === 'tags') return tagsView(space, m, head, secs);
     return h('section', { class: `overview memory ${pending || M.memPane === 'list' ? 'pane-list' : 'pane-tags'}${pending ? ' tab-pending' : ''}` }, head,
-      h('div', { class: 'scroll' },
-        h('div', { class: 'mem-bar' }, tabs, filter, h('span', { class: 'sp' }), menu),
-        vocabBlock,
+      // Sections + status tabs stay pinned on top while the list scrolls; the filter and « Actions » scroll with it.
+      h('div', { class: 'scroll' }, ...stickTop(secs, tabs, h('div', { class: 'mem-bar' }, filter, h('span', { class: 'sp' }), menu)),
         runEl(space, agentName),
         M.memNotice ? h('div', { class: 'mem-notice', 'data-k': 'mem-notice' }, M.memNotice) : null,
         M.memErr ? h('div', { class: 'err' }, M.memErr) : null,
         h('div', { class: 'mem-lay' }, toc,
-          h('div', { class: 'mem-list' }, lhead, ...body, h('p', { class: 'mx-note' }, t('mem_note'))))));
+          h('div', { class: 'mem-list' }, lhead, pinsNote, ...body, h('p', { class: 'mx-note' }, t(sec === 'rules' ? 'mem_note_rules' : 'mem_note'))))));
+  }
+  // Tags section: the memory's vocabulary, one line per tag with its published
+  // entry count and the aliases that lead to it (a merged-away tag kept as an alias), × removes one; the waiting merges
+  // (compaction) on top, approved by a trusted human. Merging and resolving aliases stay the hub's (memory.vocab).
+  function tagsView(space: string, m: MemoryState, head: HTMLElement, secs: HTMLElement) {
+    const vv = m.vocab?.version ?? 0, gs = tagGroups(m.entries, m.vocab, M.memQ), nAl = Object.keys(m.vocab?.aliases ?? {}).length;
+    const merges = vocabRows(m.entries, m.vocab);
+    const filter = h('input', { type: 'search', class: 'mem-q', 'data-draft': 'mem-q', placeholder: t('mem_tags_filter'), 'aria-label': t('mem_tags_filter'),
+      oninput: (e: Event) => { M.memQ = (e.target as HTMLInputElement).value; render(); } }) as HTMLInputElement;
+    filter.value = M.memQ;
+    const mergesEl = merges.length ? h('div', { class: 'mem-merges', 'data-k': 'mem-merges' }, h('div', { class: 'label' }, t('mem_merges', { n: merges.length }),
+        // the compaction's revised list, applied in one go (each row still approves alone)
+        m.trusted && merges.length > 1 ? h('button', { class: 'btn pri mem-merge-all', 'data-k': 'mem-merge-all', disabled: !!M.memBusy,
+          onclick: () => memVocab(space, vv, 'approve_all', '') }, t('mem_merge_all')) : null),
+      ...merges.map(x => h('div', { class: 'mem-merge', 'data-k': `mem-merge-${x.from}` },
+        h('span', { class: 'mem-tag' }, x.from), ' → ', h('span', { class: 'mem-tag' }, x.to), h('span', { class: 'n' }, t(x.n === 1 ? 'mem_merge_1' : 'mem_merge_n', { n: x.n })),
+        m.trusted ? h('span', { class: 'mem-acts' },
+          h('button', { class: 'btn pri', 'data-k': 'mem-merge-ok', disabled: !!M.memBusy, onclick: () => memVocab(space, vv, 'approve', x.from) }, t('mem_merge_ok')),
+          h('button', { class: 'btn', 'data-k': 'mem-merge-no', disabled: !!M.memBusy, onclick: () => memVocab(space, vv, 'reject', x.from) }, t('mem_reject'))) : null))) : null;
+    const unalias = (a: string) => m.trusted ? h('button', { class: 'mt-x', type: 'button', 'data-k': `mem-unalias-${a}`, disabled: !!M.memBusy,
+      title: t('mem_unalias_tip', { alias: a }), 'aria-label': t('mem_unalias_tip', { alias: a }), onclick: () => memVocab(space, vv, 'unalias', a) }, icon('x', 12)) : null;
+    const groups = gs.length ? h('div', { class: 'mt-groups', 'data-k': 'mem-tag-groups' }, ...gs.map(g => h('div', { class: 'mt-g', 'data-tag': g.tag },
+      h('div', { class: 'mt-h' }, h('span', { class: 'mem-tag' }, g.tag), h('span', { class: 'n' }, tn('mem_n', g.n))),
+      h('div', { class: 'mt-al' }, ...(g.aliases.length ? g.aliases.map(a => h('span', { class: 'mt-a', 'data-k': `mem-alias-${a}` }, a, unalias(a)))
+        : [h('span', { class: 'mt-none' }, t('mem_tags_noalias'))]))))) : h('div', { class: 'mx-empty' }, t('mem_none'));
+    return h('section', { class: 'overview memory pane-list mem-tags-sec' }, head,
+      h('div', { class: 'scroll' }, h('div', { class: 'mem-stick', 'data-k': 'mem-stick' }, secs),
+        h('div', { class: 'mem-bar' }, filter, h('span', { class: 'mt-sum' }, tn('mem_tags_sum', gs.length, { aliases: nAl }))),
+        M.memNotice ? h('div', { class: 'mem-notice', 'data-k': 'mem-notice' }, M.memNotice) : null,
+        M.memErr ? h('div', { class: 'err' }, M.memErr) : null,
+        mergesEl, groups, h('p', { class: 'mx-note' }, t('mem_aliases_note'))));
+  }
+  // Skills section: the space's procedures (protocol/skills.ts), same tabs as the memory. To review shows each proposal
+  // whole (text folded, an update's changes against the published version); elsewhere a row unfolds. Plain text only,
+  // never rendered as Markdown (agent- or repo-written data).
+  function skillsView(space: string, head: HTMLElement, secs: HTMLElement, name: (id: string) => string, when: (at: number) => HTMLElement, agentName: string) {
+    const sk = M.skills.get(space);
+    const shell = (...body: (Node | null)[]) => h('section', { class: 'overview memory pane-list tab-pending mem-skills-sec' }, head,
+      h('div', { class: 'scroll' }, ...stickTop(secs, body[0] as HTMLElement | null, body[1] as HTMLElement | null), ...body.slice(2)));
+    if (!sk) return shell(null, h('p', { class: 'mx-note' }, t('ex_loading')));
+    if (!sk.skills.length) return shell(null, runEl(space, agentName),
+      M.memNotice ? h('div', { class: 'mem-notice', 'data-k': 'mem-notice' }, M.memNotice) : null,
+      h('div', { class: 'mem-none mem-skills', 'data-k': 'mem-skills' }, icon('bot', 26), h('h3', {}, t('mem_skills_title')), h('p', {}, t('mem_skills_none'))));
+    const all = sk.skills, n = memCounts(all as unknown as MemoryEntry[]);
+    const tab = M.memTab || memDefaultTab(all as unknown as MemoryEntry[]);
+    const tabs = h('div', { class: 'theme mem-tabs', role: 'group', 'aria-label': t('mem_part_skills') },
+      ...MEMORY_TABS.map(k => h('button', { class: tab === k ? 'on' : '', 'aria-pressed': String(tab === k), 'data-k': `mem-tab-${k}`, 'data-n': k === 'pending' && n[k] ? String(n[k]) : undefined,
+        onclick: () => { M.memTab = k; M.memOpen = ''; render(); } }, t(MEM_TAB[k]), h('span', { class: 'n' }, ` · ${n[k]}`))));
+    const filter = h('input', { type: 'search', class: 'mem-q', 'data-draft': 'mem-q', placeholder: t('mem_filter'), 'aria-label': t('mem_filter'),
+      oninput: (e: Event) => { M.memQ = (e.target as HTMLInputElement).value; render(); } }) as HTMLInputElement;
+    filter.value = M.memQ;
+    const pending = tab === 'pending';
+    const origin = (x: SpaceSkill) => x.imported ? h('span', { class: 'mem-imp' }, t('mem_imported_by', { who: name(x.imported.by), repo: x.imported.repo, sha: x.imported.sha.slice(0, 7) }))
+      : h('span', {}, cap(x.author), ' · ', h('a', { href: routeOf({ kind: 'space', id: x.space }, x.thread) }, k.threadTitle(x.thread) || t('mem_thread')));
+    const acts = (x: SpaceSkill) => skillActionsOf(all, x, sk.review, sk.trusted).map(a => h('button', { class: `btn ${a === 'approve' || a === 'restore' ? 'pri' : ''}`, disabled: !!M.memBusy,
+      'data-k': `mem-${a}`, onclick: () => skillDecide(x, a) }, t(a === 'approve' && skillReplaced(all, x) ? 'mem_approve_synth' : MEM_ACT[a])));
+    const chips = (x: SpaceSkill) => {
+      const old = skillReplaced(all, x), by = x.supersededBy ? all.find(y => y.id === x.supersededBy) : undefined;
+      return [old && x.status === 'pending' ? h('span', { class: 'chip mem-synth', 'data-k': 'sk-update' }, t('sk_update', { v: String(old.version) })) : null,
+        x.status === 'pending' && x.gate === 'queued' ? h('span', { class: 'chip', 'data-k': 'sk-queued' }, t('mem_gate_queued', { agent: agentName })) : null,
+        by ? h('span', { class: 'chip mem-superseded' }, t('sk_superseded')) : null].filter((c): c is HTMLElement => !!c);
+    };
+    const textOf = (x: SpaceSkill) => {
+      const old = skillReplaced(all, x), ch = old && x.status === 'pending' ? skillChanges(old.text, x.text) : null;
+      return [ch ? h('details', { class: 'mem-old sk-diff', 'data-k': 'sk-diff', open: pending ? true : undefined }, h('summary', {}, t('sk_changes', { added: ch.added, removed: ch.removed })),
+          h('pre', { class: 'sk-text' }, ...ch.lines.filter(l => l.op !== '=').map(l => h('span', { class: l.op === '+' ? 'add' : 'del' }, `${l.op} ${l.text}\n`)))) : null,
+        h('details', { class: 'mem-old sk-body', 'data-k': 'sk-text' }, h('summary', {}, t('sk_text', { n: x.text.length.toLocaleString(lang()) })), h('pre', { class: 'sk-text' }, x.text))];
+    };
+    const head2 = (x: SpaceSkill) => h('div', { class: 'mem-text' }, h('b', { class: 'mem-ttl sk-name' }, x.name), h('br'), x.description);
+    const card = (x: SpaceSkill, open: boolean) => {
+      const a = acts(x);
+      return h('article', { class: `mem ${open ? 'open ' : ''}${x.status}`, 'data-k': `sk-${x.id}` },
+        open ? h('div', { class: 'mem-top' }, when(x.at), h('button', { class: 'mem-fold', type: 'button', 'aria-expanded': 'true', 'data-k': 'mem-fold', onclick: () => { M.memOpen = ''; render(); } }, '▲ ', t('mem_fold'))) : null,
+        head2(x),
+        h('div', { class: 'mem-meta' }, ...chips(x), origin(x), open ? null : h('span', { class: 'mem-sep' }, '·'), open ? null : when(x.at)),
+        h('div', { class: 'mem-src' }, h('span', { class: 'label' }, t('mem_sources')), ' ', x.sources.join(' · ')),
+        x.tags?.length ? h('div', { class: 'mem-tags' }, ...x.tags.map(tg => h('span', { class: 'mem-ht' }, `#${tg}`))) : null,
+        ...textOf(x),
+        x.review ? h('div', { class: 'mem-dec mem-rev', 'data-k': 'sk-review' }, t(MEM_REV[x.review.verdict], { agent: cap(x.review.agent) }), ' : ', h('i', {}, x.review.why)) : null,
+        x.decided ? h('div', { class: 'mem-dec' }, t(MEM_BY[x.decided.action], { who: name(x.decided.by) }), ' · ', since(x.decided.at)) : null,
+        a.length ? h('div', { class: 'mem-acts' }, ...a) : null);
+    };
+    const row = (x: SpaceSkill) => h('article', { class: `mem row ${x.status}`, 'data-k': `sk-${x.id}` },
+      h('button', { class: 'mem-row', type: 'button', 'aria-expanded': 'false', onclick: () => { M.memOpen = x.id; render(); } },
+        h('span', { class: 'mem-text' }, h('b', { class: 'mem-ttl sk-name' }, x.name, ' '), x.description), when(x.at),
+        h('span', { class: 'mem-line' }, ...chips(x), ...(x.tags ?? []).map(tg => h('span', { class: 'mem-ht' }, `#${tg}`)), h('span', {}, `· ${x.imported ? t('sk_imported') : cap(x.author)}`))));
+    const list = skillsShown(all, tab, M.memQ);
+    const body = list.length ? list.map(x => pending ? card(x, false) : M.memOpen === x.id ? card(x, true) : row(x)) : [h('div', { class: 'mx-empty' }, t('mem_none'))];
+    return shell(tabs, h('div', { class: 'mem-bar' }, filter), runEl(space, agentName),
+      M.memNotice ? h('div', { class: 'mem-notice', 'data-k': 'mem-notice' }, M.memNotice) : null,
+      M.memErr ? h('div', { class: 'err' }, M.memErr) : null,
+      h('div', { class: 'mem-lay' }, h('div', { class: 'mem-list', 'data-k': 'sk-list' }, ...body, h('p', { class: 'mx-note' }, t('mem_note_skills')))));
   }
   // The memory agent's turn: « Gideon compacts the memory… » with a spinner while it runs, then its result (closable).
   function runEl(space: string, agent: string): HTMLElement | null {
@@ -243,17 +366,21 @@ export function memoryModule(k: UiKit, openMail: (space: string, exchange: strin
     M.memBusy = cid; M.memErr = ''; M.memNotice = t('mem_import_running', { repo }); M.memFailed = []; render();
   }
   function onMemImported(f: Extract<HubFrame, { type: 'memory.imported' }>) {
-    const n = importNotice(f);
-    M.memFailed = f.failed;
+    const n = importNotice(f), sn = skillsImportNotice(f.skills);
+    M.memFailed = [...f.failed, ...(f.skills?.failed ?? []).map(x => ({ ...x, skill: true as const }))];
     M.memNotice = '';
     if (n.kind === 'done') M.memNotice = t('mem_imported', { repo: n.repo, sha: n.sha, added: n.added, existing: n.existing, failed: n.failed });
     else if (n.kind === 'full') M.memErr = t('mem_import_full', { live: n.live, wanted: n.wanted, max: MEMORY_LIVE_MAX });
     else M.memErr = n.code === 'too_many' ? t('mem_import_too_many') : errText(n.code);
+    // The skills of the same click: proposed for review in the Skills tab, never published.
+    const skLine = !sn ? '' : sn.kind === 'done' ? t('sk_imported_n', { added: sn.added, existing: sn.existing, failed: sn.failed })
+      : sn.kind === 'full' ? t('sk_import_full', { live: sn.live, wanted: sn.wanted, max: SKILL_LIVE_MAX }) : sn.code === 'too_many' ? t('sk_import_too_many') : errText(sn.code);
+    if (skLine) { if (sn!.kind === 'done') M.memNotice = [M.memNotice, skLine].filter(Boolean).join(' '); else M.memErr = [M.memErr, skLine].filter(Boolean).join(' '); }
   }
-  function memWake(space: string, type: 'memory.wake' | 'memory.compact' | 'memory.autotag') {
+  function memWake(space: string, type: 'memory.wake' | 'memory.compact' | 'memory.autotag', deep = false) {
     const cid = newCid();
     M.memMenu = false;
-    if (!send({ type, client_id: cid, space })) { render(); return; }
+    if (!send({ type, client_id: cid, space, ...(deep ? { deep: true } : {}) })) { render(); return; }
     M.memBusy = cid; M.memErr = ''; M.memNotice = ''; render();
   }
   document.addEventListener('click', (e) => { if (M.memMenu && !(e.target as Element).closest?.('.mem-menu')) { M.memMenu = false; render(); } });
@@ -270,29 +397,37 @@ export function memoryModule(k: UiKit, openMail: (space: string, exchange: strin
       M.memNotice ? h('div', { class: 'mem-notice', 'data-k': 'mem-notice' }, M.memNotice) : null,
       M.memErr ? h('div', { class: 'err' }, M.memErr) : null,
       M.memFailed.length ? h('ul', { class: 'mem-notice mem-failed', 'data-k': 'mem-failed' },
-        ...M.memFailed.map(x => h('li', {}, h('code', {}, x.path), ' : ', t(`mem_why_${x.why}` as Key)))) : null) : null;
+        ...M.memFailed.map(x => h('li', {}, h('code', {}, x.path), ' : ', t(`${x.skill ? 'sk' : 'mem'}_why_${x.why}` as Key)))) : null) : null;
   }
   return {
     view: 'memory', icon: 'memory', label: 'memory',
     badge: space => M.memPending.get(space),
     synced: () => {},
     // Listed by the hub on every entry, then kept up to date by `memory.updated` (never polled).
-    el: space => { if (memoryFor !== space && k.post({ type: 'memory.list', space })) memoryFor = space; return memoryView(space); },
+    el: space => { if (memoryFor !== space && k.post({ type: 'memory.list', space })) { memoryFor = space; k.post({ type: 'skill.list', space }); } return memoryView(space); },
     leave: () => { memoryFor = ''; },
     frame: (f: HubFrame) => {
       if (f.type === 'memory') {
-        M.memory.set(f.space, { mode: f.mode, entries: f.entries, review: f.review, trusted: f.trusted, agent: f.agent, vocab: f.vocab }); if (!M.memTab && !f.more) M.memTab = memDefaultTab(f.entries);
+        M.memory.set(f.space, { mode: f.mode, entries: f.entries, review: f.review, trusted: f.trusted, agent: f.agent, vocab: f.vocab }); if (!M.memTab && !f.more) M.memTab = firstTab(f.space, f.entries);
         // A run the hub no longer sees running ended unseen (no result to show); a result already shown stays until closed.
         const cur = M.memRun.get(f.space);
         if (f.run) M.memRun.set(f.space, newerRun(cur, f.run)); else if (cur && !cur.ended) M.memRun.delete(f.space);
       }
       else if (f.type === 'event' && f.event === 'memory.run') M.memRun.set(f.data.space, newerRun(M.memRun.get(f.data.space), f.data.run));
       else if (f.type === 'memory.entries') { // the next chunk of the list (hub: memoryChunks), appended in order
-        const m = M.memory.get(f.space); if (m) { m.entries = m.entries.concat(f.entries); if (!M.memTab && !f.more) M.memTab = memDefaultTab(m.entries); } }
+        const m = M.memory.get(f.space); if (m) { m.entries = m.entries.concat(f.entries); if (!M.memTab && !f.more) M.memTab = firstTab(f.space, m.entries); } }
       else if (f.type === 'memory.vocabulary') { if (f.client_id === M.memBusy) { M.memBusy = ''; M.memErr = ''; M.memNotice = f.retagged ? t(f.retagged === 1 ? 'mem_merged_1' : 'mem_merged', { n: f.retagged }) : ''; } upsertVocab(f.vocab); }
       else if (f.type === 'memory.woken') { if (f.client_id === M.memBusy) M.memBusy = ''; const key = wokenKey(f.what, f.result); M.memNotice = key ? t(key as Key) : ''; }
       else if (f.type === 'memory.imported') { if (f.client_id === M.memBusy) { M.memBusy = ''; onMemImported(f); } }
       else if (f.type === 'memory.entry') { if (f.client_id === M.memBusy) { M.memBusy = ''; M.memErr = ''; M.memTagEdit = ''; } upsertMemory(f.entry); }
+      else if (f.type === 'skills') {
+        M.skills.set(f.space, { skills: f.skills, review: f.review, trusted: f.trusted });
+        // the view opens on Skills when only skills wait: its first tab is then To review, whatever the memory set
+        const m = M.memory.get(f.space); if (m && !M.memSec && !f.more && defaultSection(m.entries, f.skills) === 'skills') M.memTab = 'pending';
+      }
+      else if (f.type === 'skills.entries') { const m = M.skills.get(f.space); if (m) m.skills = m.skills.concat(f.skills); }
+      else if (f.type === 'skill.entry') { if (f.client_id === M.memBusy) { M.memBusy = ''; M.memErr = ''; } upsertSkillOf(f.skill); }
+      else if (f.type === 'event' && f.event === 'skill.updated') upsertSkillOf(f.data);
       else if (f.type === 'error' && f.ref && f.ref === M.memBusy) { M.memBusy = ''; M.memErr = errText(f.code); }
       else if (f.type === 'event' && f.event === 'memory.updated') upsertMemory(f.data);
       else if (f.type === 'event' && f.event === 'memory.pending') M.memPending.set(f.data.space, f.data.n);
@@ -304,7 +439,7 @@ export function memoryModule(k: UiKit, openMail: (space: string, exchange: strin
     pendingSet: (space, n) => { M.memPending.set(space, n); },
     importEl,
     clearNotices: () => { M.memNotice = ''; M.memErr = ''; M.memFailed = []; },
-    reset: () => { M.memTab = ''; M.memQ = ''; M.memTag = ''; M.memTagEdit = ''; M.memErr = ''; M.memNotice = ''; M.memFailed = []; },
+    reset: () => { M.memSec = ''; M.memTab = ''; M.memQ = ''; M.memTag = ''; M.memTagEdit = ''; M.memErr = ''; M.memNotice = ''; M.memFailed = []; },
     detail: () => M.memOpen,
   };
 }

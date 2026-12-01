@@ -49,3 +49,12 @@ test('CI line: translated head around the commit link, tail with Â« and N more Â
   assert.equal(checkUrl('https://evil.test/github.com/'), null);
   assert.equal(checkUrl(undefined), null);
 });
+
+test('GitLab CI: the commit page and job links come from the hub (the space instance), https only', () => {
+  const S = 'a'.repeat(40);
+  assert.equal(commitUrl({ repo: 'acme/sub/app', sha: S, commit: `https://gitlab.example.org/acme/sub/app/-/commit/${S}` }), `https://gitlab.example.org/acme/sub/app/-/commit/${S}`);
+  assert.equal(commitUrl({ repo: 'acme/sub/app', sha: S, commit: 'javascript:alert(1)' }), null);
+  assert.equal(commitUrl({ repo: 'acme/sub/app', sha: S, commit: 'http://gitlab.com/x' }), null);
+  assert.equal(checkUrl('https://gitlab.com/acme/app/-/jobs/1', true), 'https://gitlab.com/acme/app/-/jobs/1');
+  assert.equal(checkUrl('https://gitlab.com/acme/app/-/jobs/1'), null, 'a GitHub line keeps github.com only');
+});

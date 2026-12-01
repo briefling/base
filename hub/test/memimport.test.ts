@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { MEMORY_IMPORT_RE, memoryFileIn } from '../../protocol/memory.ts';
 import { importId } from '../src/memimport.ts';
+import { SKILL_IMPORT_RE, skillFileIn } from '../../protocol/skills.ts';
 
 const REPO = 'uplift/hq';
 // Real files of uplift/hq (Oct 2026), one per shape.
@@ -61,4 +62,31 @@ test('memory import: the id derives from the repo (any case) and the path, and f
   assert.notEqual(a, importId('uplift/hq', 'memory/shared/b.md'));
   assert.notEqual(a, importId('uplift/hq-sandbox', 'memory/shared/a.md'));
   assert.match(a, /^[A-Za-z0-9_-]{1,64}$/);
+});
+
+test('skill import: paths read are skills/<name>/SKILL.md and skills/<category>/<name>/SKILL.md only', () => {
+  for (const p of ['skills/deploy/SKILL.md', 'skills/devops/aws-sso/SKILL.md', 'skills/my_skill.v2/SKILL.md']) assert.ok(SKILL_IMPORT_RE.test(p), p);
+  for (const p of ['skills/SKILL.md', 'skills/a/b/c/SKILL.md', 'skills/a/skill.md', 'skills/a/references/x.md', 'x/skills/a/SKILL.md', 'skills/../a/SKILL.md', 'skills/.hidden/SKILL.md'])
+    assert.ok(!SKILL_IMPORT_RE.test(p), p);
+});
+
+test('skill import: a Hermes SKILL.md: name and one-line description read, nested metadata ignored, body kept', () => {
+  const raw = '\uFEFF---\r\nname: python_debugpy\r\ndescription: \'Debug Python: pdb REPL + debugpy remote (DAP).\'\r\nversion: 1.0.0\r\nmetadata:\r\n  hermes:\r\n    tags: [debug]\r\n    name: other\r\n---\r\n# Debug\r\n\r\n\r\n\r\nRun it.  \r\n';
+  assert.deepEqual(skillFileIn('skills/dev/python-debugpy/SKILL.md', raw), { name: 'python-debugpy', description: 'Debug Python: pdb REPL + debugpy remote (DAP).', text: '# Debug\n\nRun it.' });
+  // no name: the folder's
+  assert.equal((skillFileIn('skills/dev/Gh-Agents/SKILL.md', '---\ndescription: d\n---\nx') as any).name, 'gh-agents');
+});
+
+test('skill import: refused, never truncated: no frontmatter, bad name, missing or block description, empty, too long', () => {
+  const p = 'skills/a/SKILL.md';
+  assert.deepEqual(skillFileIn(p, '# No header\n'), { error: 'bad_frontmatter' });
+  assert.deepEqual(skillFileIn(p, '---\nname: a\ndescription: d\n'), { error: 'bad_frontmatter' });
+  assert.deepEqual(skillFileIn(p, '---\nname: Not a slug\ndescription: d\n---\nx'), { error: 'bad_name' });
+  assert.deepEqual(skillFileIn(p, '---\nname: [a]\ndescription: d\n---\nx'), { error: 'bad_name' });
+  assert.deepEqual(skillFileIn(p, '---\nname: a\n---\nx'), { error: 'bad_description' });
+  assert.deepEqual(skillFileIn(p, '---\nname: a\ndescription: >\n  folded\n---\nx'), { error: 'bad_description' });
+  assert.deepEqual(skillFileIn(p, `---\nname: a\ndescription: ${'d'.repeat(161)}\n---\nx`), { error: 'bad_description' });
+  assert.deepEqual(skillFileIn(p, '---\nname: a\ndescription: d\n---\n\n  \n'), { error: 'empty' });
+  assert.equal((skillFileIn(p, `---\nname: a\ndescription: d\n---\n${'x'.repeat(12000)}`) as any).error, undefined, '12000 characters pass');
+  assert.deepEqual(skillFileIn(p, `---\nname: a\ndescription: d\n---\n${'x'.repeat(12001)}`), { error: 'too_long' });
 });

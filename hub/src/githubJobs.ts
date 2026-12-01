@@ -1,11 +1,13 @@
 // GitHub jobs (dedicated Lambda, the only one holding the GitHub App key): Project polling and issue creation.
 import type { GhSnapshot, MergeBlock, MergeInfo, Message, NewIssue, NewIssueError, Plan, PlanError } from '../../protocol/frames.ts';
 import { boardDriven, reposOf, broadcast, labelTarget, mergeTarget, mutateThread, publicThread, wakeFlow, type Deps, type GithubJob, type Space } from './router.ts';
-import { issueBody, LABEL_UNKNOWN, MERGE_MOVED, MERGE_REFUSED, mergeBlock, NOT_INSTALLED, publishable, type GitHub, type PullInfo } from './github.ts';
+import { issueBody, LABEL_UNKNOWN, MERGE_MOVED, MERGE_REFUSED, mergeBlock, NOT_INSTALLED, publishable, type Forge, type PullInfo } from './forge.ts';
 import { createdBodyCard, issueKey, ownerOf, syncIssues } from './board.ts';
 import { logEvent } from './details.ts';
+import { approvedMark, issueStart, roleLabel, startNote } from './issuestart.ts';
+import { logError, errOf } from './log.ts';
 
-type JobDeps = Deps & { gh: GitHub; sleep?: (ms: number) => Promise<void> };
+type JobDeps = Deps & { forge: Forge; sleep?: (ms: number) => Promise<void> };
 
 /** Polls the Project of a space; broadcasts only if something changed. */
 export async function pollSpace(deps: JobDeps, spaceId: string): Promise<'updated' | 'same' | 'skipped'> {
@@ -16,11 +18,11 @@ export async function pollSpace(deps: JobDeps, spaceId: string): Promise<'update
   const { owner, project } = space.github;
   let snap: GhSnapshot;
   try {
-    const p = await deps.gh.project(owner, project);
+    const p = await deps.forge.project(owner, project);
     // Board-driven space: issues -> threads first, so each Board item links to its thread.
     const links = boardDriven(space) ? await syncIssues(deps, space, p.issues ?? []) : null;
     const items = links ? p.items.map(i => { const t = i.repo && i.number ? links.get(issueKey(i.repo, i.number)) : undefined; return t ? { ...i, thread: t } : i; }) : p.items;
-    snap = { space: spaceId, at: deps.now(), project: { title: p.title, url: p.url }, items };
+    snap = { space: spaceId, at: deps.now(), project: { title: p.title, url: p.url }, items, ...(p.columns ? { columns: p.columns } : {}) };
   } catch (e) {
     if ((e as Error)?.message !== NOT_INSTALLED) throw e;
     // Shown on the Board instead of an empty one; broadcast once (same comparison as a normal read).
@@ -45,11 +47,11 @@ export async function createIssue(deps: JobDeps, job: { thread: string; repo: st
     await mutateThread(deps, thread.id, { type: 'noop' }, undefined, undefined, f => { if (f.issue || f.issuePending) throw new Error('claimed'); return { ...f, issuePending: true }; });
   } catch (e) { if ((e as Error).message === 'claimed') return 'refused'; throw e; }
   const body = issueBody(thread.title, await deps.store.getSummary(thread.id), await deps.store.lastMessages(thread.id, 50), name);
-  const issue = await deps.gh.createIssue(job.repo, thread.title, body);
+  const issue = await deps.forge.createIssue(job.repo, thread.title, body);
   // This thread is the issue's thread: a board-driven space's poller must not open a second one for it.
   await deps.store.claimIssueThread(space.id, issueKey(job.repo, issue.number), thread.id);
-  const p = await deps.gh.project(space.github.owner, space.github.project).catch(() => null);
-  if (p) await deps.gh.addToProject(space.github.owner, p.id, issue.nodeId).catch(e => console.error('github_add_to_project_failed', (e as Error).message));
+  const p = await deps.forge.project(space.github.owner, space.github.project).catch(() => null);
+  if (p) await deps.forge.addToProject(space.github.owner, p.id, issue.nodeId).catch(e => console.error('github_add_to_project_failed', (e as Error).message));
   const next = await mutateThread(deps, thread.id, { type: 'noop' }, undefined, undefined, f => ({ ...f, issuePending: false, issue: { repo: job.repo, number: issue.number, url: issue.url } }));
   const msg: Message = { id: deps.newId(), thread: thread.id, author: { kind: 'system', id: 'briefling' }, type: 'text',
     text: `${name(job.by)} opened issue ${job.repo}#${issue.number}: ${issue.url}`, at: deps.now() };
@@ -83,8 +85,16 @@ export async function createProposedIssue(deps: JobDeps, job: Extract<GithubJob,
   const fail = async (error: NewIssueError) => { await write({ ...p!, status: 'failed', claimed: false, error }); return 'failed' as const; };
   const space = await deps.store.getSpace(src.space);
   if (!space || !boardDriven(space) || !reposOf(space).includes(p.repo) || !space.trusted.includes(job.by)) return fail('refused');
-  let issue: Awaited<ReturnType<GitHub['createIssue']>>;
-  try { issue = await deps.gh.createIssue(p.repo, p.title, p.body); }
+  // Where it starts (hub/src/issuestart.ts): the flow's first state, the agent of the role acting there (an existing label
+  // only: GitHub would create a missing one), the approval marker. A failure here never stops the creation.
+  const st = await issueStart(deps, space).catch(e => { console.error('github_issue_start_failed', (e as Error)?.message?.slice(0, 200)); return null; });
+  let label: string | null = null;
+  if (st?.role && st.agent) {
+    try { const l = roleLabel((await deps.forge.repoLabels(p.repo)).map(x => x.name), st.role, st.agent); if (!l.create) label = l.name; }
+    catch (e) { console.error('github_issue_labels_failed', (e as Error)?.message?.slice(0, 200)); }
+  }
+  let issue: Awaited<ReturnType<Forge['createIssue']>>;
+  try { issue = await deps.forge.createIssue(p.repo, p.title, p.body, { tail: approvedMark(job.by), ...(label ? { labels: [label] } : {}) }); }
   catch (e) {
     const m = (e as Error)?.message ?? '';
     console.error('github_newissue_failed', job.thread, m.slice(0, 200));
@@ -93,13 +103,24 @@ export async function createProposedIssue(deps: JobDeps, job: Extract<GithubJob,
   // From here on the issue exists: recorded at once, a retry would duplicate it.
   await write({ ...p, number: issue.number, url: issue.url });
   const { owner, project } = space.github!;
-  let inProject = true;
-  try { const pr = await deps.gh.project(owner, project); await deps.gh.addToProject(owner, pr.id, issue.nodeId); }
+  let inProject = true, column: string | null = null;
+  try {
+    const pr = await deps.forge.project(owner, project);
+    const item = await deps.forge.addToProject(owner, pr.id, issue.nodeId);
+    // The column: the Status option named like the first state (case-insensitive, as the plugin maps it).
+    if (st && item && deps.forge.setItemStatus) {
+      try {
+        const f = await deps.forge.statusField(owner, project);
+        const o = f?.options.find(x => x.name.toLowerCase() === st.column.toLowerCase());
+        if (f && o?.id) { await deps.forge.setItemStatus(owner, pr.id, item, f.field, o.id); column = o.name; }
+      } catch (e) { console.error('github_issue_status_failed', (e as Error)?.message?.slice(0, 200)); }
+    }
+  }
   catch (e) { inProject = false; console.error('github_add_to_project_failed', (e as Error)?.message?.slice(0, 200)); }
   try {
     const name = space.names?.[job.by] ?? 'Member';
     const id = await issueThread(deps, space, p.repo, p.title, p.body, issue, job.by,
-      `${name} created this issue from "${src.title}", proposed by ${p.by[0].toUpperCase() + p.by.slice(1)}.`);
+      `${name} created this issue from "${src.title}", proposed by ${p.by[0].toUpperCase() + p.by.slice(1)}.${startNote(st, column, label)}`);
     await write({ ...p, status: 'done', claimed: false, thread: id, ...(inProject ? {} : { error: 'project' as const }) });
     await wakeFlow(deps, space);
     return 'done';
@@ -170,27 +191,27 @@ export async function createPlanIssues(deps: JobDeps, job: Extract<GithubJob, { 
   // 1. The issues, in order (a step's body names the previous issue).
   for (let i = 0; i < p.steps.length; i++) {
     if (p.steps[i].number) continue;
-    let issue: Awaited<ReturnType<GitHub['createIssue']>>;
-    try { issue = await deps.gh.createIssue(repo, p.steps[i].title, planIssueBody(p, i)); }
+    let issue: Awaited<ReturnType<Forge['createIssue']>>;
+    try { issue = await deps.forge.createIssue(repo, p.steps[i].title, planIssueBody(p, i)); }
     catch (e) { return ghFail(e); }
     await write(step(i, { number: issue.number, url: issue.url, node: issue.nodeId })); // exists now: recorded at once
   }
   // 2. Each step blocked by the previous one.
   for (let i = 1; i < p.steps.length; i++) {
     if (p.steps[i].linked) continue;
-    try { await deps.gh.addBlockedBy(owner, p.steps[i].node!, p.steps[i - 1].node!); }
+    try { await deps.forge.addBlockedBy(owner, p.steps[i].node!, p.steps[i - 1].node!); }
     catch (e) { return ghFail(e); }
     await write(step(i, { linked: true }), false);
   }
   // 3. Project and threads (adding twice to a Project is harmless: GitHub returns the same item).
   let projectId: string;
-  try { projectId = (await deps.gh.project(space.github!.owner, space.github!.project)).id; }
+  try { projectId = (await deps.forge.project(space.github!.owner, space.github!.project)).id; }
   catch (e) { return ghFail(e); }
   const name = space.names?.[job.by] ?? 'Member';
   for (let i = 0; i < p.steps.length; i++) {
     const s = p.steps[i];
     if (s.thread) continue;
-    try { await deps.gh.addToProject(space.github!.owner, projectId, s.node!); }
+    try { await deps.forge.addToProject(space.github!.owner, projectId, s.node!); }
     catch (e) { return ghFail(e); }
     try {
       const id = await issueThread(deps, space, repo, s.title, planIssueBody(p, i), { number: s.number!, url: s.url!, nodeId: s.node! }, job.by,
@@ -224,8 +245,8 @@ export async function labelIssue(deps: JobDeps, job: LabelJob): Promise<'done' |
   if (typeof t === 'string') { await line(`${verb} the label \`${job.label}\` was refused (${t}).`); return 'failed'; }
   const { thread, space } = t;
   const name = space.names?.[job.by] ?? 'Member';
-  let set: Awaited<ReturnType<JobDeps['gh']['setLabel']>>;
-  try { set = await deps.gh.setLabel(thread.issue!.repo, thread.issue!.number, job.label, job.on); }
+  let set: Awaited<ReturnType<JobDeps['forge']['setLabel']>>;
+  try { set = await deps.forge.setLabel(thread.issue!.repo, thread.issue!.number, job.label, job.on); }
   catch (e) {
     const m = (e as Error)?.message ?? '';
     console.error('github_label_failed', job.thread, m.slice(0, 200));
@@ -252,7 +273,7 @@ export async function repoLabels(deps: JobDeps, job: Extract<GithubJob, { kind: 
   const fail = async (code: string) => { await deps.sender.send(job.conn, { v: 2, type: 'error', code, ref: job.client_id }); return 'failed' as const; };
   if (typeof t === 'string') return fail(t);
   try {
-    const labels = await deps.gh.repoLabels(t.thread.issue!.repo);
+    const labels = await deps.forge.repoLabels(t.thread.issue!.repo);
     await deps.sender.send(job.conn, { v: 2, type: 'labels', client_id: job.client_id, thread: t.thread.id, labels });
     return 'done';
   } catch (e) {
@@ -271,13 +292,13 @@ const AFTER_MERGE_POLL_MS = [4000, 8000]; // inside the GitHub Lambda's 60 s tim
  * one, the PR itself. GitHub computes `mergeable` lazily (null / `unknown` on the first read): read again once.
  */
 async function readMerge(deps: JobDeps, thread: { issue?: { repo: string } | null; board?: { node: string } | null }, space: Space): Promise<{ info: MergeInfo; pull?: PullInfo }> {
-  const prs = (await deps.gh.openPrs(thread.issue!.repo.split('/')[0], thread.board!.node)).filter(p => reposOf(space).includes(p.repo));
+  const prs = (await deps.forge.openPrs(thread.issue!.repo.split('/')[0], thread.board!.node)).filter(p => reposOf(space).includes(p.repo));
   if (prs.length !== 1) return { info: { pr: null, prs: prs.length, blocked: null } };
   const { repo, number } = prs[0];
-  let pull = await deps.gh.pull(repo, number);
+  let pull = await deps.forge.pull(repo, number);
   if (mergeBlock(pull) === 'unknown') {
     await (deps.sleep ?? (ms => new Promise(r => setTimeout(r, ms))))(UNKNOWN_RETRY_MS);
-    pull = await deps.gh.pull(repo, number);
+    pull = await deps.forge.pull(repo, number);
   }
   return { pull, info: { pr: { repo, number, title: pull.title, url: pull.url, sha: pull.sha }, prs: 1, blocked: mergeBlock(pull) } };
 }
@@ -348,11 +369,11 @@ export async function mergePr(deps: JobDeps, job: MergeJob): Promise<'done' | 'r
   if (info.blocked) return refuse(BLOCK_TEXT[info.blocked], info);
   const moved = (now: string) => refuse(`a commit was pushed after you looked (head now \`${now.slice(0, 7)}\`). Check it, then merge again`, info);
   if (info.pr.sha !== job.sha) return moved(info.pr.sha);
-  try { await deps.gh.merge(job.repo, job.number, job.sha, `${pull!.title} (#${job.number})`); }
+  try { await deps.forge.merge(job.repo, job.number, job.sha, `${pull!.title} (#${job.number})`); }
   catch (e) {
     const m = (e as Error)?.message ?? '';
     console.error('github_merge_failed', job.thread, m.slice(0, 200));
-    if (m === MERGE_MOVED) return moved((await deps.gh.pull(job.repo, job.number).catch(() => pull!)).sha);
+    if (m === MERGE_MOVED) return moved((await deps.forge.pull(job.repo, job.number).catch(() => pull!)).sha);
     if (m === MERGE_REFUSED) return refuse('GitHub refused it (not mergeable)', info);
     await line(`Merging ${ref} failed: ${/^github_403/.test(m) ? NO_PERMISSION : 'GitHub error'}. Not retried: try again from the thread.`);
     await tell(ghError(m));
@@ -361,7 +382,7 @@ export async function mergePr(deps: JobDeps, job: MergeJob): Promise<'done' | 'r
   // Head branch: only a branch of the same repo, never its default branch (a fork's branch is not ours to delete).
   let branch = '';
   if (pull!.headRepo === job.repo && pull!.headRef && pull!.headRef !== pull!.defaultBranch) {
-    try { await deps.gh.deleteBranch(job.repo, pull!.headRef); branch = ` and deleted the branch \`${pull!.headRef}\``; }
+    try { await deps.forge.deleteBranch(job.repo, pull!.headRef); branch = ` and deleted the branch \`${pull!.headRef}\``; }
     catch (e) { console.error('github_branch_delete_failed', job.thread, (e as Error)?.message?.slice(0, 200)); branch = `; the branch \`${pull!.headRef}\` could not be deleted (GitHub error)`; }
   }
   await line(`${name} merged ${ref} (squash, \`${job.sha.slice(0, 7)}\`)${branch}.`);
@@ -371,7 +392,7 @@ export async function mergePr(deps: JobDeps, job: MergeJob): Promise<'done' | 'r
   // at the next 5-min poll, so the thread leaves « To merge » at once. Twice at most; the schedule covers the rest.
   for (const ms of AFTER_MERGE_POLL_MS) {
     await (deps.sleep ?? (x => new Promise(r => setTimeout(r, x))))(ms);
-    try { await pollSpace(deps, space.id); } catch (e) { console.error('github_poll_failed', space.id, (e as Error)?.message?.slice(0, 200)); break; }
+    try { await pollSpace(deps, space.id); } catch (e) { logError('github_poll_failed', { space: space.id, err: errOf(e) }); break; }
     if ((await deps.store.getThread(t0.id))?.board?.state === 'CLOSED') break;
   }
   await wakeFlow(deps, space); // after the reads above: a wake sent before GitHub moved the issue would be wasted

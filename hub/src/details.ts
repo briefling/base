@@ -8,6 +8,7 @@
 //   repo's last pushed branch (`details.prs`, GitHub Lambda, token restricted to pull requests read on those repos).
 import { DETAILS_MAX_EVENTS, DETAILS_MAX_FILES, type DetailsFile, type PrError, type PrState, type ThreadDetails, type ThreadEvent } from '../../protocol/frames.ts';
 import { canSee, reposOf, type Deps, type Space } from './router.ts';
+import type { PrReader } from './forge.ts';
 
 /** What one Query of the thread's partition gives the panel: first message date, attached files, recorded events. */
 export interface DetailsRows { first: number | null; files: DetailsFile[]; events: ThreadEvent[] }
@@ -47,8 +48,6 @@ export function pushedHeads(events: ThreadEvent[], space: Space): { repo: string
 }
 
 // ---------------------------------------------------------------- GitHub read (GitHub Lambda only)
-/** Pull requests of pushed heads, read with a token restricted to `pull_requests: read` on these repos. */
-export interface PrReader { read(org: string, heads: { repo: string; sha: string; branch?: string }[]): Promise<{ prs: PrState[]; errors: PrError[] }> }
 /** At most this many PRs per repo (a branch reused for several PRs: newest first). */
 export const PRS_PER_REPO = 3;
 const cutText = (x: unknown, max: number) => [...String(x ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ')].slice(0, max).join('');

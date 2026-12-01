@@ -4,14 +4,28 @@
 // keeps the dispatch (admin gate for `flowcfg.*`/`flowpilot.*`, instance frames outside a turn) and the turn-end delivery.
 import { visibleAgents } from '../../protocol/memory.ts';
 import { AGENT_CODE_BYTES, AGENT_CODE_RE, AGENT_RE, BUNDLE_SHA_RE, FLOW_HISTORY_MAX, FLOW_KEY_MAX, FLOW_OUTCOMES, FLOW_REF_RE, FLOW_STATUS_ERROR_MAX,
-  FLOW_SWITCH_TTL_MS, FLOW_TASKS_SHOWN, FLOW_TITLE_MAX, FLOW_TRIGGER_RE, FLOW_WAKE_MS, GIT_SHA_RE, SPACE_ID_RE, type FlowAgentState, type FlowImported,
+  FLOW_SWITCH_TTL_MS, FLOW_TASKS_SHOWN, NO_UNS_MAX, FLOW_TITLE_MAX, FLOW_TRIGGER_RE, FLOW_WAKE_MS, GIT_SHA_RE, SPACE_ID_RE, type FlowAgentState, type FlowImported,
   type FlowPilot, type FlowTaskRow, type FlowVersion, type FlowVersionMeta, type HubFrame, type Message, type Principal } from '../../protocol/frames.ts';
-import { validateFlow, type FlowDef } from '../../protocol/flowcfg.ts';
+import { MAX_COLUMN, MAX_STATES, validateFlow, type FlowDef, type FlowState } from '../../protocol/flowcfg.ts';
 import { EMPTY_TEAM, bundleFiles, bundleIssues, sameSource, sourceOk, validateTeam, type BundleFile, type BundleTarget, type FlowSource, type FlowTeam } from '../../protocol/flowteam.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { parseFlowState } from './flowstate.ts';
+import { gitRepos, isGitlabRepo } from './gitlabsource.ts';
+import { BOARD_REF_RE } from '../../protocol/flowboard.ts';
+import { gitlabDriven } from './gitlabdriver.ts';
+import { gitlabRepos } from './gitlabwrites.ts';
+import { gitlabConn } from './gitlab.ts';
+import { gitlabBoards, gitlabLists } from './gitlabboard.ts';
+import { boardSync, type BoardSync } from '../../protocol/boardsync.ts';
+import { GITLAB_PATH_RE } from '../../protocol/gitlab.ts';
+import { flowCommit, flowGitRead } from './flowgit.ts';
+import { DEFAULT_FLOW_VERSION, defaultBundle, defaultFlowDef } from './flowdefault.ts';
+import { flowWhy } from './flowwhy.ts';
+import { boardSyncAfterSave, lastBoardWrite } from './glboardsync.ts';
+import { projectPath } from './ghboardsync.ts';
 import { boardDriven, broadcast, cap, codeHash, id, leave, memberSpace, mutateLock, mutateThread, need, publicThread, reposOf, sendOne, str, unarchive,
-  type Deps, type Space, type StoredFlowRecord, type StoredPilot, type StoredThread } from './router.ts';
+  type Deps, type GithubJob, type Instance, type Space, type StoredFlowRecord, type StoredPilot, type StoredThread } from './router.ts';
+import { log, logError, errOf } from './log.ts';
 
 // ---------------------------------------------------------------- flow (docs/design-flow.md)
 // The agent's plugin runs the board rules (unstrikeable's engine, ported) and asks the hub before starting a task: the
@@ -19,16 +33,21 @@ import { boardDriven, broadcast, cap, codeHash, id, leave, memberSpace, mutateLo
 // already running there). The hub never holds the agent's GitHub identity.
 
 /** The instance serving `agent` in a board-driven space it belongs to; refused otherwise. */
-async function flowSpace(deps: Deps, who: Principal, f: any): Promise<{ space: Space; repo: string; number: number }> {
+async function flowSpace(deps: Deps, who: Principal, f: any): Promise<{ space: Space; repo: string; number: number; gitlab: boolean }> {
   need(str(f.client_id, 64) && typeof f.space === 'string' && SPACE_ID_RE.test(f.space) && typeof f.agent === 'string' && AGENT_RE.test(f.agent)
-    && typeof f.ref === 'string' && FLOW_REF_RE.test(f.ref) && str(f.key, FLOW_KEY_MAX));
+    && typeof f.ref === 'string' && str(f.key, FLOW_KEY_MAX));
   const inst = await deps.store.getInstance(who.id);
   need(!!inst && inst.spaces.includes(f.space) && inst.agents.includes(f.agent), 'forbidden');
   const space = await deps.store.getSpace(f.space); need(!!space && visibleAgents(space).includes(f.agent), 'forbidden');
   need(boardDriven(space!), 'not_board');
-  const [, repo, n] = FLOW_REF_RE.exec(f.ref)!;
-  need(reposOf(space!).some(r => r.toLowerCase() === repo.toLowerCase()), 'repo_not_attached');
-  return { space: space!, repo: reposOf(space!).find(r => r.toLowerCase() === repo.toLowerCase())!, number: Number(n) };
+  // A GitLab-driven space: `group/sub/project#N` of a connected project (hub/src/flowgitlab.ts); else an attached GitHub repo.
+  const gl = gitlabDriven(space!);
+  const m = gl ? BOARD_REF_RE.exec(f.ref) : FLOW_REF_RE.exec(f.ref);
+  need(!!m && (!gl || GITLAB_PATH_RE.test(m![1])));
+  const repos = gl ? await gitlabRepos(deps, space!.id) : reposOf(space!);
+  const repo = repos.find(r => r.toLowerCase() === m![1].toLowerCase());
+  need(!!repo, 'repo_not_attached');
+  return { space: space!, repo: repo!, number: Number(m![2]), gitlab: gl };
 }
 
 /** System line in a thread (task start / end), broadcast to the space. */
@@ -44,17 +63,20 @@ async function systemLine(deps: Deps, thread: StoredThread, text: string) {
  * already holds (after `queued`, or a lost answer) is granted again without a second card.
  */
 export async function flowTask(deps: Deps, who: Principal, f: any, reply: (f: HubFrame) => Promise<boolean>) {
-  const { space, repo, number } = await flowSpace(deps, who, f);
+  const { space, repo, number, gitlab } = await flowSpace(deps, who, f);
   need(typeof f.trigger === 'string' && FLOW_TRIGGER_RE.test(f.trigger) && typeof f.title === 'string' && f.title.length <= FLOW_TITLE_MAX);
-  // One pilot per agent: only an agent switched to briefling starts tasks here (flow.done and flow.state stay open).
-  need((await deps.store.listFlowPilots(space.id)).some(p => p.agent === f.agent && p.state === 'piloted'), 'not_piloted');
+  // One pilot per agent: only an agent piloted by briefling (switched, or by default with no unstrikeable state on this
+  // instance's machine, § 14) starts tasks here (flow.done and flow.state stay open).
+  const inst = await deps.store.getInstance(who.id);
+  need(pilotedBy(await deps.store.listFlowPilots(space.id), inst!, f.agent), 'not_piloted');
   const agent: string = f.agent, ref = `${repo}#${number}`, title = f.title.replace(/[\u0000-\u001f\u007f]/g, ' ').trim() || ref;
   const key = `${repo}#${number}`;
   const id = (await deps.store.issueThreads(space.id))[key] ?? await deps.store.claimIssueThread(space.id, key, deps.newId());
   const found = await deps.store.getThread(id);
   need(!found || found.space === space.id, 'forbidden');
+  const glBase = gitlab ? (await gitlabConn(deps, space.id))?.base ?? 'https://gitlab.com' : '';
   const thread = found ?? await mutateThread(deps, null, { type: 'noop' }, { id, space: space.id, title, owner: agent, kind: 'thread' }, undefined,
-    x => ({ ...x, issue: { repo, number, url: `https://github.com/${repo}/issues/${number}` } }));
+    x => ({ ...x, issue: { repo, number, url: gitlab ? `${glBase}/${repo}/-/issues/${number}` : `https://github.com/${repo}/issues/${number}` } }));
   const result = (status: 'started' | 'queued' | 'busy', t?: string) => reply({ v: 2, type: 'flow.result', client_id: f.client_id, status, ...(t ? { thread: t } : {}) });
   if (thread.facts.turnActive) return void await result('queued'); // a human's turn runs there: the task waits for its end
   let busy = false;
@@ -112,11 +134,19 @@ export async function flowDone(deps: Deps, who: Principal, f: any, reply: (f: Hu
 export async function flowConfig(deps: Deps, who: Principal, f: any, reply: (f: HubFrame) => Promise<boolean>, connId: string) {
   const space = await deps.store.getSpace(f.space);
   need(!!space, 'forbidden');
+  // Repos a git source may name: the attached GitHub repos, then the connected GitLab projects (hub/src/gitlabsource.ts).
+  const repos = await gitRepos(deps, space!);
+  const repoOf = (r: string) => repos.find(x => x.toLowerCase() === r.toLowerCase())!;
   if (f.type === 'flowcfg.head') {
-    need(str(f.client_id, 64) && !!f.source && sourceOk(f.source, reposOf(space!)), 'bad_source');
-    need(!!deps.queueGithub, 'github_off');
-    const repo = reposOf(space!).find(r => r.toLowerCase() === f.source.repo.toLowerCase())!;
-    await deps.queueGithub!({ kind: 'flowgit', space: f.space, by: who.id, conn: connId, client_id: f.client_id, source: { ...f.source, repo } });
+    need(str(f.client_id, 64) && !!f.source && sourceOk(f.source, repos), 'bad_source');
+    await runGit(deps, space!, f.source.repo, { kind: 'flowgit', space: f.space, by: who.id, conn: connId, client_id: f.client_id, source: { ...f.source, repo: repoOf(f.source.repo) } });
+    return;
+  }
+  if (f.type === 'flowcfg.boardSync') {
+    need(str(f.client_id, 64) && Array.isArray(f.states) && f.states.length <= MAX_STATES && f.states.every((s: any) =>
+      s && typeof s === 'object' && str(s.key, FLOW_KEY_MAX) && typeof s.column === 'string' && s.column.length <= MAX_COLUMN));
+    const states = (f.states as FlowState[]).map(({ key, column }) => ({ key, column }));
+    await reply({ v: 2, type: 'flowcfg.boardSync', client_id: f.client_id, space: f.space, sync: await flowBoardSync(deps, space!, states) });
     return;
   }
   if (f.type === 'flowcfg.get') {
@@ -124,10 +154,16 @@ export async function flowConfig(deps: Deps, who: Principal, f: any, reply: (f: 
     const history = await deps.store.listFlowVersions(f.space, FLOW_HISTORY_MAX);
     const version = await deps.store.getFlowVersion(f.space, f.version ?? null);
     need(f.version === undefined || !!version, 'not_found');
+    // why: the cause for each flow agent that cannot answer (flowwhy.ts), read on the latest version's team.
+    const why = await flowWhy(deps, space!, f.version === undefined ? version : await deps.store.getFlowVersion(f.space, null));
+    const boardWrite = await lastBoardWrite(deps, space!.id);
+    const acp = await acpAgents(deps, space!);
     await reply({ v: 2, type: 'flowcfg', client_id: f.client_id, space: f.space, history, version, status: await deps.store.listFlowStatus(f.space),
-      target: flowTarget(space!), agents: visibleAgents(space!) });
+      target: await flowTargetOf(deps, space!), agents: visibleAgents(space!), ...(repos.length > reposOf(space!).length ? { sources: repos } : {}), ...(why.length ? { why } : {}), ...(boardWrite ? { boardWrite } : {}),
+      ...(acp.length ? { acp } : {}) });
     // Git source: the branch head is read again (the base of the next save), answered with `flowcfg.git`.
-    if (f.version === undefined && version?.source && deps.queueGithub) await deps.queueGithub({ kind: 'flowgit', space: f.space, by: who.id, conn: connId, client_id: f.client_id });
+    if (f.version === undefined && version?.source && (deps.queueGithub || await isGitlabRepo(deps, space!, version.source.repo)))
+      await runGit(deps, space!, version.source.repo, { kind: 'flowgit', space: f.space, by: who.id, conn: connId, client_id: f.client_id });
     return;
   }
   need(Number.isSafeInteger(f.base) && f.base >= 0);
@@ -137,41 +173,78 @@ export async function flowConfig(deps: Deps, who: Principal, f: any, reply: (f: 
   const prev = f.team === undefined || f.source === undefined ? await deps.store.getFlowVersion(f.space, null) : null;
   const team: FlowTeam = f.team !== undefined ? f.team : prev?.team ?? EMPTY_TEAM;
   need(validateTeam(team, def, visibleAgents(space!)).length === 0, 'bad_team');
-  need(bundleIssues(bundleFiles(def, team, flowTarget(space!))).length === 0, 'bad_flow');
+  need(bundleIssues(bundleFiles(def, team, await flowTargetOf(deps, space!))).length === 0, 'bad_flow');
   const source: FlowSource | null = f.source !== undefined ? f.source : prev?.source ?? null;
-  need(sourceOk(source, reposOf(space!)), 'bad_source');
+  need(sourceOk(source, repos), 'bad_source');
   const latest = (await deps.store.listFlowVersions(f.space, 1))[0]?.version ?? 0;
   need(latest === f.base, 'stale');
   if (source?.readonly) {
     // Read-only git source: nothing written to the repo. The version keeps the team and the flow for briefling; the
     // GitHub Lambda reads the head (FLOWGIT) and pushes the repo's own bundle to the agents.
-    need(!!deps.queueGithub, 'github_off');
-    const repo = reposOf(space!).find(r => r.toLowerCase() === source.repo.toLowerCase())!;
+    const gl = await isGitlabRepo(deps, space!, source.repo);
+    need(!!deps.queueGithub || gl, 'github_off');
+    const repo = repoOf(source.repo);
     const json = JSON.stringify({ def, team });
     const meta: FlowVersionMeta = { version: f.base + 1, by: who.id, at: deps.now(), sha: createHash('sha256').update(json).digest('hex') };
     need(await deps.store.putFlowVersion(f.space, { ...meta, ...JSON.parse(json), source: { ...source, repo } }), 'stale');
     await reply({ v: 2, type: 'flowcfg.saved', client_id: f.client_id, space: f.space, version: meta });
-    await deps.queueGithub!({ kind: 'flowgit', space: f.space, by: who.id, conn: connId, client_id: f.client_id });
+    await runGit(deps, space!, repo, { kind: 'flowgit', space: f.space, by: who.id, conn: connId, client_id: f.client_id });
     return;
   }
   if (source) {
     // Git source: the GitHub Lambda commits (only the changed files, refused if one changed since `head`), then stores
     // the version and answers this connection (`flowcfg.saved` or `error`).
     need(typeof f.head === 'string' && GIT_SHA_RE.test(f.head));
-    need(!!deps.queueGithub, 'github_off');
-    const repo = reposOf(space!).find(r => r.toLowerCase() === source.repo.toLowerCase())!;
-    await deps.queueGithub!({ kind: 'flowcommit', space: f.space, by: who.id, conn: connId, client_id: f.client_id, base: f.base, head: f.head, def, team, source: { ...source, repo } });
+    const repo = repoOf(source.repo);
+    await runGit(deps, space!, repo, { kind: 'flowcommit', space: f.space, by: who.id, conn: connId, client_id: f.client_id, base: f.base, head: f.head, def, team, source: { ...source, repo } });
     return;
   }
   const json = JSON.stringify({ def, team });
   const meta: FlowVersionMeta = { version: f.base + 1, by: who.id, at: deps.now(), sha: createHash('sha256').update(json).digest('hex') };
   need(await deps.store.putFlowVersion(f.space, { ...meta, ...JSON.parse(json) }), 'stale');
   await reply({ v: 2, type: 'flowcfg.saved', client_id: f.client_id, space: f.space, version: meta });
-  await pushFlowConfig(deps, space!).catch(e => console.error('flow_push_failed', f.space, (e as Error)?.message?.slice(0, 200)));
+  await pushFlowConfig(deps, space!).catch(e => logError('flow_push_failed', { space: f.space, err: errOf(e) }));
+  // The board follows the saved columns (hub/src/glboardsync.ts); a failure there never undoes the save.
+  await boardSyncAfterSave(deps, space!, meta.version, who.id, connId, f.client_id).catch(e => logError('gitlab_boardsync_failed', { space: f.space, err: errOf(e) }));
+}
+
+/**
+ * What saving `states` would change on the space's board (protocol/boardsync.ts), nothing written. Renames are read
+ * against the latest saved version, else the default flow on the board's lists (version 0). GitLab: one diff per
+ * connected project, from the last good read (never read = nothing). GitHub Project: nothing yet (plan step 3).
+ */
+export async function flowBoardSync(deps: Pick<Deps, 'store'>, s: Space, states: FlowState[]): Promise<BoardSync> {
+  if (s.github) {
+    // GitHub Project: its Status options as last polled (none read yet, or no Status field: nothing).
+    const cols = boardDriven(s) ? (await deps.store.getGithub(s.id))?.columns : undefined;
+    if (!cols) return { projects: [] };
+    const prev = (await deps.store.getFlowVersion(s.id, null))?.def.states ?? defaultFlowDef().states;
+    return boardSync(states, [{ path: projectPath(s.github), lists: cols }], prev);
+  }
+  if (!gitlabDriven(s)) return { projects: [] };
+  const boards = await gitlabBoards(deps, s.id);
+  if (!boards) return { projects: [] };
+  const prev = (await deps.store.getFlowVersion(s.id, null))?.def.states ?? defaultFlowDef(await gitlabLists(deps, s.id)).states;
+  return boardSync(states, boards, prev);
+}
+
+/**
+ * A flow git job: queued to the GitHub Lambda when the hub has one (team hub; a GitLab repo needs no App there either),
+ * run inline otherwise, which only a GitLab repo can (standalone: no GitHub App). Answers and refusals go to `job.conn`.
+ */
+async function runGit(deps: Deps, space: Space, repo: string, job: Extract<GithubJob, { kind: 'flowgit' | 'flowcommit' }>) {
+  if (deps.queueGithub) return void await deps.queueGithub(job);
+  need(await isGitlabRepo(deps, space, repo), 'github_off');
+  const r = await (job.kind === 'flowcommit' ? flowCommit(deps, job) : flowGitRead(deps, job)).catch(e => { logError(`gitlab_${job.kind}_failed`, { space: job.space, err: errOf(e) }); return 'failed' });
+  log(`gitlab_${job.kind}`, { space: job.space, result: r });
 }
 
 /** The engine's department for this space: its id, its GitHub Project (needed to poll), its attached repos. */
-export const flowTarget = (s: Space): BundleTarget => ({ space: s.id, board: s.github?.project ? { owner: s.github.owner, number: s.github.project } : null, repos: reposOf(s) });
+export const flowTarget = (s: Space, glRepos: string[] = []): BundleTarget => gitlabDriven(s)
+  ? { space: s.id, board: { type: 'gitlab' }, repos: glRepos }
+  : { space: s.id, board: s.github?.project ? { owner: s.github.owner, number: s.github.project } : null, repos: reposOf(s) };
+/** flowTarget with the GitLab projects of a GitLab-driven space (its repos come from the connection). */
+export const flowTargetOf = async (deps: Pick<Deps, 'store'>, s: Space) => flowTarget(s, gitlabDriven(s) ? await gitlabRepos(deps, s.id) : []);
 export const bundleSha = (files: BundleFile[]) => createHash('sha256').update(JSON.stringify(files)).digest('hex');
 
 /**
@@ -183,18 +256,45 @@ export const bundleSha = (files: BundleFile[]) => createHash('sha256').update(JS
 export async function pushFlowConfig(deps: Deps, s: Space, onlyConn?: string) {
   if (s.archived) return;
   const v = await deps.store.getFlowVersion(s.id, null);
-  if (!v) return;
-  const agents = staffed(s, v);
+  if (!v) return void await pushDefaultConfig(deps, s, onlyConn);
+  // The flow's staff, and the agents piloted by default (§ 15): one left out of the team loads it and stays idle,
+  // rather than running the default bundle it had before the first save.
+  const agents = new Set([...staffed(s, v), ...boardDriven(s) ? await autoAgents(deps, s) : []]);
   if (!agents.size) return;
   // Git source: what the branch head holds (read by the GitHub Lambda), never the editor's copy.
   const git = v.source ? await deps.store.getFlowGit(s.id) : null;
   if (v.source && (!git || git.error || !sameSource(git.source, v.source))) return;
-  const files = git ? git.files.map(({ path, text }) => ({ path, text })) : bundleFiles(v.def, v.team, flowTarget(s));
+  const files = git ? git.files.map(({ path, text }) => ({ path, text })) : bundleFiles(v.def, v.team, await flowTargetOf(deps, s));
   const bad = bundleIssues(files);
   if (bad.length) { console.error('flow_bundle_refused', s.id, v.version, bad.map(x => `${x.code}:${x.path}`).join(',').slice(0, 200)); return; }
   const frame: HubFrame = { v: 2, type: 'flow.config', space: s.id, version: v.version, sha: bundleSha(files), files, ...(git ? { commit: git.head } : {}) };
   await sendToAgents(deps, s.id, agents, frame, onlyConn);
 }
+
+/**
+ * No flow saved in the editor (§ 15): the agents piloted by default get the default bundle (hub/src/flowdefault.ts,
+ * version 0) with the space's board and repos, so a plugin with no BRIEFLING_FLOW entry has a config to run.
+ */
+async function pushDefaultConfig(deps: Deps, s: Space, onlyConn?: string) {
+  if (!boardDriven(s)) return;
+  const agents = await autoAgents(deps, s);
+  if (!agents.length) return;
+  const target = await flowTargetOf(deps, s);
+  // A GitLab board: its lists are the states' columns (flowdefault.ts boardColumns).
+  const lists = target.board && 'type' in target.board ? await gitlabLists(deps, s.id) : [];
+  const files = defaultBundle(agents, target, lists);
+  const bad = bundleIssues(files);
+  if (bad.length) { console.error('flow_bundle_refused', s.id, DEFAULT_FLOW_VERSION, bad.map(x => `${x.code}:${x.path}`).join(',').slice(0, 200)); return; }
+  await sendToAgents(deps, s.id, new Set(agents), { v: 2, type: 'flow.config', space: s.id, version: DEFAULT_FLOW_VERSION, sha: bundleSha(files), files }, onlyConn);
+}
+/** The board's lists changed (GitLab pass): the default bundle again, to every agent piloted by default; a flow saved in
+ *  the editor (version >= 1) keeps its columns, nothing is sent. The plugin applies a bundle by its sha. */
+export async function pushDefaultFlow(deps: Deps, s: Space) {
+  if (s.archived || await deps.store.getFlowVersion(s.id, null)) return;
+  await pushDefaultConfig(deps, s);
+}
+/** The space's agents piloted by default (no pilot record, reported with no unstrikeable state). */
+export const autoAgents = async (deps: Pick<Deps, 'store'>, s: Space) => (await pilotsOf(deps, s)).filter(p => p.auto).map(p => p.agent);
 
 /** Agents of the version's team with a role and still in the space: the flow's agents. */
 const staffed = (s: Space, v: FlowVersion) => new Set(v.team.agents.filter(a => a.roles.length && visibleAgents(s).includes(a.name)).map(a => a.name));
@@ -221,11 +321,11 @@ export async function wakeFlow(deps: Deps, s: Space): Promise<boolean> {
   try {
     if (s.archived || !boardDriven(s)) return false;
     const v = await deps.store.getFlowVersion(s.id, null);
-    const agents = v ? staffed(s, v) : new Set<string>();
+    const agents = v ? staffed(s, v) : new Set(await autoAgents(deps, s)); // no flow saved: the default one's staff
     if (!agents.size || !await deps.store.claimFlowWake(s.id, deps.now(), FLOW_WAKE_MS)) return false;
     return await sendToAgents(deps, s.id, agents, { v: 2, type: 'flow.wake', space: s.id }) > 0;
   } catch (e) {
-    console.error('flow_wake_failed', s.id, (e as Error)?.message?.slice(0, 200));
+    logError('flow_wake_failed', { space: s.id, err: errOf(e) });
     return false;
   }
 }
@@ -283,17 +383,71 @@ export async function flowStateFrame(deps: Deps, who: Principal, f: any, reply: 
 
 // -- Switch by link (docs/design-flow.md § 13): one pilot per agent, chosen by the hub.
 
+// -- Pilot by default (§ 14): an agent its plugin reports with no unstrikeable state on its machine (`subscribe.plugin.
+// no_uns`, kept on the instance as `plugin.noUns`) and no pilot record is piloted by briefling, with no link. A record
+// always wins: an agent coming from unstrikeable keeps the switch by link (acme/agents: `rnd` and its `seen`).
+
+/** `subscribe.plugin.no_uns` cleaned: agents of that instance, AGENT_RE, at most NO_UNS_MAX, sorted, no duplicate. */
+export const noUnsOf = (raw: unknown, agents: readonly string[]): string[] | undefined => Array.isArray(raw)
+  ? [...new Set(raw.filter((a): a is string => typeof a === 'string' && AGENT_RE.test(a) && agents.includes(a)))].sort().slice(0, NO_UNS_MAX) : undefined;
+/**
+ * The no-unstrikeable agents a subscribe reports: its `no_uns` (BRIEFLING_FLOW entries), plus, from a plugin that can
+ * run a flow with no settings file (`flow_auto`, § 15), every agent of the instance its `uns` list (the agents with an
+ * unstrikeable state file on that machine) does not name. A `uns` that is not a list: no agent added.
+ */
+export function noUnsReported(p: any, agents: readonly string[]): string[] | undefined {
+  const listed = noUnsOf(p?.no_uns, agents);
+  if (p?.flow_auto !== true || !Array.isArray(p.uns)) return listed;
+  const uns = new Set(p.uns.filter((a: unknown) => typeof a === 'string'));
+  return [...new Set([...(listed ?? []), ...agents.filter(a => AGENT_RE.test(a) && !uns.has(a))])].sort().slice(0, NO_UNS_MAX);
+}
+/** Whether `agent`, served by `inst`, is piloted by briefling: its record says piloted, or it has none and `inst` reported no state. */
+/** The space's agents served by an ACP bridge (their last report): ACP gives no cost, the editor offers them task caps only. */
+export async function acpAgents(deps: Pick<Deps, 'store'>, s: Space): Promise<string[]> {
+  const out = new Set<string>();
+  for (const inst of await deps.store.listInstances())
+    if (inst.spaces.includes(s.id) && inst.plugin?.kind === 'acp') for (const a of inst.agents) if (visibleAgents(s).includes(a)) out.add(a);
+  return [...out].sort();
+}
+export const pilotedBy = (pilots: StoredPilot[], inst: Instance, agent: string) => {
+  const p = pilots.find(x => x.agent === agent);
+  return p ? p.state === 'piloted' : !!inst.plugin?.noUns?.includes(agent);
+};
+
 const publicPilot = ({ hash: _, ...p }: StoredPilot): FlowPilot => p;
+/** The records, plus an `auto` entry for each agent of the space with no record that an instance reports without state. */
 async function pilotsOf(deps: Pick<Deps, 'store'>, s: Space): Promise<FlowPilot[]> {
-  return (await deps.store.listFlowPilots(s.id)).filter(p => visibleAgents(s).includes(p.agent)).map(publicPilot);
+  const records = (await deps.store.listFlowPilots(s.id)).filter(p => visibleAgents(s).includes(p.agent)).map(publicPilot);
+  const auto = new Map<string, number>();
+  for (const inst of await deps.store.listInstances()) {
+    if (!inst.spaces.includes(s.id)) continue;
+    for (const a of inst.plugin?.noUns ?? []) if (visibleAgents(s).includes(a) && inst.agents.includes(a) && !records.some(p => p.agent === a))
+      auto.set(a, Math.max(auto.get(a) ?? 0, inst.plugin!.at));
+  }
+  return [...records, ...[...auto].map(([agent, at]): FlowPilot => ({ agent, state: 'piloted', by: 'briefling', at, auto: true }))]
+    .sort((a, b) => a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : 0);
 }
 /** `flow.pilot` on one instance connection: true or false for each of its agents in the (board-driven) space. */
-export async function pushPilots(deps: Deps, s: Space, agents: string[], connId: string) {
-  const piloted = new Set((await deps.store.listFlowPilots(s.id)).filter(p => p.state === 'piloted').map(p => p.agent));
-  for (const a of agents) if (visibleAgents(s).includes(a))
-    await deps.sender.send(connId, { v: 2, type: 'flow.pilot', space: s.id, agent: a, piloted: piloted.has(a) });
+export async function pushPilots(deps: Deps, s: Space, inst: Instance, connId: string) {
+  const pilots = await deps.store.listFlowPilots(s.id);
+  for (const a of inst.agents) if (visibleAgents(s).includes(a))
+    await deps.sender.send(connId, { v: 2, type: 'flow.pilot', space: s.id, agent: a, piloted: pilotedBy(pilots, inst, a) });
 }
-async function pilotsChanged(deps: Deps, s: Space): Promise<FlowPilot[]> {
+/**
+ * After a space save: the agents piloted by default (no record) learn it at once, on every connection of their
+ * instance in the space: true while the driver is the board, false otherwise. Agents with a record are left alone
+ * (their pilot only changes by link or « Back »).
+ */
+export async function pushAutoPilots(deps: Deps, s: Space) {
+  const pilots = await deps.store.listFlowPilots(s.id), board = boardDriven(s) && !s.archived;
+  for (const sub of await deps.store.listSubs(s.id)) {
+    if (sub.kind !== 'instance') continue;
+    const inst = await deps.store.getInstance(sub.principal);
+    for (const a of inst?.plugin?.noUns ?? []) if (inst!.agents.includes(a) && visibleAgents(s).includes(a) && !pilots.some(p => p.agent === a))
+      if (await sendOne(deps, sub.connId, { v: 2, type: 'flow.pilot', space: s.id, agent: a, piloted: board }) === false) break;
+  }
+}
+export async function pilotsChanged(deps: Deps, s: Space): Promise<FlowPilot[]> {
   const pilots = await pilotsOf(deps, s);
   await broadcast(deps, s.id, { v: 2, type: 'event', event: 'flowpilot.updated', data: { space: s.id, pilots } });
   return pilots;
@@ -315,6 +469,8 @@ export async function flowPilotFrame(deps: Deps, who: Principal, f: any, reply: 
     const v = await deps.store.getFlowVersion(space!.id, null);
     need(!!v && staffed(space!, v).has(f.agent), 'not_flow_agent');
     need(cur?.state !== 'piloted', 'already_piloted');
+    // Piloted by default (no unstrikeable state to import): a pending link would only stop it until redeemed.
+    need(!(await pilotsOf(deps, space!)).some(p => p.agent === f.agent && p.auto), 'already_piloted');
     const code = randomBytes(AGENT_CODE_BYTES).toString('base64url'), now = deps.now();
     need(await deps.store.putFlowPilot(space!.id, { agent: f.agent, state: 'pending', by: who.id, at: now, expiresAt: now + FLOW_SWITCH_TTL_MS, hash: codeHash(code) }), 'already_piloted');
     const pilots = await pilotsChanged(deps, space!);
@@ -358,7 +514,7 @@ export async function flowSwitch(deps: Deps, who: Principal, f: any, reply: (f: 
 /** The plugin's answer to a pushed config, for one of its agents of the space: kept for the editor (last one wins). */
 export async function flowConfigStatus(deps: Deps, who: Principal, f: any) {
   need(typeof f.space === 'string' && SPACE_ID_RE.test(f.space) && typeof f.agent === 'string' && AGENT_RE.test(f.agent)
-    && Number.isSafeInteger(f.version) && f.version > 0 && typeof f.sha === 'string' && BUNDLE_SHA_RE.test(f.sha) && typeof f.ok === 'boolean'
+    && Number.isSafeInteger(f.version) && f.version >= 0 && typeof f.sha === 'string' && BUNDLE_SHA_RE.test(f.sha) && typeof f.ok === 'boolean'
     && (f.error === undefined || typeof f.error === 'string') && (f.commit === undefined || (typeof f.commit === 'string' && GIT_SHA_RE.test(f.commit))));
   const inst = await deps.store.getInstance(who.id);
   need(!!inst && inst.spaces.includes(f.space) && inst.agents.includes(f.agent), 'forbidden');

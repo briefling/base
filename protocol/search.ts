@@ -30,7 +30,13 @@ export function foldMap(s: string): { text: string; at: number[] } {
   }
   return { text, at };
 }
-export const fold = (s: string) => foldMap(s).text;
+/**
+ * Same result as `foldMap(s).text`, ~10x faster on a whole text (one native pass instead of one per code point): the
+ * only case-mapping rule of JavaScript that depends on context is the Greek final sigma (« Σ » at a word end lowers to
+ * « ς », alone to « σ »), so a text with a « Σ » takes the code-point path. Checked equal on the 13k messages of the
+ * briefling space (Nov 2026) and by a test.
+ */
+export const fold = (s: string) => s.includes('Σ') ? foldMap(s).text : s.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '');
 
 /** Folded terms of a query (split on spaces, duplicates removed, at most SEARCH_MAX_TERMS). */
 export function searchTerms(q: string): string[] {

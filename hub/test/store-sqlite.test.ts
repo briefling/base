@@ -7,16 +7,17 @@ import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { storeContract } from './store-contract.ts';
 import { openSqliteStore } from '../src/sqlite.ts';
+import type { PilotItem } from '../src/pilot.ts';
 
 storeContract('sqlite', async () => {
   const s = openSqliteStore(':memory:');
-  return { store: s.store, seedAdmin: async (u: string) => s.seedAdmin(u), close: async () => s.close() };
+  return { store: s.store, seedAdmin: async (u: string) => s.seedAdmin(u), seedPilot: async (p: PilotItem) => void s.db.prepare('INSERT INTO items (pk, sk, doc, ttl) VALUES (?, ?, ?, ?)').run(p.pk, p.sk, JSON.stringify(p), p.ttl ?? null), close: async () => s.close() };
 });
 
 storeContract('sqlite-file', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'briefling-sqlite-'));
   const s = openSqliteStore(join(dir, 'briefling.db'));
-  return { store: s.store, seedAdmin: async (u: string) => s.seedAdmin(u), close: async () => { s.close(); rmSync(dir, { recursive: true, force: true }) } };
+  return { store: s.store, seedAdmin: async (u: string) => s.seedAdmin(u), seedPilot: async (p: PilotItem) => void s.db.prepare('INSERT INTO items (pk, sk, doc, ttl) VALUES (?, ?, ?, ?)').run(p.pk, p.sk, JSON.stringify(p), p.ttl ?? null), close: async () => { s.close(); rmSync(dir, { recursive: true, force: true }) } };
 });
 
 // Several connections on one file, truly in parallel (threads): the IMMEDIATE transactions must lose no write.

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { pushApp, showAskBanner, b64urlToBytes, sameKey, pushPlan, anyFocused, notificationOf, notifMsg, setBadge, shellKey, SHELL, pendingTarget, NOTIF_TTL } from '../src/push.ts';
+import { pushApp, showAskBanner, askLaterActive, ASK_LATER_MS, bellCut, b64urlToBytes, sameKey, pushPlan, focusedOn, openConvOf, missedTap, MISSED_RECENT_MS, shownKey, shownOverflow, notificationOf, notifMsg, setBadge, shellKey, SHELL, pendingTarget, NOTIF_TTL } from '../src/push.ts';
 import { splitMsg } from '../src/link.ts';
 
 test('b64urlToBytes / sameKey: the VAPID key compared byte for byte (rotated key = re-subscribe)', () => {
@@ -22,10 +22,50 @@ test('pushPlan: follows the bell and the permission; another account\'s subscrip
   assert.equal(pushPlan(true, true, 'granted', true, 'alice', 'me'), 'unsubscribe', 'alice\'s pushes must not reach me');
 });
 
-test('anyFocused: only a visible AND focused tab silences the push', () => {
-  assert.ok(!anyFocused([]));
-  assert.ok(!anyFocused([{ focused: false, visibilityState: 'visible' }, { focused: true, visibilityState: 'hidden' }]));
-  assert.ok(anyFocused([{ focused: false, visibilityState: 'hidden' }, { focused: true, visibilityState: 'visible' }]));
+test('focusedOn: only a visible AND focused window on THIS conversation silences its push', () => {
+  const u = (h: string) => `https://briefling.test/${h}`;
+  assert.ok(!focusedOn([], 't1'));
+  assert.ok(!focusedOn([{ focused: false, visibilityState: 'visible', url: u('#/civic/t1') }, { focused: true, visibilityState: 'hidden', url: u('#/civic/t1') }], 't1'));
+  assert.ok(focusedOn([{ focused: false, visibilityState: 'hidden', url: u('#/civic') }, { focused: true, visibilityState: 'visible', url: u('#/civic/t1/m/m9') }], 't1'));
+  assert.ok(!focusedOn([{ focused: true, visibilityState: 'visible', url: u('#/civic/t2') }], 't1'), 'another conversation on screen: shown');
+  assert.ok(!focusedOn([{ focused: true, visibilityState: 'visible', url: u('#/civic/memory') }], ''), 'memory, Radar, reminder: always shown');
+});
+
+test('openConvOf: the conversation a route shows (thread, topic, Lounge feed, shelves, pinned applet), null for the other views', () => {
+  assert.equal(openConvOf('#/civic/t1'), 't1');
+  assert.equal(openConvOf('#/civic/t1/m/m9'), 't1');
+  assert.equal(openConvOf('#/civic/lounge/x1-t'), 'x1-t');
+  assert.equal(openConvOf('#/civic/lounge'), 'general-civic');
+  assert.equal(openConvOf('#/civic/later/t3'), 't3');
+  assert.equal(openConvOf('#/civic/applets/pin1/t4'), 't4');
+  assert.equal(openConvOf('#/now/t5'), 't5');
+  for (const h of ['', '#/now', '#/civic', '#/civic/memory', '#/civic/settings/members', '#/civic/radar', '#/civic/applets/pin1', '#/new-space']) assert.equal(openConvOf(h), null, h);
+});
+
+test('missedTap: only a notification shown while away counts, opened when it is the only one (a real trace)', () => {
+  const n = (tag: string, at?: number, msg?: string, view?: string) => ({ tag, title: tag.toUpperCase(), space: 'briefling', thread: view ? '' : tag, ...(msg ? { msg } : {}), ...(view ? { view } : {}), ...(at !== undefined ? { at } : {}) });
+  const offer = (...a: Parameters<typeof missedTap>) => missedTap(...a).offer?.tag ?? null;
+  // 06:51:11 hidden, 06:51:39 push shown for the topic mwvpgq, 06:52:20 back without a tap: the centre (100, cleaned by
+  // iOS) lost an old chantier's one, which the old diff offered. Now: the topic shown while away, gone from the centre.
+  const hidden = 1_000_000, now = hidden + 69_000, tapped = n('mwvpgq-t', hidden + 28_000, 'mwvphc');
+  const oldOnes = [n('mwt9vlbj', hidden - 86_400_000, 'mx'), n('memory', hidden - 129_600_000, undefined, 'memory')];
+  assert.equal(offer([...oldOnes, tapped], hidden, [oldOnes[1]], now, 'general-briefling'), 'mwvpgq-t', 'the one shown while away, not the old chantier gone with it');
+  // 07:35 and 07:39: back with nothing shown while away, an old memory reminder gone from the centre → nothing
+  assert.deepEqual(missedTap(oldOnes, hidden, [oldOnes[0]], now, null), { offer: null, shown: 0 }, 'nothing shown while away: nothing, whatever left the centre');
+  assert.equal(offer([tapped, n('b', hidden + 30_000, 'm2')], hidden, [], now, null), null, 'two shown while away: which one was tapped is unknown, nothing');
+  assert.equal(offer([tapped], hidden, [tapped], now, null), null, 'still in the centre: not tapped (opened from the icon)');
+  assert.equal(offer([tapped], hidden, [n('mwvpgq-t', hidden + 1, 'other')], now, null), 'mwvpgq-t', 'a sibling of the same conversation stays: still the one tapped');
+  assert.equal(offer([tapped], hidden, [], hidden + 28_000 + MISSED_RECENT_MS, null), null, 'back 2 min after it was shown or later: nothing');
+  assert.equal(offer([tapped], hidden, [], now, 'mwvpgq-t'), null, 'its conversation is open already');
+  assert.equal(offer([tapped], hidden, null, now, null), 'mwvpgq-t', 'centre unreadable: the only one shown while away');
+  assert.equal(offer([n('mem', hidden + 5_000, undefined, 'memory')], hidden, [], now, null), 'mem', 'a view (memory) opens too');
+});
+
+test('shownKey / shownOverflow: one key per notification shown, sorted by time, the oldest dropped past the max', () => {
+  const k = [shownKey(2_000, 'b'), shownKey(1_795_000_000_000, 'a/x'), shownKey(30_000, 'c')];
+  assert.equal(k[1], '/notif-shown/1795000000000-a%2Fx');
+  assert.deepEqual(shownOverflow(['https://app/notif-trace/1', ...k.map(x => 'https://app' + x)], 2), ['https://app' + k[0]], 'the oldest, never a trace key');
+  assert.deepEqual(shownOverflow(k, 5), []);
 });
 
 test('notificationOf: our payload only, tag = thread, url = the thread route', () => {
@@ -108,6 +148,27 @@ test('showAskBanner: installed app, push supported, permission never asked, aler
   assert.ok(!showAskBanner(true, true, 'denied', true, false));
   assert.ok(!showAskBanner(true, true, 'default', false, false), 'bell turned off by hand');
   assert.ok(!showAskBanner(true, true, 'default', true, true), '« Later »');
+});
+
+test('askLaterActive: « Later » holds 7 days from its tap, then the banner is back; the old \'1\' (for good) no longer hides it', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(askLaterActive(null, now), false, 'never tapped');
+  assert.equal(askLaterActive('1', now), false, 'the old « for good » value: shown again');
+  assert.equal(askLaterActive(String(now - 1000), now), true);
+  assert.equal(askLaterActive(String(now - ASK_LATER_MS + 1), now), true, 'still within 7 days');
+  assert.equal(askLaterActive(String(now - ASK_LATER_MS), now), false, '7 days later: back');
+  assert.equal(askLaterActive(String(now + 60_000), now), false, 'a date ahead (clock changed) does not hide it for ever');
+  assert.equal(askLaterActive('garbage', now), false);
+});
+
+test('bellCut: the header bell says « off » when alerts are off, notifications not allowed, or a pushable device has no subscription', () => {
+  assert.equal(bellCut(true, 'granted', true, true, true), false, 'on, allowed, subscribed');
+  assert.equal(bellCut(false, 'granted', true, true, true), true, 'alerts off by hand');
+  assert.equal(bellCut(true, 'default', true, false, false), true, 'permission never asked (iOS reinstall)');
+  assert.equal(bellCut(true, 'denied', true, true, false), true);
+  assert.equal(bellCut(true, 'granted', true, true, false), true, 'allowed but no push subscription');
+  assert.equal(bellCut(true, 'granted', true, false, false), false, 'sync not done yet: not judged');
+  assert.equal(bellCut(true, 'granted', false, true, false), false, 'no push on this browser: the open-tab notification is all there is');
 });
 
 test('notificationOf: a reminder with its source conversation opens it on the card, tag per reminder; without, Reminders', () => {

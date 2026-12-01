@@ -6,6 +6,7 @@ import { browserFrameOk } from '../../protocol/browser.ts';
 import { type HubFrame, type Principal } from '../../protocol/frames.ts';
 import { id, inTurn, memberSpace, need, sendOne, type Deps, type StoredThread } from './router.ts';
 import type { HubModule } from './modules.ts';
+import { visibleTo } from './access.ts';
 
 type Reply = (f: HubFrame) => Promise<boolean>;
 
@@ -25,7 +26,7 @@ async function frame(deps: Deps, cur: StoredThread, as: string, f: any, reply: R
   const data = { thread: cur.id, agent: as, at: f.at, ...(f.end ? { end: true as const } : { jpeg: f.jpeg, ...(f.w ? { w: f.w } : {}), ...(f.h ? { h: f.h } : {}) }) };
   let n = 0;
   for (const sub of await deps.store.listSubs(cur.space)) {
-    if (sub.kind !== 'human' || sub.watch !== cur.id || !space?.members.includes(sub.principal)) continue;
+    if (sub.kind !== 'human' || sub.watch !== cur.id || !space?.members.includes(sub.principal) || !visibleTo(cur, sub.principal)) continue;
     const ok = await sendOne(deps, sub.connId, { v: 2, type: 'event', event: 'browser.frame', data });
     if (ok === false) await deps.store.deleteSub(cur.space, sub.connId); else if (ok) n++;
   }

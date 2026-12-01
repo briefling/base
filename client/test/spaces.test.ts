@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { repoOutsideOrgs, repoList, identityList, slug, formOf, newForm, setName, setRole, setNontech, roleOf, setAgent, setDefault, setMode, setMax, addResource, setResource, removeResource, resourceOf, formError, payload, changed, changes, CHANGE_TAB, isSpTab, SP_TABS, setAgentRole, setAgentAvatar, setModule, setPreset, viewOn, tabsOn } from '../src/spaces.ts';
+import { repoOutsideOrgs, repoList, identityList, slug, formOf, newForm, setName, setRole, setNontech, roleOf, setAgent, setDefault, setMode, setMax, setAgentMax, addResource, setActionAgent, setResource, removeResource, resourceOf, formError, payload, changed, changes, CHANGE_TAB, isSpTab, SP_TABS, setAgentRole, setAgentAvatar, setModule, setPreset, viewOn, tabsOn, agentChoices } from '../src/spaces.ts';
 import { MODULES, OPT_IN, PRESETS, validModules, modulesOn, modulesOffOf, modulesInOf, modulesSet, moduleOn, presetOf } from '../../protocol/modules.ts';
 import { squareOf, pickable } from '../src/avatar.ts';
 import { MAX_PARALLEL, MAX_RESOURCES, normEmail } from '../../protocol/frames.ts';
@@ -64,15 +64,20 @@ test('input errors before sending (default language: English)', () => {
   assert.match(formError({ ...f, id: 'Bad id' })!, /Invalid id/);
   assert.equal(formError({ ...formOf(saved), id: 'old_id' }), null); // id of an existing space: never checked again
   assert.match(formError({ ...f, members: [], trusted: [] })!, /member/);
-  assert.match(formError(setAgent(f, 'milan', false))!, /agent in charge/);
+  assert.match(formError({ ...setAgent(f, 'zoe', true), defaultAgent: 'ghost' })!, /agent in charge/);
+  // no agent at all: a space created without one (the first attached becomes the one in charge)
+  const none = setAgent(f, 'milan', false);
+  assert.equal(formError(none), null);
+  const p = payload(none, 'c0') as any;
+  assert.deepEqual([p.agents, 'defaultAgent' in p, 'memoryAgent' in p], [[], false, false]);
 });
 
 test('frame sent and change detection', () => {
   const f = setRole(formOf(saved), 'joachim', 'none');
   assert.deepEqual(payload({ ...f, name: ' Hestia ', trusted: ['blair', 'ghost'], contributors: ['ghost', 'blair'] }, 'c1'), { type: 'space.save', client_id: 'c1', space: 'hestia', version: 2,
     name: 'Hestia', about: 'Meters', members: ['blair'], trusted: ['blair'], contributors: [], nontech: [], admins: [], modules: [...MODULES], agents: ['milan'], defaultAgent: 'milan',
-    parallel: { mode: 'strict', max: 1, resources: [], rules: {} }, agentRoles: {}, driver: 'briefling', identities: [], repos: [], repoOrgs: [], ci: false, memory: 'auto', memoryAgent: 'milan', memoryHidden: false,
-    memoryBatch: { n: 10, minutes: 60 }, memoryCompact: { n: 100, words: 3000 }, tagMax: 15, relayMax: 6 });
+    parallel: { mode: 'strict', max: 1, resources: [], rules: {} }, agentRoles: {}, agentOwners: { milan: '' }, driver: 'briefling', identities: [], repos: [], repoOrgs: [], ci: false, memory: 'auto', memoryAgent: 'milan', memoryHidden: false,
+    memoryBatch: { n: 10, minutes: 60 }, memoryCompact: { n: 100, words: 3000 }, tagMax: 15, relayMax: 6, logsAgent: '' });
   assert.equal(changed(formOf(saved), saved), false);
   assert.equal(changed({ ...formOf(saved), members: ['joachim', 'blair'] }, saved), false);
   assert.equal(changed(f, saved), true);
@@ -87,7 +92,7 @@ test('parallel work: new space and old space without the setting read as strict,
   // resources saved before typed rules: read as is, the rule left empty for the admin to fill
   const coop = formOf({ ...saved, parallel: { mode: 'cooperative', max: 3, resources: ['stack:briefling-dev', 'emulator'], rules: { 'stack:briefling-dev': 'Before deploy.' } } });
   assert.deepEqual([coop.mode, coop.max, coop.resources], ['cooperative', 3,
-    [{ type: 'stack', name: 'briefling-dev', rule: 'Before deploy.' }, { type: 'emulator', name: '', rule: '' }]]);
+    [{ type: 'stack', name: 'briefling-dev', rule: 'Before deploy.', agents: [], max: 1, go: true }, { type: 'emulator', name: '', rule: '', agents: [], max: 1, go: true }]]);
 });
 
 test('parallel work: strict forces one thread, cooperative starts at 2 and keeps a valid max', () => {
@@ -101,29 +106,64 @@ test('parallel work: strict forces one thread, cooperative starts at 2 and keeps
   assert.equal(setMode(setMax({ ...f, mode: 'cooperative' }, 99), 'cooperative').max, 2); // out of range: back to 2
 });
 
+test('max threads per agent: read back, sent for agents of the space only, removed to fall back on the space\'s', () => {
+  const sp = { ...saved, agents: ['milan', 'gaston'], parallel: { mode: 'cooperative' as const, max: 2, resources: [], byAgent: { gaston: 1 } } };
+  let f = formOf(sp);
+  assert.deepEqual(f.byAgent, { gaston: 1 });
+  assert.equal(changed(f, sp), false);
+  assert.deepEqual(payload(f, 'b1').parallel.byAgent, { gaston: 1 });
+  f = setAgentMax(f, 'milan', 4);
+  assert.deepEqual(payload(f, 'b2').parallel.byAgent, { gaston: 1, milan: 4 });
+  assert.equal(changed(f, sp), true);
+  assert.deepEqual(payload(setAgent(f, 'gaston', false), 'b3').parallel.byAgent, { milan: 4 }, 'a removed agent leaves the list');
+  f = setAgentMax(setAgentMax(f, 'milan', null), 'gaston', null);
+  assert.equal(payload(f, 'b4').parallel.byAgent, undefined, 'none set: every agent gets the space\'s');
+  // strict mode keeps the values (for a switch back): switching is the only change
+  assert.deepEqual(changes(setMode(formOf(sp), 'strict'), sp), ['parallel']);
+  assert.deepEqual(payload(setMode(formOf(sp), 'strict'), 'b5').parallel.byAgent, { gaston: 1 });
+});
+
 test('parallel work: form errors on max and resources', () => {
   const f = setMode(formOf(saved), 'cooperative');
-  const row = (type: string, name: string, rule = 'Take before use, release after.') => ({ type, name, rule });
+  const row = (type: string, name: string, rule = 'Take before use, release after.', max = 1) => ({ type, name, rule, agents: [], max, go: true });
   assert.equal(formError(f), null);
   for (const bad of [1, MAX_PARALLEL + 1, 2.5, NaN]) assert.match(formError(setMax(f, bad))!, /Max threads per agent: a whole number from 2 to 5/, String(bad));
   assert.equal(formError(setMax(f, MAX_PARALLEL)), null);
   assert.equal(formError({ ...f, resources: [row('stack', ' briefling-dev '), row('emulator', ''), row('gateway', '')] }), null);
-  assert.match(formError({ ...f, resources: [row('emulator', ''), row('stack', 'Dev')] })!, /Invalid resource stack:Dev/);
-  assert.match(formError({ ...f, resources: [row('stack', 'my resource')] })!, /Invalid resource stack:my resource/);
-  assert.match(formError({ ...f, resources: [row('db', 'main')] })!, /Resource db:main: pick a type among stack, release, emulator, gateway/, 'old free-form type');
-  assert.match(formError({ ...f, resources: [row('stack', 'prod', '  ')] })!, /Resource stack:prod: write when to take it and when to release it/);
+  assert.match(formError({ ...f, resources: [row('emulator', ''), row('stack', 'Dev')] })!, /Invalid action stack:Dev/);
+  assert.match(formError({ ...f, resources: [row('stack', 'my resource')] })!, /Invalid action stack:my resource/);
+  assert.match(formError({ ...f, resources: [row('db', 'main')] })!, /Action db:main: pick a type among stack, release, emulator, gateway/, 'old free-form type');
+  assert.match(formError({ ...f, resources: [row('stack', 'prod', '  ')] })!, /Action stack:prod: write when to take it and when to release it/);
   assert.match(formError({ ...f, resources: [row('stack', 'prod', 'x'.repeat(201))] })!, /200 characters at most/);
-  assert.match(formError({ ...f, resources: [row('emulator', ''), row('emulator', ' ')] })!, /Resource emulator is listed twice/);
+  assert.match(formError({ ...f, resources: [row('emulator', ''), row('emulator', ' ')] })!, /Action emulator is listed twice/);
   const many = Array.from({ length: MAX_RESOURCES + 1 }, (_, i) => row('stack', `r${i}`));
-  assert.match(formError({ ...f, resources: many })!, /10 resources maximum/);
+  assert.match(formError({ ...f, resources: many })!, /10 actions maximum/);
   // strict: max never blocks, resources are still checked (they apply in both modes)
   assert.equal(formError({ ...formOf(saved), max: NaN }), null);
-  assert.match(formError({ ...formOf(saved), resources: [row('stack', 'a:')] })!, /Invalid resource stack:a:/);
+  assert.match(formError({ ...formOf(saved), resources: [row('stack', 'a:')] })!, /Invalid action stack:a:/);
+  for (const bad of [0, 11, 1.5, NaN]) assert.match(formError({ ...f, resources: [row('emulator', '', undefined, bad)] })!, /Action emulator: at once, a whole number from 1 to 10/, String(bad));
+  assert.equal(formError({ ...f, resources: [row('emulator', '', undefined, 10)] }), null);
+});
+
+test('actions: allowed agents, N and human go read back, sent only when not the default, removed agents dropped', () => {
+  const p = { mode: 'strict' as const, max: 1, resources: ['stack:prod', 'emulator'], rules: { 'stack:prod': 'Before deploy.', emulator: 'Before adb.' },
+    actions: { emulator: { agents: [], max: 2, go: false } } };
+  const sp = { ...saved, agents: ['milan', 'gaston'], parallel: p };
+  let f = formOf(sp);
+  assert.deepEqual(f.resources.map(r => [r.agents, r.max, r.go]), [[[], 1, true], [[], 2, false]], 'missing = all agents, one at a time, human go');
+  assert.equal(changed(f, sp), false);
+  f = setActionAgent(setActionAgent(f, 0, 'gaston', true), 0, 'nobody', true);
+  assert.deepEqual(f.resources[0].agents, ['gaston'], 'only agents of the space');
+  assert.equal(changed(f, sp), true);
+  assert.deepEqual(payload(f, 'a1').parallel.actions, { 'stack:prod': { agents: ['gaston'], max: 1, go: true }, emulator: { agents: [], max: 2, go: false } });
+  assert.deepEqual(payload(setAgent(f, 'gaston', false), 'a2').parallel.actions, { emulator: { agents: [], max: 2, go: false } }, 'a removed agent leaves the list');
+  f = setActionAgent(setResource(f, 1, { max: 1, go: true }), 0, 'gaston', false);
+  assert.equal(payload(f, 'a3').parallel.actions, undefined, 'all defaults: nothing sent');
 });
 
 test('parallel work: rows added, edited, removed; frame sent with one rule per resource; change detection', () => {
   let f = addResource(addResource(setMax(setMode(formOf(saved), 'cooperative'), 3)));
-  assert.deepEqual(f.resources, [{ type: 'stack', name: '', rule: '' }, { type: 'stack', name: '', rule: '' }]);
+  assert.deepEqual(f.resources, [{ type: 'stack', name: '', rule: '', agents: [], max: 1, go: true }, { type: 'stack', name: '', rule: '', agents: [], max: 1, go: true }]);
   f = setResource(setResource(f, 0, { type: 'emulator', rule: ' Take before\nadb connect ' }), 1, { name: ' briefling-dev ', rule: 'Before deploy.' });
   f = removeResource(addResource(f), 2);
   assert.equal(resourceOf(f.resources[1]), 'stack:briefling-dev');
@@ -180,6 +220,17 @@ test('agents\' photos: only the changed ones sent, of the space\'s agents, named
   assert.equal('agentAvatars' in payload(setAgent(f, 'milan', false), 'c'), false);
 });
 
+test('space icon: sent only once changed in the form (\'\' = the folder), named in the save bar on the General tab', () => {
+  const f = formOf(saved);
+  assert.equal('icon' in payload(f, 'c'), false); // untouched: the stored icon stays
+  assert.equal(changes(f, saved).includes('icon'), false);
+  assert.equal(payload({ ...f, icon: 'rocket' }, 'c').icon, 'rocket');
+  assert.equal(payload({ ...f, icon: '' }, 'c').icon, '');
+  assert.ok(changes({ ...f, icon: 'rocket' }, saved).includes('icon'));
+  assert.equal(CHANGE_TAB.icon, 'general');
+  assert.equal(newForm('blair', ['gaston']).icon, null);
+});
+
 test('avatar: centred square crop, SVG never picked', () => {
   assert.deepEqual(squareOf(320, 200), { sx: 60, sy: 0, s: 200 });
   assert.deepEqual(squareOf(200, 300), { sx: 0, sy: 50, s: 200 });
@@ -190,6 +241,8 @@ test('Driver: the external board needs a Project; identities typed one per line,
   const f = formOf(saved);
   assert.deepEqual([f.driver, f.identities, f.board], ['briefling', '', false]);
   assert.match(formError({ ...f, driver: 'board' }) ?? '', /GitHub Project/);
+  // GitLab usernames too (dots, underscores), still lower case.
+  assert.equal(formError({ ...formOf({ ...saved, board: true, driver: 'board' }), identities: 'jean.kevin_bot\nproject_42_bot_x' }), null);
   const g = formOf({ ...saved, board: true, driver: 'board', identities: ['camille-uplift'] });
   assert.equal(g.identities, 'camille-uplift');
   assert.equal(changed(g, { ...saved, board: true, driver: 'board', identities: ['camille-uplift'] }), false);
@@ -199,7 +252,7 @@ test('Driver: the external board needs a Project; identities typed one per line,
   assert.deepEqual([payload(typed, 'c').driver, payload(typed, 'c').identities], ['board', ['camille-uplift', 'gideon-uplift', 'kiki-uplift']]);
   assert.equal(changed(typed, { ...saved, board: true, driver: 'board', identities: ['camille-uplift'] }), true);
   assert.match(formError({ ...g, identities: 'not a login' }) ?? '', /not a login/);
-  assert.match(formError({ ...g, identities: 'a-\nb' }) ?? '', /a-/);
+  assert.match(formError({ ...g, identities: 'a.\nb' }) ?? '', /a\./);
   assert.match(formError({ ...g, identities: 'x\nX' }) ?? '', /twice/);
   assert.match(formError({ ...g, identities: Array.from({ length: 21 }, (_, i) => `a${i}`).join('\n') }) ?? '', /20/);
   assert.equal(changed({ ...g, driver: 'briefling' }, { ...saved, board: true, driver: 'board', identities: ['camille-uplift'] }), true);
@@ -250,12 +303,27 @@ test('agents calling each other: 6 by default (old space), 0 = off allowed, chec
   assert.equal(newForm('blair', []).relayMax, 6);
 });
 
+test('hub logs: nobody by default, one agent of the space, sent and one change on Agents; an agent removed is no longer sent', () => {
+  const f = formOf(saved);
+  assert.equal(f.logsAgent, '');
+  const g = { ...f, logsAgent: 'milan' };
+  assert.deepEqual(changes(g, saved), ['logs']);
+  assert.equal(CHANGE_TAB.logs, 'agents');
+  assert.equal(payload(g, 'c').logsAgent, 'milan');
+  assert.equal(changed(formOf({ ...saved, logsAgent: 'milan' }), { ...saved, logsAgent: 'milan' }), false);
+  assert.equal(payload({ ...g, agents: [] }, 'c').logsAgent, '', 'no longer an agent of the space');
+  assert.equal(newForm('blair', []).logsAgent, '');
+});
+
 test('changes: named in page order for the save bar, each on its tab; none = nothing to save', () => {
   assert.deepEqual(changes(formOf(saved), saved), []);
   const f = { ...formOf(saved), name: 'Hèstia', driver: 'board' as const, memoryBatch: { n: 5, minutes: 60 }, trusted: ['blair', 'joachim'] };
   assert.deepEqual(changes(f, saved), ['name', 'trusted', 'driver', 'memory']);
   assert.deepEqual(changes(f, saved).map(c => CHANGE_TAB[c]), ['general', 'members', 'work', 'memory']);
-  assert.deepEqual(changes({ ...formOf(saved), repos: 'uplift/loom', ci: true, resources: [{ type: 'emulator', name: '', rule: 'r' }] }, saved), ['parallel', 'repos', 'ci']);
+  assert.deepEqual(changes({ ...formOf(saved), repos: 'uplift/loom', ci: true, resources: [{ type: 'emulator', name: '', rule: 'r', agents: [], max: 1, go: true }] }, saved), ['actions', 'repos', 'ci']);
+  // threads per agent are set in Settings › Agents, the actions in Settings › Actions
+  assert.deepEqual(changes(setMode(formOf(saved), 'cooperative'), saved).map(c => [c, CHANGE_TAB[c]]), [['parallel', 'agents']]);
+  assert.deepEqual(changes(setAgentMax(formOf(saved), 'milan', 1), saved).map(c => [c, CHANGE_TAB[c]]), [['parallel', 'agents']]);
   assert.equal(changed({ ...formOf(saved), name: ' Hestia ' }, saved), false);
 });
 
@@ -281,7 +349,8 @@ test('not technical: a flag per member (any role), dropped with the membership, 
 
 test('modules: missing = every module on (existing spaces unchanged), stored off-list round trip, frame validation', () => {
   const regular = MODULES.filter(m => !OPT_IN.includes(m));
-  assert.deepEqual(modulesOn(undefined), regular, 'opt-in modules (reminders) stay off in the existing spaces');
+  assert.deepEqual(modulesOn(undefined), regular, 'opt-in modules (exchanges, reminders) stay off in the existing spaces');
+  assert.deepEqual([modulesOffOf(regular), modulesInOf(['exchanges']), modulesOn(['exchanges'], ['exchanges']).includes('exchanges')], [[], ['exchanges'], true], 'exchanges: stored as « in », an old « off » entry no longer counts');
   assert.deepEqual(modulesOn(['radar', 'gone']), regular.filter(m => m !== 'radar'), 'an unknown stored name is ignored');
   assert.deepEqual(modulesOffOf(['lineage']), regular.filter(m => m !== 'lineage'));
   assert.deepEqual([modulesInOf(['reminders', 'radar']), modulesOn([], ['reminders']), modulesOn(modulesOffOf(['reminders']), modulesInOf(['reminders']))], [['reminders'], [...regular, 'reminders'], ['reminders']], 'opt-in: stored as « in »');
@@ -297,8 +366,11 @@ test('modules in the form: presets turn a set on, each module stays adjustable, 
   assert.deepEqual(f.modules, [...MODULES]);
   assert.equal(presetOf(f.modules), 'custom', 'everything, reminders included, is no preset');
   assert.equal(presetOf(PRESETS.software), 'software');
-  assert.deepEqual(formOf({ ...saved, modules: undefined as any }).modules, MODULES.filter(m => m !== 'reminders'), 'settings of an older hub');
-  assert.deepEqual(newForm('blair', ['milan']).modules, MODULES.filter(m => m !== 'reminders'), 'a new space starts like today');
+  assert.deepEqual(formOf({ ...saved, modules: undefined as any }).modules, MODULES.filter(m => !OPT_IN.includes(m)), 'settings of an older hub');
+  assert.deepEqual(newForm('blair', ['milan']).modules, MODULES.filter(m => !OPT_IN.includes(m)), 'a new space starts with the Bar feed, standalone too');
+  assert.deepEqual([moduleOn(undefined, 'exchanges'), moduleOn(PRESETS.software, 'exchanges'), tabsOn(PRESETS.software).includes('contacts')], [false, false, false], 'exchanges is opt-in: no Exchanges menu nor Contacts tab until turned on');
+  const solo = PRESETS.solo;
+  assert.deepEqual([presetOf(solo), moduleOn(solo, 'general'), moduleOn(solo, 'threads')], ['solo', false, true], '« Solo » stays a preset: no Bar feed');
   f = setPreset(f, 'personal');
   assert.deepEqual([f.modules, presetOf(f.modules)], [['reminders'], 'personal'], 'Personal = the reminders on');
   assert.deepEqual([moduleOn(f.modules, 'threads'), moduleOn(f.modules, 'general')], [false, false], 'Personal: topics only, no thread, no General feed');
@@ -310,10 +382,10 @@ test('modules in the form: presets turn a set on, each module stays adjustable, 
   assert.deepEqual(changes(f, saved), ['modules']);
   assert.equal(CHANGE_TAB.modules, 'general');
   assert.deepEqual(payload(f, 'c').modules, ['board', 'metrics']);
-  assert.deepEqual(changes(setModule(setPreset(f, 'software'), 'reminders', true), saved), [], 'back to everything: nothing to save');
+  assert.deepEqual(changes(setModule(setModule(setPreset(f, 'software'), 'reminders', true), 'exchanges', true), saved), [], 'back to everything: nothing to save');
   // views: a module's view is hidden when it is off, the others always shown
   assert.deepEqual(['overview', 'lineage', 'metrics', 'radar', 'exchanges', 'reminders', 'space', 'memory', 'lounge'].map(k => viewOn(k, [])), [false, false, false, false, false, false, true, true, true]);
-  assert.deepEqual([viewOn('radar', undefined), viewOn('reminders', undefined), viewOn('reminders', ['reminders'])], [true, false, true]);
+  assert.deepEqual([viewOn('radar', undefined), viewOn('reminders', undefined), viewOn('reminders', ['reminders']), viewOn('exchanges', undefined), viewOn('exchanges', ['exchanges'])], [true, false, true, false, true]);
   // settings tabs: Radar, Contacts and Work go with their modules (Work: board or CI/repos)
   assert.deepEqual(tabsOn([]), SP_TABS.filter(x => !['radar', 'contacts', 'work'].includes(x)));
   assert.deepEqual(tabsOn(['ci']).includes('work'), true);
@@ -331,6 +403,22 @@ test('memory agentAuto: saving needs the risk box ticked, the frame then carries
   assert.equal(formOf({ id: 'civic', name: 'civic', about: '', members: ['blair'], trusted: ['blair'], agents: ['gaston'], defaultAgent: 'gaston', version: 3, memory: 'agentAuto' } as any).memoryAck, true);
 });
 
+test('command approvals: per agent, default lead, a change is counted; `always` newly set needs the risk box (newAlways)', async () => {
+  const { setApproval, approvalOf, newAlways } = await import('../src/spaces.ts');
+  const base = { id: 'civic', name: 'civic', about: '', members: ['blair'], trusted: ['blair'], agents: ['gaston', 'milan'], defaultAgent: 'gaston', version: 3 } as any;
+  const f = formOf(base);
+  assert.equal(approvalOf(f, 'gaston'), 'trusted');
+  assert.equal((payload(f, 'c') as any).approvals, undefined, 'never set: nothing sent');
+  const g = setApproval(f, 'gaston', 'always');
+  assert.ok(changes(g, base).includes('approvals'));
+  assert.deepEqual(newAlways(g, base), ['gaston']);
+  assert.deepEqual((payload(g, 'c') as any).approvals, { gaston: 'always', milan: 'trusted' });
+  assert.equal((payload({ ...g, approvalAck: true }, 'c') as any).approvalAck, true);
+  const saved2 = { ...base, approvals: { gaston: { mode: 'always', by: 'blair', at: 1 } } };
+  assert.deepEqual(newAlways(formOf(saved2), saved2), [], 'already saved in always: no box');
+  assert.equal(changed(formOf(saved2), saved2), false);
+});
+
 test('backstage memory agent: saved only with an agent other than the one in charge; counted as a change; others see it out of the agents', async () => {
   const { hiddenOf } = await import('../src/spaces.ts');
   const { visibleAgents, backstageAgent } = await import('../../protocol/memory.ts');
@@ -344,6 +432,8 @@ test('backstage memory agent: saved only with an agent other than the one in cha
   assert.deepEqual(visibleAgents(sp), ['milan']);
   assert.deepEqual(visibleAgents({ ...sp, memoryAgent: 'milan' }), ['milan', 'gaston'], 'the agent in charge is never hidden');
   assert.deepEqual(visibleAgents({ ...sp, memoryHidden: false }), ['milan', 'gaston']);
+  const { radarAgents } = await import('../../protocol/memory.ts');
+  assert.deepEqual(radarAgents(sp), ['milan', 'gaston'], 'the Radar may be run by the backstage agent (hidden topic)');
 });
 
 test('repoOutsideOrgs: a space admin adds or removes repos of the validated orgs only (case ignored, URLs read)', () => {
@@ -356,4 +446,15 @@ test('repoOutsideOrgs: a space admin adds or removes repos of the validated orgs
   assert.equal(repoOutsideOrgs(f('omnico-fr/legacy\ncivic/api\nbriefling/briefling'), s), 'briefling/briefling');
   assert.equal(repoOutsideOrgs(f('omnico-fr/legacy\ncivic/api\ncivic/x'), { ...s, repoOrgs: [] }), 'civic/x', 'no org validated');
   assert.equal(formError({ ...formOf(s), repoOrgs: 'civic\nnot an org' }), 'Invalid GitHub org: not an org');
+});
+
+test('agentChoices: this space\'s agents and mine, never those of the other spaces I administer', () => {
+  // Nadia administers acme (gustave, louis) and orbis (copilot-windows, owned by Hugo): only acme's and his own.
+  assert.deepEqual(agentChoices({ agents: ['louis', 'gustave'] }, ['louis', 'gustave'], ['gustave', 'marcel']), ['gustave', 'louis', 'marcel']);
+  assert.ok(!agentChoices({ agents: ['gustave'] }, ['gustave'], ['marcel']).includes('copilot-windows'));
+  // An agent unticked in the unsaved form stays listed (it can be ticked again); one ticked in the form too.
+  assert.deepEqual(agentChoices({ agents: ['gustave', 'louis'] }, ['gustave'], []), ['gustave', 'louis']);
+  assert.deepEqual(agentChoices({ agents: [] }, ['zoe'], []), ['zoe']);
+  // A new space: only mine.
+  assert.deepEqual(agentChoices(null, [], ['marcel', 'gustave']), ['gustave', 'marcel']);
 });

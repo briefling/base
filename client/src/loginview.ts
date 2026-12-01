@@ -22,18 +22,18 @@ export interface LoginDeps {
   stopBoot(): void;
   themeSwitch(): HTMLElement;
   langBtn(): HTMLElement;
-  iconBtn(name: string, text: string, onclick: (e: Event) => void, extra?: Record<string, any>): HTMLElement;
-  withRole(name: string, role: string): string;
   personRole(id: string, space?: string): string;
   avatarField(src: string, name: string, kind: 'human' | 'agent', k: string, pick: (f: File | undefined) => void, remove: () => void, disabled?: boolean): HTMLElement;
   pickAvatar(file: File, ok: (src: string) => void, ko: (err: string) => void): Promise<void>;
   /** Standalone server with OIDC: « reinvite » extends the invitation (no password, no mail). */
   oidc?: boolean;
+  /** Own profile form closed (Cancel, saved, Escape): My account closes too. */
+  onMineClosed?(): void;
 }
 
 export function loginModule(k: UiKit, S: LoginShared, d: LoginDeps) {
   const { h, icon, t, render, errText, send, personAvatar, personName } = k;
-  const { idp, rand, hostedLogin, saveTokens, B, stopBoot, themeSwitch, langBtn, iconBtn, personRole, avatarField, pickAvatar, withRole } = d;
+  const { idp, rand, hostedLogin, saveTokens, B, stopBoot, themeSwitch, langBtn, personRole, avatarField, pickAvatar } = d;
   // Sign-in screen: shown instead of the app (render()) while `L` is set, i.e. no valid session. Steps: sign in, choose a
   // password (invitation: temporary password), forgot password (code by mail), new password with that code.
   type LoginStep = 'signin' | 'newpw' | 'forgot' | 'reset';
@@ -133,24 +133,18 @@ export function loginModule(k: UiKit, S: LoginShared, d: LoginDeps) {
   // checked by the hub). The function is display only and never reaches an agent.
   // open dialog (avatar: '' = initial); who: the invitee the admin edits (member.profile), absent for one's own profile
   let profile: { name: string; role: string; avatar: string; cid: string; err: string; who?: DirectoryPerson; resending?: boolean } | null = null;
-  function profileEl() {
-    const mine = personName(S.me), role = personRole(S.me);
-    return h('div', { class: 'me-row' },
-      h('div', { class: 'me-who' }, h('span', { class: 'me-name', title: withRole(mine ?? '', role) }, mine ?? '…'), role ? h('span', { class: 'me-role' }, role) : null),
-      // Pencil shown on hover of the row (always on touch screens and on keyboard focus), Blair's request: a link was too heavy.
-      iconBtn('pencil', t('profile_edit'), openProfile, { class: 'btn ic me-edit', disabled: !mine }));
-  }
-  function openProfile() {
-    profile = { name: personName(S.me) ?? '', role: personRole(S.me), avatar: personAvatar(S.me, 'human'), cid: '', err: '' }; S.drawer = false; render();
-    (document.getElementById('me-input') as HTMLInputElement | null)?.select();
-  }
+  /** Own profile, in the « Profile » tab of My account (client/src/accountview.ts): `onMineClosed` closes the account
+   *  dialog once the form closes (Cancel, saved, Escape). */
+  function startMine() { if (profile && !profile.who) return; profile = { name: personName(S.me) ?? '', role: personRole(S.me), avatar: personAvatar(S.me, 'human'), cid: '', err: '' }; }
+  function dropMine() { if (profile && !profile.who) profile = null; }
   function openMember(who: DirectoryPerson) {
     profile = { name: who.name, role: who.role ?? '', avatar: '', cid: '', err: '', who }; render();
     (document.getElementById('me-input') as HTMLInputElement | null)?.select();
   }
-  function closeProfile() { profile = null; render(); }
-  function profileDialog() {
-    const p = profile!;
+  function closeProfile() { const mine = profile !== null && !profile.who; profile = null; if (mine) d.onMineClosed?.(); render(); }
+  function profileForm(): HTMLElement[] {
+    const p = profile;
+    if (!p) return [];
     const save = () => {
       const name = validName(p.name), role = validRole(p.role);
       if (!name) { p.err = t('err_bad_name'); render(); return; }
@@ -174,10 +168,7 @@ export function loginModule(k: UiKit, S: LoginShared, d: LoginDeps) {
         oninput: (e: Event) => { set((e.target as HTMLInputElement).value); p.err = ''; render(); } }));
     const preview = validName(p.name);
     const resend = () => { const cid = rand().slice(0, 20); if (send({ type: 'member.reinvite', client_id: cid, person: p.who!.id })) { p.cid = cid; p.resending = true; p.err = ''; render(); } };
-    return h('div', { class: 'pal-wrap', 'data-k': p.who ? 'member-profile' : 'profile' },
-      h('div', { class: 'scrim', onclick: closeProfile }),
-      h('div', { class: 'dlg', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'dlg-t' },
-        h('h2', { id: 'dlg-t' }, p.who ? t('member_dlg', { name: p.who.name }) : t('profile_dlg')),
+    return [
         p.who ? null : avatarField(p.avatar, validName(p.name) ?? '?', 'human', 'me-avatar', pick, () => { p.avatar = ''; p.err = ''; render(); }),
         input('me-input', p.name, MAX_NAME, t('name'), '', v => { p.name = v; }),
         input('me-role', p.role, MAX_ROLE, t('role'), t('role_ph'), v => { p.role = v; }),
@@ -188,7 +179,15 @@ export function loginModule(k: UiKit, S: LoginShared, d: LoginDeps) {
         h('div', { class: 'dlg-btns' },
           p.who ? h('button', { class: 'btn dlg-alt', 'data-k': 'member-reinvite', title: t(d.oidc ? 'oidc_member_reinvite_title' : 'member_reinvite_title'), disabled: !!p.cid, onclick: resend }, p.resending ? t('member_reinviting') : t(d.oidc ? 'oidc_member_reinvite' : 'member_reinvite')) : null,
           h('button', { class: 'btn ghost', onclick: closeProfile }, t('cancel')),
-          h('button', { class: 'btn pri', disabled: !!p.cid, onclick: save }, p.cid && !p.resending ? t('saving') : t('save')))));
+          h('button', { class: 'btn pri', disabled: !!p.cid, onclick: save }, p.cid && !p.resending ? t('saving') : t('save')))].filter((x): x is HTMLElement => !!x);
   }
-  return { login, loginView, signingIn: () => L !== null, profileEl, closeProfile, profileDialog, profileOn: () => profile !== null, openMember, profileSaved: (cid: string) => { if (profile?.cid === cid) profile = null; }, profileRefused: (cid: string, code: string) => { if (!profile || profile.cid !== cid) return false; profile.cid = ''; profile.resending = false; profile.err = errText(code); return true; } };
+  /** An invitee's profile, edited by the global admin (Settings › Members): its own dialog. Own profile: null (My account). */
+  function profileDialog() {
+    if (!profile?.who) return null;
+    return h('div', { class: 'pal-wrap', 'data-k': 'member-profile' },
+      h('div', { class: 'scrim', onclick: closeProfile }),
+      h('div', { class: 'dlg', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'dlg-t' },
+        h('h2', { id: 'dlg-t' }, t('member_dlg', { name: profile.who.name })), ...profileForm()));
+  }
+  return { login, loginView, signingIn: () => L !== null, startMine, dropMine, profileForm, closeProfile, profileDialog, profileOn: () => profile !== null, openMember, profileSaved: (cid: string) => { if (profile?.cid !== cid) return; const mine = !profile.who; profile = null; if (mine) d.onMineClosed?.(); }, profileRefused: (cid: string, code: string) => { if (!profile || profile.cid !== cid) return false; profile.cid = ''; profile.resending = false; profile.err = errText(code); return true; } };
 }

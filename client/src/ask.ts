@@ -27,6 +27,15 @@ export function askDone(options: readonly string[], answer: string): AskDone {
   return past ? { past, ok: past !== 'ask_past_deny' } : { text, ok: true };
 }
 
+/** When an answer was given, for the « by <name> · <when> » line under an answered card: the time today, the day and
+ *  time this year, the full date before. `now` and `lang` are parameters so the rule is testable. */
+export function answerWhen(at: number, now: number, lang: string): string {
+  const d = new Date(at), n = new Date(now);
+  const time: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit' };
+  if (d.toDateString() === n.toDateString()) return d.toLocaleTimeString(lang, time);
+  return d.toLocaleString(lang, { day: 'numeric', month: 'short', ...(d.getFullYear() === n.getFullYear() ? {} : { year: 'numeric' }), ...time });
+}
+
 // « To decide » card (protocol AskItem): one pick per point, the composed answer, and its reading back.
 
 export const ASK_ARROW = ' → ';

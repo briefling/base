@@ -71,7 +71,8 @@ export function machineModule(kit: UiKit, token: () => string | null) {
         const chip = l?.state === 'running' ? t('la_running') : l?.state === 'exited' ? `${t('la_exited')}${l.code != null ? ` (${l.code})` : ''}` : l?.joined ? t('la_joined') : null;
         return h('div', { class: 'sp-row la-row', 'data-agent': a.id },
           h('span', { class: 'sp-name la-name' }, a.label),
-          h('code', { class: 'la-cmd' }, a.command.join(' ')),
+          // one word = one unbreakable piece: a narrow screen wraps between the options, never inside `--allow-tool=…`
+          h('code', { class: 'la-cmd' }, ...a.command.flatMap((w, i) => [i ? ' ' : '', h('span', { class: 'la-w' }, w)])),
           a.missing ? h('span', { class: 'sp-tag expired' }, t('la_needs', { what: a.missing })) : chip ? h('span', { class: `sp-tag la-${l!.state ?? 'joined'}` }, chip) : null,
           act0 ? h('button', { class: `btn ${act0 === 'stop' ? 'ghost' : 'pri'} la-act`, type: 'button', 'data-k': `la-${act0}-${a.id}`, disabled: !!busy || loading,
             onclick: () => void act(space, a.id, act0 === 'stop' ? 'stop' : 'start') }, t(BTN[act0][busy === a.id ? 1 : 0])) : null,

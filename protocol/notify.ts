@@ -15,6 +15,13 @@ export function withPerson(people: readonly string[] | undefined, who: string): 
 
 const uniq = (xs: Iterable<string>) => [...new Set(xs)];
 
+/** `mentioned` once `ids` were @mentioned (members only), same cap as `people`; the same array when nothing is new. */
+export function withMentioned(mentioned: readonly string[] | undefined, ids: readonly string[], members: readonly string[]): string[] | undefined {
+  let out = mentioned ? [...mentioned] : undefined;
+  for (const p of ids) if (members.includes(p) && !out?.includes(p)) out = withPerson(out, p);
+  return out;
+}
+
 /**
  * Who a Your turn is for: the humans concerned that are still members. None known (a conversation older than the rule,
  * or only ex-members) = every member, the behaviour before the rule, minus the members who muted the space (`muted`,

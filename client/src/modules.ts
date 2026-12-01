@@ -25,6 +25,8 @@ export interface UiKit {
   /** Text of a hub refusal code (`err_<code>` or the generic one). */
   errText(code: string): string;
   me(): string;
+  /** I administer this space (Settings open to me). */
+  isAdmin?(space: string): boolean;
   /** Humans and agents of a space (directory sent at sync). */
   people(space: string): Person[];
   spaceName(space: string): string;
@@ -46,6 +48,8 @@ export interface UiKit {
   ago(ts: number): string;
   /** Photo of a person ('' = none: the initial is shown); an agent is looked up in `space` when given. */
   personAvatar(id: string, kind: string, space?: string): string;
+  /** Avatar of a member of `space` (photo or initial, the colours of their messages) with their presence dot. */
+  presenceAvatar(p: Person, space: string): HTMLElement;
   /** Text after an icon. */
   withIcon(name: string, text: string, size?: number): HTMLElement;
   /** Display name of a person of any space (null: unknown). */
@@ -70,8 +74,13 @@ export interface ClientModule {
   label: Key;
   /** Sidebar badge (e.g. what is due today for me), undefined = none. */
   badge(space: string): number | undefined;
+  /** Neutral badge (a count, nobody's turn) instead of the orange « Your turn » one. */
+  calmBadge?: boolean;
   /** Sidebar entry only while this says so; absent = always. */
   shown?(space: string): boolean;
+  /** Its module off in the space: entry still shown while this says so (the reminders view keeps the routines), under `offLabel`. */
+  offShown?(space: string): boolean;
+  offLabel?: Key;
   /** The space synced (each connection): load what the badge and the view need. */
   synced(space: string): void;
   /** The view of a space, built on each render. */
@@ -82,4 +91,15 @@ export interface ClientModule {
   frame(f: HubFrame): boolean;
   /** Its conversation card (a message of this type posted by an agent). */
   card?: { type: Message['type']; el(m: Message, th: PublicThread): HTMLElement };
+}
+
+/** A module without a view of its own: a card in the conversation that opens a pane at the right of the conversation
+ *  (the thread info's column on a wide screen, full screen on a phone). The agents' documents (client/src/documentsview.ts). */
+export interface ConvPaneModule {
+  card: { type: Message['type']; el(m: Message, th: PublicThread): HTMLElement | null };
+  /** Its pane for the conversation on screen, null = not open there. */
+  pane(thread: string): HTMLElement | null;
+  /** Open (on that conversation when given). */
+  isOpen(thread?: string): boolean;
+  close(): void;
 }

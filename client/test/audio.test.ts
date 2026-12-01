@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isAudio, baseMime, recMime, recName, fmtDur, seekValue, peaksOf, playedBars, FLAT_PEAKS, BARS, LEVELS } from '../src/audio.ts';
+import { isAudio, baseMime, recMime, recName, fmtDur, seekValue, peaksOf, playedBars, liveLevels, FLAT_PEAKS, BARS, LEVELS, LIVE_BARS } from '../src/audio.ts';
 
 test('audio: the player is only for the types the hub serves inline', () => {
   for (const m of ['audio/webm', 'audio/mp4', 'audio/mpeg', 'audio/ogg', 'audio/wav']) assert.ok(isAudio(m), m);
@@ -50,4 +50,20 @@ test('audio: durations and seek position', () => {
   assert.equal(seekValue(12, 10), 1000);
   assert.equal(seekValue(3, Infinity), 0);
   assert.equal(seekValue(3, 0), 0);
+});
+
+test('audio: live level bars, mirrored around the voice bands, floored and capped', () => {
+  const silent = liveLevels(new Uint8Array(128), 21);
+  assert.equal(silent.length, LIVE_BARS);
+  assert.ok(silent.every(v => v === 0.08), 'silence: a thin line');
+  const voice = new Uint8Array(128); for (let i = 1; i <= 21; i++) voice[i] = 230 - i * 5; // louder low
+  const lv = liveLevels(voice, 21);
+  const mid = (LIVE_BARS - 1) / 2;
+  assert.equal(lv[mid], Math.max(...lv), 'loudest band in the middle');
+  assert.deepEqual(lv.slice(0, mid).reverse(), lv.slice(mid + 1), 'mirrored');
+  assert.ok(lv.every(v => v > 0.08 && v <= 1));
+  const high = new Uint8Array(128); high.fill(255, 40); // only above 4 kHz: ignored
+  assert.ok(liveLevels(high, 21).every(v => v === 0.08));
+  assert.equal(liveLevels(voice, 21, 8).length, 8, 'even count too');
+  assert.ok(liveLevels(new Uint8Array(128).fill(200), 21).every(v => v < 1), 'a near, loud voice does not pin every bar at the top');
 });

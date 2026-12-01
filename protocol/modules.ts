@@ -17,7 +17,7 @@ export const MODULES = ['threads', 'general', 'board', 'ci', 'code', 'radar', 'l
 export type Module = typeof MODULES[number];
 export const isModule = (x: unknown): x is Module => typeof x === 'string' && (MODULES as readonly string[]).includes(x);
 /** Modules off unless turned on (missing from the stored lists = off). */
-export const OPT_IN: readonly Module[] = ['reminders'];
+export const OPT_IN: readonly Module[] = ['exchanges', 'reminders'];
 const optIn = (m: Module) => OPT_IN.includes(m);
 
 /** A list of modules as a frame may carry it: known names, no duplicate. */
@@ -38,9 +38,11 @@ export const modulesSet = (off?: readonly string[], on?: readonly string[]): boo
 
 /**
  * Presets: one click turns a set of modules on, each module stays adjustable after. « Software » = every regular
- * module; « Personal » = topics, memory, routines and voice, plus the reminders (no thread, no General feed).
+ * module; « Solo » = the same without the General feed (offered in Settings, the default nowhere: the Bar stays on
+ * everywhere by default);
+ * « Personal » = topics, memory, routines and voice, plus the reminders (no thread, no General feed).
  */
-export const PRESETS = { software: MODULES.filter(m => !optIn(m)), personal: ['reminders'] } as const satisfies Record<string, readonly Module[]>;
+export const PRESETS = { software: MODULES.filter(m => !optIn(m)), solo: MODULES.filter(m => !optIn(m) && m !== 'general'), personal: ['reminders'] } as const satisfies Record<string, readonly Module[]>;
 export type Preset = keyof typeof PRESETS;
 export const PRESET_NAMES = Object.keys(PRESETS) as Preset[];
 /** The preset the modules match exactly, `custom` otherwise. */

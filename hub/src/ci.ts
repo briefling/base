@@ -6,20 +6,11 @@
 import { CI_LISTED, CI_NAME_MAX, CI_NONE_MS, type CiCheck, type CiPill, type CiReason, type CiReport, type CiVerdict, type Message } from '../../protocol/frames.ts';
 import { broadcast, modOn, mutateThread, publicThread, type Deps, type Space, type StoredThread } from './router.ts';
 import { logEvent } from './details.ts';
+import { ciKey, type CiContext, type CiRead, type CiReader } from './forge.ts';
 
 /** One commit followed in one thread (`CIWATCH` partition, one item per thread and repo: a new sha overwrites it). */
-export interface StoredCiWatch { thread: string; space: string; repo: string; sha: string; by: string; since: number; deadline: number }
-
-/** A check run or a commit status, as read from GitHub's rollup. state: check run status (QUEUED, IN_PROGRESS,
- *  COMPLETED, WAITING, PENDING, REQUESTED) or commit status state (PENDING, EXPECTED, SUCCESS, FAILURE, ERROR). */
-export interface CiContext { kind: 'check' | 'status'; name: string; state: string; conclusion: string | null; url: string }
-/** What GitHub says about one commit: its contexts, or why it could not be read. */
-export type CiRead = { contexts: CiContext[] } | { missing: true } | { reason: CiReason };
-export interface CiReader {
-  /** The CI of these commits of one organization's repos (key `repo@sha`). Throws on a transient failure (retried at the next poll). */
-  read(org: string, commits: { repo: string; sha: string }[]): Promise<Map<string, CiRead>>;
-}
-export const ciKey = (repo: string, sha: string) => `${repo.toLowerCase()}@${sha}`;
+/** forge: 'gitlab' = a commit of a connected GitLab project, read by hub/src/gitlabci.ts with the space's token. */
+export interface StoredCiWatch { thread: string; space: string; repo: string; sha: string; by: string; since: number; deadline: number; forge?: 'gitlab' }
 
 const RED = new Set(['FAILURE', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'ERROR']);
 const GREEN = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
@@ -124,7 +115,7 @@ type CiDeps = Deps & { ci: CiReader };
  * on any verdict but running; a transient GitHub failure keeps it for the next run (until its deadline).
  */
 export async function pollCi(deps: CiDeps): Promise<{ open: number; ended: number }> {
-  const watches = await deps.store.listCiWatches();
+  const watches = (await deps.store.listCiWatches()).filter(w => w.forge !== 'gitlab'); // GitLab: hub/src/gitlabci.ts
   if (!watches.length) return { open: 0, ended: 0 };
   const now = deps.now();
   const spaces = new Map<string, Space | null>();
@@ -161,10 +152,11 @@ export async function pollCi(deps: CiDeps): Promise<{ open: number; ended: numbe
 const reposIn = (s: Space) => s.repos ?? s.github?.repos ?? [];
 
 /** Ends a watch on its verdict: pill updated (if still this sha), line posted when a human should look. */
-async function settle(deps: Deps, w: StoredCiWatch, v: Verdict): Promise<boolean> {
+/** `commit`: the commit's page off github.com (GitLab, hub/src/gitlabci.ts), kept on the pill and the line. */
+export async function settle(deps: Deps, w: StoredCiWatch, v: Verdict, commit?: string): Promise<boolean> {
   if (!(await deps.store.deleteCiWatch(w.thread, w.repo, w.sha))) return false; // superseded or stopped meanwhile
   console.log('ci_verdict', w.repo, sha7(w.sha), v.verdict, v.n, v.failed.length);
-  const pill: CiPill = { repo: w.repo, sha: w.sha, verdict: v.verdict, at: deps.now(), n: v.n, failed: v.failed.length, ...(v.reason ? { reason: v.reason } : {}) };
+  const pill: CiPill = { repo: w.repo, sha: w.sha, verdict: v.verdict, at: deps.now(), n: v.n, failed: v.failed.length, ...(v.reason ? { reason: v.reason } : {}), ...(commit ? { commit } : {}) };
   let current = false;
   const t = await mutateThread(deps, w.thread, { type: 'noop' }, undefined, undefined, x => {
     current = !!x.ci?.some(p => p.repo === w.repo && p.sha === w.sha);
@@ -172,9 +164,9 @@ async function settle(deps: Deps, w: StoredCiWatch, v: Verdict): Promise<boolean
   }).catch(() => null); // thread gone: nothing to show
   if (!t || !current) return true;
   await logEvent(deps, t, { at: pill.at, kind: 'ci', repo: w.repo, sha: w.sha, verdict: v.verdict });
-  const report = ciReport(w, v);
+  const r0 = ciReport(w, v), report = r0 && commit ? { ...r0, commit } : r0;
   if (report) {
-    const line: Message = { id: deps.newId(), thread: t.id, author: { kind: 'system', id: 'ci' }, type: 'text', text: ciLineText(report), ci: report, at: deps.now() };
+    const line: Message = { id: deps.newId(), thread: t.id, author: { kind: 'system', id: 'ci' }, type: 'text', text: commit ? ciLineText(report).replace(' on GitHub.', ' on GitLab.') : ciLineText(report), ci: report, at: deps.now() };
     const r = await deps.store.upsertMessage(line);
     if (r) await broadcast(deps, t.space, { v: 2, type: 'event', event: 'message.created', data: r.message });
   }
@@ -183,7 +175,7 @@ async function settle(deps: Deps, w: StoredCiWatch, v: Verdict): Promise<boolean
 }
 
 /** Drops a watch and its running pill (follow-up off, stopped, thread put away). */
-async function drop(deps: Deps, w: StoredCiWatch): Promise<boolean> {
+export async function drop(deps: Deps, w: StoredCiWatch): Promise<boolean> {
   if (!(await deps.store.deleteCiWatch(w.thread, w.repo, w.sha))) return false;
   const t = await mutateThread(deps, w.thread, { type: 'noop' }, undefined, undefined, x => withoutRunning(x, w.repo)).catch(() => null);
   if (t) await broadcast(deps, t.space, { v: 2, type: 'event', event: 'thread.upserted', data: publicThread(t) });

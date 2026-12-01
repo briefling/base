@@ -13,11 +13,30 @@ import type { Store } from './router.ts';
 import { isMemoryReviewer } from '../../protocol/memory.ts';
 import { isMyTurn, yourTurnTo } from '../../protocol/notify.ts';
 import { canSee } from './router.ts';
+import { visibleTo } from './access.ts';
 import { strongSeverity, type Signal } from '../../protocol/radar.ts';
 import type { ReminderPushJob } from './reminders.ts';
 import { pushModule } from './modules.ts';
+import { logNotif } from './notiflog.ts';
 
-export interface StoredPush extends PushSub { id: string; lang: 'en' | 'fr'; at: number }
+/** `visibleAt`: last time this device's page said it is on screen (`push.visible`), absent once hidden; `visibleThread`:
+ *  the conversation (thread, topic or Lounge) open on that screen then, absent when none is. */
+export interface StoredPush extends PushSub { id: string; lang: 'en' | 'fr'; at: number; visibleAt?: number; visibleThread?: string }
+/** The page repeats its `push.visible` every minute while on screen (client VISIBLE_PING_MS); past this, it is gone. */
+export const VISIBLE_FRESH_MS = 90_000;
+/** This device shows `thread` right now: no push for it (the open conversation shows it already); any other
+ *  conversation, Radar, memory or reminder still pushes. Hub-side because the iPhone's worker sees no
+ *  window (`openOn` never fires there) and must not skip `showNotification` (iOS revokes it). */
+export const onScreen = (sub: Pick<StoredPush, 'visibleAt' | 'visibleThread'>, now: number, thread: string) =>
+  !!sub.visibleAt && sub.visibleThread === thread && now - sub.visibleAt >= 0 && now - sub.visibleAt < VISIBLE_FRESH_MS;
+/** Per-device tally of a send; `onscreen` = devices skipped because that conversation is on screen there. */
+export type PushOut = { sent: number; gone: number; failed: number; onscreen?: number; skipped?: string };
+/** Skips (and counts) a device showing this conversation. */
+export function skipOnScreen(deps: Pick<PushDeps, 'now'>, sub: StoredPush, out: PushOut, thread: string): boolean {
+  if (!onScreen(sub, (deps.now ?? Date.now)(), thread)) return false;
+  out.onscreen = (out.onscreen ?? 0) + 1;
+  return true;
+}
 /** Queued by the Message Lambda on the transition (thread id + the version that became Your turn), or for a human's new
  *  message (`to` = its recipients, `by` = its author: no state to re-check, the message stays posted). */
 export interface ThreadPushJob { thread: string; version: number; to?: string[]; by?: string; /** The new message (its excerpt, read at send time). */ msg?: string; /** `by` is an agent (topic it opened on its own): its id, capitalised, is its name. */ byAgent?: true }
@@ -25,7 +44,9 @@ export interface ThreadPushJob { thread: string; version: number; to?: string[];
 export interface MemoryPushJob { memory: string }
 /** A new strong Radar signal (protocol/radar.ts): to the space's members, re-read at send time. */
 export interface RadarPushJob { signal: string; space: string }
-export type PushJob = ThreadPushJob | MemoryPushJob | RadarPushJob | ReminderPushJob;
+/** An existing account invited by e-mail to a space (hub/src/members.ts): to its devices, while the invitation waits. */
+export interface InvitePushJob { invite: string; to: string; at: number }
+export type PushJob = ThreadPushJob | MemoryPushJob | RadarPushJob | ReminderPushJob | InvitePushJob;
 
 // Push services of the browsers we serve (Chrome/Edge/Android = FCM, Firefox = autopush, Safari = Apple, legacy Edge =
 // WNS). The Push Lambda POSTs to the endpoint: anything else is refused at subscribe, so a member can't make the hub
@@ -152,9 +173,31 @@ export const memoryPushPayload = (space: string, spaceName: string, n: number, l
   ({ title: translate(lang, 'notif_mem_title'), body: translate(lang, new Intl.PluralRules(lang).select(n) === 'one' ? 'notif_mem_body_one' : 'notif_mem_body_other', { n, space: spaceName }), space, view: 'memory',
     ...(badge === undefined ? {} : { badge }) });
 
+/** Invitation to a space: its name and the inviter's (never a member or a message); the tap opens the app, which joins it. */
+export const invitePushPayload = (space: string, spaceName: string, by: string, lang: 'en' | 'fr'): PushPayload =>
+  ({ title: translate(lang, 'notif_inv_title', { space: spaceName }), body: translate(lang, by ? 'notif_inv_body' : 'notif_inv_body_anon', { by }), space, view: 'join' });
+
+/** Invitation by e-mail of an existing account: sent only while that invitation (same `at`) still waits and its space is open. */
+async function sendInvitePush(deps: PushDeps, job: InvitePushJob): Promise<PushOut> {
+  const out: PushOut = { sent: 0, gone: 0, failed: 0 };
+  const inv = (await deps.store.emailInvitesOf(job.to)).find(i => i.space === job.invite && i.at === job.at);
+  if (!inv) return { ...out, skipped: 'gone' };
+  const space = await deps.store.getSpace(inv.space);
+  if (!space || space.archived) return { ...out, skipped: 'no_space' };
+  await logNotif(deps.store, [job.to], (deps.now ?? Date.now)(), JSON.stringify(job), { kind: 'invite', space: space.id, ...(inv.by ? { by: inv.by } : {}) });
+  for (const sub of await deps.store.listPushes(job.to)) {
+    let status = 0;
+    try { status = await deps.send(sub, JSON.stringify(invitePushPayload(space.id, space.name ?? space.id, space.names?.[inv.by] ?? '', sub.lang)), pushTopic(`invite:${space.id}`)) } catch { status = 0 }
+    if (status >= 200 && status < 300) out.sent++;
+    else if (status === 404 || status === 410) { out.gone++; await deps.store.deletePush(job.to, sub.id); }
+    else out.failed++;
+  }
+  return out;
+}
+
 /** Answer of the push service: HTTP status (201 = accepted). */
 export type PushSend = (sub: StoredPush, payload: string, topic: string) => Promise<number>;
-export interface PushDeps { store: Pick<Store, 'getThread' | 'getSpace' | 'listPushes' | 'deletePush' | 'listSpaces' | 'activeThreads' | 'getMessage' | 'lastMessages' | 'getSignal' | 'getItem' | 'mutedIn' | 'mutesOf'>; send: PushSend }
+export interface PushDeps { store: Pick<Store, 'getThread' | 'getSpace' | 'listPushes' | 'deletePush' | 'listSpaces' | 'activeThreads' | 'getMessage' | 'lastMessages' | 'getSignal' | 'getItem' | 'mutedIn' | 'mutesOf' | 'emailInvitesOf' | 'putNotifs'>; send: PushSend; now?: () => number }
 
 /**
  * App icon badge of each recipient: their Your turn total over every space they see, read at send time (`isMyTurn`,
@@ -171,7 +214,7 @@ export function badgeCounter(store: PushDeps['store']): (member: string) => Prom
       const muted = new Set((await store.mutesOf(member, mine.map(s => s.id))).filter(m => m.on).map(m => m.space)); // one batch get
       const per = await Promise.all(mine.map(async s => {
         if (!active.has(s.id)) active.set(s.id, store.activeThreads(s.id));
-        return (await active.get(s.id)!).filter(f => isMyTurn(f, member, s.members, muted.has(s.id))).length;
+        return (await active.get(s.id)!).filter(f => visibleTo(f, member) && isMyTurn(f, member, s.members, muted.has(s.id))).length;
       }));
       return per.reduce((a, b) => a + b, 0);
     } catch (e) { console.error('badge_failed', member, e); return undefined }
@@ -184,10 +227,11 @@ export function badgeCounter(store: PushDeps['store']): (member: string) => Prom
  * on an archived thread. Skipped too when the space is archived. 404/410 = the device unsubscribed: its record is deleted.
  * Never throws for one device (a failure elsewhere must not stop the others nor trigger an SQS retry = duplicates).
  */
-export async function sendPushes(deps: PushDeps, job: PushJob): Promise<{ sent: number; gone: number; failed: number; skipped?: string }> {
-  const out = { sent: 0, gone: 0, failed: 0 };
+export async function sendPushes(deps: PushDeps, job: PushJob): Promise<PushOut> {
+  const out: PushOut = { sent: 0, gone: 0, failed: 0 };
   if ('memory' in job) return sendMemoryPushes(deps, job.memory);
   if ('signal' in job) return sendRadarPushes(deps, job.space, job.signal);
+  if ('invite' in job) return sendInvitePush(deps, job);
   const mod = pushModule(job);
   if (mod) return mod.push!.send(deps, job);
   if (!('thread' in job)) return { ...out, skipped: 'unknown' };
@@ -199,16 +243,26 @@ export async function sendPushes(deps: PushDeps, job: PushJob): Promise<{ sent: 
   const topic = pushTopic(thread.id);
   // Your turn with nobody known: every member but those who muted the space (the mutes are read only in that case).
   const fallback = !message && !thread.people?.some(p => space.members.includes(p));
-  const to = message ? job.to!.filter(p => space.members.includes(p)) : yourTurnTo(thread.people, space.members, fallback ? new Set(await deps.store.mutedIn(space.id)) : undefined);
+  // Private conversation (hub/src/access.ts): never a push to someone outside it, whatever the path.
+  const to = (message ? job.to!.filter(p => space.members.includes(p)) : yourTurnTo(thread.people, space.members, fallback ? new Set(await deps.store.mutedIn(space.id)) : undefined))
+    .filter(p => visibleTo(thread, p));
   const by = !message ? undefined : job.byAgent && job.by ? job.by[0].toUpperCase() + job.by.slice(1) : space.names?.[job.by ?? ''] ?? (job.by ?? '').slice(0, 6);
   const { text: excerpt, msg } = await excerptOf(deps.store, thread, space.trusted, job);
+  // History (the bell's menu): every recipient, device or not.
+  const kind = message ? 'msg' : thread.facts?.outcome?.lost ? 'lost' : thread.facts?.pendingAsk && thread.facts.pendingApproval ? 'approve' : 'turn';
+  await logNotif(deps.store, to, (deps.now ?? Date.now)(), JSON.stringify(job), { kind, space: space.id, thread: thread.id, upd: thread.updatedAt,
+    ...(msg ? { msg } : {}), ...(message && job.by ? { by: job.by } : {}), ...(message && job.byAgent ? { byAgent: true as const } : {}) });
   const badgeOf = badgeCounter(deps.store);
   for (const member of new Set(to)) {
     const subs = await deps.store.listPushes(member);
     const badge = subs.length ? await badgeOf(member) : undefined; // no device: no read
     for (const sub of subs) {
+      if (skipOnScreen(deps, sub, out, thread.id)) continue;
       // Background work lost (hub/src/background.ts): said as such, the goals after it.
-      const what = !message && thread.facts?.outcome?.lost ? pushExcerpt(translate(sub.lang, 'notif_bg_lost', { what: excerpt })) : excerpt;
+      // Turn lost, its agent gone (pollLostTurns): said as such, nothing of the agent's to quote.
+      const lost = !message ? thread.facts?.outcome?.lost : undefined;
+      const what = lost && thread.facts.outcome!.offline ? translate(sub.lang, 'notif_turn_lost', { agent: thread.owner[0].toUpperCase() + thread.owner.slice(1) })
+        : lost ? pushExcerpt(translate(sub.lang, 'notif_bg_lost', { what: excerpt })) : excerpt;
       const payload = JSON.stringify(pushPayload(thread, space.name ?? space.id, sub.lang, by, badge, what, msg, !message && !!thread.facts?.pendingAsk && !!thread.facts.pendingApproval));
       let status = 0;
       try { status = await deps.send(sub, payload, topic) } catch { status = 0 }
@@ -228,12 +282,13 @@ export const radarPushPayload = (space: string, spaceName: string, s: Pick<Signa
 /** Radar push to every device of the space's members, skipped once the signal is no longer new and strong (sorted
  *  between the queueing and the send). Same per-device handling as sendPushes. */
 async function sendRadarPushes(deps: PushDeps, spaceId: string, id: string) {
-  const out = { sent: 0, gone: 0, failed: 0 };
+  const out: PushOut = { sent: 0, gone: 0, failed: 0 };
   const space = await deps.store.getSpace(spaceId);
   if (!space || space.archived) return { ...out, skipped: 'no_space' };
   const s = await deps.store.getSignal(space.id, id);
   if (!s || s.state !== 'new' || !strongSeverity(s.severity)) return { ...out, skipped: 'not_strong' };
   const topic = pushTopic(`radar:${space.id}:${s.id}`);
+  await logNotif(deps.store, space.members, (deps.now ?? Date.now)(), `radar:${space.id}:${s.id}`, { kind: 'radar', space: space.id, ref: s.id });
   const badgeOf = badgeCounter(deps.store);
   for (const member of new Set(space.members)) {
     const subs = await deps.store.listPushes(member);
@@ -252,14 +307,16 @@ async function sendRadarPushes(deps: PushDeps, spaceId: string, id: string) {
 /** Memory reminder to every device of the space's reviewers, with the count read now (skipped once nothing waits: all
  *  decided between the queueing and the send). Same per-device handling as sendPushes. */
 async function sendMemoryPushes(deps: PushDeps, spaceId: string) {
-  const out = { sent: 0, gone: 0, failed: 0 };
+  const out: PushOut = { sent: 0, gone: 0, failed: 0 };
   const space = await deps.store.getSpace(spaceId);
   if (!space || space.archived) return { ...out, skipped: 'no_space' };
   const n = space.memPending ?? 0;
   if (n <= 0) return { ...out, skipped: 'none_waiting' };
   const topic = pushTopic(`memory:${space.id}`); // a newer reminder replaces a pending one
   const badgeOf = badgeCounter(deps.store);
-  for (const member of space.members.filter(m => isMemoryReviewer(space, m))) {
+  const reviewers = space.members.filter(m => isMemoryReviewer(space, m));
+  await logNotif(deps.store, reviewers, (deps.now ?? Date.now)(), `memory:${space.id}:${n}`, { kind: 'memory', space: space.id, n });
+  for (const member of reviewers) {
     const subs = await deps.store.listPushes(member);
     const badge = subs.length ? await badgeOf(member) : undefined;
     for (const sub of subs) {

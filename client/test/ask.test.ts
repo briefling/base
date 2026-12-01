@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { askChoice, askDone, askStart, askAnswerText, askAnswered } from '../src/ask.ts';
+import { askChoice, askDone, answerWhen, askStart, askAnswerText, askAnswered } from '../src/ask.ts';
 
 const opts = ['Approve', 'For this session', 'Always', 'Deny'];
 
@@ -57,4 +57,11 @@ test('askDone: another choice or a free answer is shown as is, ticked', () => {
   assert.deepEqual(askDone(['A', 'B'], 'a'), { text: 'A', ok: true });
   assert.deepEqual(askDone(['Now', 'Later'], ' Only on staging '), { text: 'Only on staging', ok: true });
   assert.deepEqual(askDone(['Now'], 'constructor'), { text: 'constructor', ok: true });
+});
+
+test('answerWhen: the time today, the day this year, the year before', () => {
+  const now = new Date(2026, 10, 21, 15, 0).getTime();
+  assert.equal(answerWhen(new Date(2026, 10, 21, 9, 5).getTime(), now, 'fr'), '09:05');
+  assert.equal(answerWhen(new Date(2026, 10, 3, 9, 5).getTime(), now, 'fr'), '3 nov., 09:05');
+  assert.match(answerWhen(new Date(2025, 10, 3, 9, 5).getTime(), now, 'en'), /2025/);
 });

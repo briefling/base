@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { feedOf, foldRuns, techRow } from '../src/tech.ts';
+import { feedClock, feedOf, feedRows, foldRuns, techRow } from '../src/tech.ts';
 import { timelineRows } from '../src/details.ts';
 import type { ThreadDetails } from '../../protocol/frames.ts';
 
@@ -28,4 +28,15 @@ test('tech fold: the feed of a non-technical reader holds the tool phrases, else
   assert.deepEqual(feedOf(['a', 'b'], 'b'), ['a', 'b']);
   assert.deepEqual(feedOf(undefined, 'Running npm test'), ['Running npm test']);
   assert.deepEqual(feedOf([], null), []);
+});
+
+test('activity feed: each row carries its start time when the agent sends one per entry, none otherwise', () => {
+  assert.deepEqual(feedRows(['a', 'b'], [10, 20], 'b', false), [{ text: 'a', at: 10 }, { text: 'b', at: 20 }]);
+  assert.deepEqual(feedRows(['a', 'b'], undefined, 'b', false), [{ text: 'a' }, { text: 'b' }], 'older agent: no time');
+  assert.deepEqual(feedRows(['a', 'b'], [10], 'b', false), [{ text: 'a' }, { text: 'b' }], 'mismatched lengths: no time at all');
+  assert.deepEqual(feedRows(['a'], [10], 'a', true), [{ text: 'a', at: 10 }], 'non-technical reader: same rows');
+  assert.deepEqual(feedRows(undefined, undefined, 'Running npm test', true), [{ text: 'Running npm test' }], 'lone current phrase: no time');
+  assert.deepEqual(feedRows(undefined, undefined, 'Running npm test', false), []);
+  assert.equal(feedClock(new Date(2026, 10, 22, 9, 5).getTime()), '09:05', 'local time, 24 h, two digits');
+  assert.equal(feedClock(new Date(2026, 10, 22, 23, 59).getTime()), '23:59');
 });

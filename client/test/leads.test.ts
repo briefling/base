@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { leadTags, recallGroups, recallUnder, undecided } from '../src/leadsview.ts';
+import { leadDraft, leadsBadge, leadTags, recallGroups, recallUnder, undecided, viewGroups } from '../src/leadsview.ts';
 
 const m = (id: string, at: number, kind: 'human' | 'agent', deleted = false) => ({ id, at, author: { kind, id: kind === 'agent' ? 'gaston' : 'blair' }, ...(deleted ? { deleted: { at, by: 'gaston' } } : {}) });
 
@@ -24,4 +24,26 @@ test('recallGroups: one block per closed thread, in recall order; undecided: no 
 test('leadTags: each tag once per lead, most used first then by name; untagged leads count for nothing', () => {
   assert.deepEqual(leadTags([{ tags: ['sbx', 'plugin'] }, { tags: ['plugin', 'plugin'] }, {}, { tags: [] }, { tags: ['cost'] }]),
     [{ tag: 'plugin', n: 2 }, { tag: 'cost', n: 1 }, { tag: 'sbx', n: 1 }]);
+});
+
+test('leadsBadge: the number of pending leads of the space, no badge at 0 or before the list came', () => {
+  assert.equal(leadsBadge(new Map([['l1', {}], ['l2', {}]])), 2);
+  assert.equal(leadsBadge(new Map()), undefined, 'every lead settled, opened or deleted');
+  assert.equal(leadsBadge(undefined), undefined, 'list not loaded yet');
+});
+
+test('leadDraft: one line, 300 characters at most, tags with or without #, 2 at most, duplicates once', () => {
+  assert.deepEqual(leadDraft('  fix   notifications\n desktop ', '#notify, notify'), { text: 'fix notifications desktop', tags: ['notify'] });
+  assert.deepEqual(leadDraft('codemod', ''), { text: 'codemod', tags: [] });
+  assert.deepEqual(leadDraft('   ', 'hub'), { error: 'empty' });
+  assert.deepEqual(leadDraft('x'.repeat(301), ''), { error: 'long' });
+  assert.deepEqual(leadDraft('x'.repeat(300), '#hub #infra'), { text: 'x'.repeat(300), tags: ['hub', 'infra'] });
+  assert.deepEqual(leadDraft('x', 'a b c'), { error: 'tags' });
+  assert.deepEqual(leadDraft('x', '#'), { text: 'x', tags: [] });
+});
+
+test('viewGroups: the leads noted by hand in one card, first, then one per closed thread in order', () => {
+  const l = (id: string, from: string) => ({ id, from }) as any;
+  assert.deepEqual(viewGroups([l('a', 'o1'), l('m1', 'manual'), l('b', 'o2'), l('m2', 'manual')]).map(g => [g.from, g.rs.map((x: any) => x.id)]),
+    [['manual', ['m1', 'm2']], ['o1', ['a']], ['o2', ['b']]]);
 });

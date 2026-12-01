@@ -1,10 +1,16 @@
 // Fake Store of the router tests (hub/test/router.test.ts world()), also run by the Store contract (store-contract.ts).
 // Moved verbatim out of world(): the maps stay readable (and writable) by the tests through what memStore() returns.
 import type { Store, Sub } from '../src/router.ts';
+import type { Profile } from '../src/accounts.ts';
+import type { PilotItem } from '../src/pilot.ts';
 import { publicThread } from '../src/router.ts';
 import type { FlowVersion } from '../../protocol/frames.ts';
 import type { StoredPush } from '../src/push.ts';
+import { NOTIF_TTL_MS, type NotifRow } from '../../protocol/notiflog.ts';
 import { approvedColumn, workColumns } from '../../protocol/flowteam.ts';
+
+const LISTED = ['id', 'space', 'kind', 'from', 'title', 'author', 'owner', 'state', 'archived', 'outcome', 'usage', 'updatedAt', 'version', 'tags', 'heading', 'access'];
+const listedOnly = (t: any) => Object.fromEntries(Object.entries(t).filter(([k]) => LISTED.includes(k))) as any;
 
 export function memStore(opts: { failPutOnce?: boolean } = {}) {
   const spaces: Record<string, any> = {};
@@ -20,6 +26,13 @@ export function memStore(opts: { failPutOnce?: boolean } = {}) {
   const exch: Record<string, any> = {};    // `${space}|C#|X#|M#|MID#<id>` -> { space, kind, data }
   const pins: Record<string, any> = {};  // `${user}|${thread}` -> pin
   const mutes: Record<string, any> = {};  // `${user}|${space}` -> mute
+  const profiles: Record<string, Profile> = {}; // USER#<sub>/PROFILE (hub/src/accounts.ts)
+  const pilots: Record<string, PilotItem> = {}; // PILOTS/PILOT#<id> (hub/src/pilot.ts): id -> sign-up
+  const emailInvites: Record<string, any> = {}; // `${space}|${email}` -> StoredEmailInvite (both rows of aws.ts in one)
+  const rates: Record<string, number> = {};     // `${pk}|${sk}` -> hits
+  const agentOwners: Record<string, { owner: string; at: number }> = {}; // AGENT#<agent>/OWNER (both rows of aws.ts in one)
+  const agentAsks: Record<string, any> = {};    // `${space}|${agent}` -> AgentAsk
+  const spGroups: Record<string, any> = {};  // user -> { groups, at }
   const seenM: Record<string, number> = {};  // `${user}|${space}|${thread}` -> at
   const reacts: Record<string, any> = {}; // `${thread}|${msg}|${emoji}|${user}` -> reaction
   const locks: Record<string, any> = {};  // `${space}|${agent}` -> the agent's hand
@@ -29,8 +42,11 @@ export function memStore(opts: { failPutOnce?: boolean } = {}) {
   const previews: Record<string, any> = {};
   const visitors: Record<string, any> = {};
   const pushes: Record<string, Record<string, StoredPush>> = {}; // user -> device id -> Web Push subscription
+  const notifs: Record<string, Record<string, NotifRow & { ttl: number }>> = {}; // user -> id -> notification history row (with its TTL)
+  const notifSeenAt: Record<string, number> = {}; // user -> menu last opened
   const ciWatches: Record<string, any> = {}; // `${thread}#${repo}` -> CI watch
   const bgWatches: Record<string, any> = {}; // thread -> background deadline
+  const turnWatches: Record<string, any> = {}; // thread#agent -> turn in progress
   const events: Record<string, any[]> = {};   // thread -> timeline events (thread info panel), in write order
   const memory: Record<string, any> = {};    // `${space}|${id}` -> memory entry
   const memcfg: Record<string, any> = {};    // space -> memory agent batches
@@ -50,8 +66,10 @@ export function memStore(opts: { failPutOnce?: boolean } = {}) {
   const flowGit: Record<string, any> = {};           // space -> bundle read at the git source's head
   let gh: any = null; // the latest snapshot written (w.gh())
   const ghs: Record<string, any> = {}; // space -> snapshot
+  const ghIndex = new Set<string>(); // INDEX/GITHUB: the spaces the poller reads
   const admins = new Set<string>(); // global admin role (written outside the hub)
   const agentInvites: Record<string, any> = {}; // code hash -> stored invitation
+  const spaceKeys: Record<string, string> = {}; // space -> wrapped data key (aws.ts: `dek` in SPACE#/META)
   let failNext = !!opts.failPutOnce;
   // Like DynamoDB: hidden system conversations (memory review, topic titling) have no SPACE#/THREAD# index row.
   const listed = (f: any) => !f.memoryReview;
@@ -60,16 +78,52 @@ export function memStore(opts: { failPutOnce?: boolean } = {}) {
     getInstance: async (id) => instances[id] ? structuredClone(instances[id]) : null,
     listSpaces: async () => Object.values(spaces).map(s => structuredClone(s)),
     isAdmin: async (u) => admins.has(u),
-    createSpace: async (s) => { if (spaces[s.id]) return false; spaces[s.id] = structuredClone(s); return true },
+    createSpace: async (s) => { // like aws.ts: the owner's counter under the quota, in the same write
+      if (spaces[s.id]) return false;
+      if (s.owner) {
+        const p = profiles[s.owner] ?? { validated: false, owned: 0 };
+        if (p.quota?.spaces !== undefined && p.owned >= p.quota.spaces) return 'quota';
+        profiles[s.owner] = { ...p, owned: p.owned + 1 };
+      }
+      spaces[s.id] = structuredClone(s); return true;
+    },
     updateSpace: async (s, expected) => {
       const cur = spaces[s.id]; if (!cur || (cur.version ?? 0) !== expected) return false;
-      const { archived, ...rest } = cur; // like DynamoDB: settings only, `github` kept
-      spaces[s.id] = { ...rest, name: s.name, about: s.about, members: s.members, trusted: s.trusted, contributors: s.contributors ?? [], nontech: s.nontech ?? [], admins: s.admins ?? [], agents: s.agents, defaultAgent: s.defaultAgent, names: s.names, roles: s.roles ?? {}, agentRoles: s.agentRoles ?? {}, ...(s.avatars ? { avatars: s.avatars } : {}), ...(s.agentAvatars ? { agentAvatars: s.agentAvatars } : {}), version: s.version, ...(s.archived ? { archived: s.archived } : {}), ...(s.parallel ? { parallel: s.parallel } : rest.parallel ? { parallel: rest.parallel } : {}),
+      const { archived, icon: _icon, ...rest } = cur; // like DynamoDB: settings only, `github` kept
+      spaces[s.id] = { ...rest, name: s.name, about: s.about, members: s.members, trusted: s.trusted, contributors: s.contributors ?? [], nontech: s.nontech ?? [], admins: s.admins ?? [], agents: s.agents, defaultAgent: s.defaultAgent, names: s.names, roles: s.roles ?? {}, agentRoles: s.agentRoles ?? {}, ...(s.avatars ? { avatars: s.avatars } : {}), ...(s.agentAvatars ? { agentAvatars: s.agentAvatars } : {}), ...(s.icon ? { icon: s.icon } : {}), version: s.version, ...(s.archived ? { archived: s.archived } : {}), ...(s.parallel ? { parallel: s.parallel } : rest.parallel ? { parallel: rest.parallel } : {}),
         ...(s.driver ? { driver: s.driver } : {}), ...(s.identities ? { identities: s.identities } : {}), ...(s.repos ? { repos: s.repos } : {}), ...(s.repoOrgs ? { repoOrgs: s.repoOrgs } : {}), ...(typeof s.ci === 'boolean' ? { ci: s.ci } : {}),
         ...(s.memory ? { memory: s.memory } : {}), ...(s.memoryAgent ? { memoryAgent: s.memoryAgent } : {}), ...(typeof s.memoryHidden === 'boolean' ? { memoryHidden: s.memoryHidden } : {}),
-        ...(s.memoryBatch ? { memoryBatch: s.memoryBatch } : {}), ...(s.memoryCompact ? { memoryCompact: s.memoryCompact } : {}), ...(s.tagMax !== undefined ? { tagMax: s.tagMax } : {}), ...(s.relayMax !== undefined ? { relayMax: s.relayMax } : {}), ...(s.modulesOff ? { modulesOff: s.modulesOff } : rest.modulesOff ? { modulesOff: rest.modulesOff } : {}) };
+        ...(s.memoryBatch ? { memoryBatch: s.memoryBatch } : {}), ...(s.memoryCompact ? { memoryCompact: s.memoryCompact } : {}), ...(s.tagMax !== undefined ? { tagMax: s.tagMax } : {}), ...(s.relayMax !== undefined ? { relayMax: s.relayMax } : {}), ...(typeof s.logsAgent === 'string' ? { logsAgent: s.logsAgent } : {}), ...(s.modulesOff ? { modulesOff: s.modulesOff } : rest.modulesOff ? { modulesOff: rest.modulesOff } : {}), ...(s.modulesIn ? { modulesIn: s.modulesIn } : rest.modulesIn ? { modulesIn: rest.modulesIn } : {}), ...(s.approvals ? { approvals: s.approvals } : rest.approvals ? { approvals: rest.approvals } : {}), ...(s.agentOwners ? { agentOwners: s.agentOwners } : rest.agentOwners ? { agentOwners: rest.agentOwners } : {}) };
       return true;
     },
+    putEmailInvite: async (i) => { emailInvites[`${i.space}|${i.email}`] = structuredClone(i) },
+    listEmailInvites: async (sp) => Object.values(emailInvites).filter(i => i.space === sp).sort((a, b) => a.email.localeCompare(b.email)).map(i => structuredClone(i)),
+    emailInvitesOf: async (u) => Object.values(emailInvites).filter(i => i.user === u).sort((a, b) => a.space.localeCompare(b.space)).map(i => structuredClone(i)),
+    takeEmailInvite: async (sp, email, u) => { const k = `${sp}|${email}`; if (emailInvites[k]?.user !== u) return false; delete emailInvites[k]; return true },
+    bumpRate: async (pk, sk, max) => { const k = `${pk}|${sk}`; if ((rates[k] ?? 0) >= max) return false; rates[k] = (rates[k] ?? 0) + 1; return true },
+    listPilots: async () => Object.values(pilots).sort((a, b) => a.sk.localeCompare(b.sk)).map(p => structuredClone(p)),
+    setPilotAccepted: async (id, account, at) => { const p = pilots[id]; if (!p) return false; delete p.ttl; Object.assign(p, { status: 'accepted', account, acceptedAt: at }); return true },
+    getProfile: async (u) => profiles[u] ? structuredClone(profiles[u]) : null,
+    getAgentOwner: async (a) => agentOwners[a]?.owner ?? null,
+    ownedAgents: async (u) => Object.entries(agentOwners).filter(([, o]) => o.owner === u).map(([agent, o]) => ({ agent, at: o.at })).sort((a, b) => a.at - b.at),
+    claimAgent: async (a, owner, at) => { if (agentOwners[a]) return agentOwners[a].owner === owner; agentOwners[a] = { owner, at }; return true },
+    releaseAgent: async (a, owner) => { if (agentOwners[a]?.owner === owner) delete agentOwners[a] },
+    putAgentAsk: async (a) => { agentAsks[`${a.space}|${a.agent}`] = structuredClone(a) },
+    listAgentAsks: async (sp) => Object.values(agentAsks).filter(a => a.space === sp).map(a => structuredClone(a)),
+    takeAgentAsk: async (sp, a, by) => { const k = `${sp}|${a}`; if (agentAsks[k]?.by !== by) return false; delete agentAsks[k]; return true },
+    putProfile: async (u, p) => { profiles[u] = { validated: p.validated, ...(p.quota?.spaces !== undefined ? { quota: { spaces: p.quota.spaces } } : {}), owned: profiles[u]?.owned ?? 0 } },
+    setSpaceOwner: async (sp, owner, from) => { // like aws.ts: owner, counters and quota in one write
+      const s = spaces[sp]; if (!s || (s.owner ?? null) !== from) return 'stale';
+      if (owner === from) return 'ok';
+      const p = profiles[owner] ?? { validated: false, owned: 0 };
+      if (p.quota?.spaces !== undefined && p.owned >= p.quota.spaces) return 'quota';
+      s.owner = owner; profiles[owner] = { ...p, owned: p.owned + 1 };
+      if (from !== null) profiles[from] = { ...(profiles[from] ?? { validated: false, owned: 0 }), owned: (profiles[from]?.owned ?? 0) - 1 };
+      return 'ok';
+    },
+    getSpaceKey: async (s) => spaceKeys[s] ?? null,
+    putSpaceKey: async (s, k) => { if (!spaces[s] || spaceKeys[s]) return false; spaceKeys[s] = k; return true },
+    setSpaceGitlab: async (s, on) => { const sp = spaces[s]; if (!sp) return; if (on) sp.gitlab = true; else delete sp.gitlab; },
     setProfile: async (s, u, name, role, avatar) => {
       const sp = spaces[s]; if (!sp || !sp.members.includes(u)) return false;
       sp.names = { ...(sp.names ?? {}), [u]: name };
@@ -124,7 +178,7 @@ export function memStore(opts: { failPutOnce?: boolean } = {}) {
     lastMessages: async (thread, k, before) => { const all = msgs.filter(m => m.thread === thread); const i = before ? all.findIndex(m => m.id === before) : -1; return (i >= 0 ? all.slice(0, i) : before ? [] : all).slice(-k) },
     // Like the store: one space = only that space (Queries), several = every space (the Scan: the router must filter by membership).
     searchCorpus: async (sp) => { searchReads.push([...sp]); const keep = (s: string) => sp.length !== 1 || s === sp[0];
-      return { threads: Object.values(threads).filter(listed).filter((f: any) => keep(f.space)).map((f: any) => ({ id: f.id, space: f.space, title: f.title, kind: f.kind, updatedAt: f.updatedAt })),
+      return { threads: Object.values(threads).filter(listed).filter((f: any) => keep(f.space)).map((f: any) => ({ id: f.id, space: f.space, title: f.title, kind: f.kind, updatedAt: f.updatedAt, ...(f.access ? { access: f.access } : {}) })),
       messages: msgs.filter(m => keep(threads[m.thread]?.space)).map(m => ({ id: m.id, thread: m.thread, author: m.author, type: m.type, text: m.text, files: m.files, at: m.at })) } },
     // Like the GSI byActivity: updatedAt descending (id on a tie), strictly after the cursor, `next` when the limit is hit.
     pageThreads: async (s, limit, after) => {
@@ -136,7 +190,8 @@ export function memStore(opts: { failPutOnce?: boolean } = {}) {
     },
     activeThreads: async (s) => Object.values(threads).filter((f: any) => f.space === s && listed(f) && (f.state === 'you' || f.state === 'run') && !f.archived).map((f: any) => publicThread(f)),
     threadsByIds: async (s, ids) => [...new Set(ids)].map(i => threads[i]).filter((f: any) => f && f.space === s && listed(f)).map((f: any) => publicThread(f)),
-    listThreads: async (s, since) => Object.values(threads).filter((f: any) => f.space === s && listed(f) && f.updatedAt >= since).map((f: any) => publicThread(f)),
+    // Same projection as aws.ts listThreads: a field read from this list but missing there stays red here too.
+    listThreads: async (s, since) => Object.values(threads).filter((f: any) => f.space === s && listed(f) && f.updatedAt >= since).map((f: any) => listedOnly(publicThread(f))),
     threadActivity: async (id) => ({ ...(threads[id]?.opener ? { opener: threads[id].opener } : {}),
       messages: msgs.filter(m => m.thread === id).map(m => ({ id: m.id, kind: m.author.kind, author: m.author.id, at: m.at, ...(m.propose?.thread ? { card: m.propose.thread } : {}),
       ...(m.propose?.status === 'open' && !m.propose.thread ? { proposed: { title: m.propose.title, ...(m.propose.by ? { by: m.propose.by } : {}) } } : {}) })) }),
@@ -146,12 +201,19 @@ export function memStore(opts: { failPutOnce?: boolean } = {}) {
     claimAttachment: async (i, m) => { if (!atts[i] || (atts[i].msg && atts[i].msg !== m)) return false; atts[i].msg = m; return true },
     getGithub: async (sp) => structuredClone(ghs[sp] ?? null),
     putGithub: async (x) => { gh = x; ghs[x.space] = structuredClone(x) },
+    setSpaceGithub: async (sp, g) => { const s = spaces[sp]; if (!s) return false; if (g) s.github = structuredClone(g); else delete s.github; ghIndex.delete(sp); if (g) ghIndex.add(sp); return true },
     putSummary: async (x) => { if (summaries[x.thread] && summaries[x.thread].at >= x.at) return false; summaries[x.thread] = x; return true },
     listPins: async (u, s) => Object.entries(pins).filter(([k, p]) => k.startsWith(`${u}|`) && p.space === s).map(([, p]) => ({ ...p })),
     listReactions: async (thread) => Object.values(reacts).filter((x: any) => x.thread === thread).map((x: any) => ({ ...x })),
     putReaction: async (x) => { const k = `${x.thread}|${x.msg}|${x.emoji}|${x.user}`; if (reacts[k] && reacts[k].at >= x.at) return false; reacts[k] = { ...x }; return true },
     getMessage: async (thread, id) => structuredClone(msgs.find(m => m.thread === thread && m.id === id) ?? null),
     setSubtopic: async (thread, id, topic) => { const m = msgs.find(x => x.thread === thread && x.id === id); if (!m || m.subtopic) return false; m.subtopic = topic; return true },
+    pollWrite: async (thread, id, w) => {
+      const m = msgs.find(x => x.thread === thread && x.id === id), p = m?.ask?.poll;
+      if (!m || !p?.votes || p.closed) return null;
+      if ('key' in w) p.votes[w.key] = structuredClone(w.vote); else p.closed = { ...w.closed };
+      m.rev = (m.rev ?? 0) + 1; return structuredClone(m);
+    },
     deleteMessage: async (thread, id) => { const i = msgs.findIndex(m => m.thread === thread && m.id === id); if (i >= 0) msgs.splice(i, 1) },
     eraseMessage: async (thread, id, rev, deleted) => {
       const i = msgs.findIndex(m => m.thread === thread && m.id === id);
@@ -170,6 +232,8 @@ export function memStore(opts: { failPutOnce?: boolean } = {}) {
     mutedIn: async (s) => Object.entries(mutes).filter(([k, m]) => k.endsWith(`|${s}`) && m.on).map(([k]) => k.slice(0, -s.length - 1)),
     mutesOf: async (u, ss) => [...new Set(ss)].filter(s => `${u}|${s}` in mutes).map(s => ({ ...mutes[`${u}|${s}`] })),
     putMute: async (u, m) => { const k = `${u}|${m.space}`; if (mutes[k] && mutes[k].at >= m.at) return false; mutes[k] = { ...m }; return true },
+    getSpaceGroups: async (u) => spGroups[u] ? structuredClone(spGroups[u]) : null,
+    putSpaceGroups: async (u, g) => { if (spGroups[u] && spGroups[u].at >= g.at) return false; spGroups[u] = structuredClone(g); return true },
     issueThreads: async (s) => Object.fromEntries(Object.entries(issueIdx).filter(([k]) => k.startsWith(`${s}|`)).map(([k, v]) => [k.slice(s.length + 1), v])),
     // Like the conditional put: the first writer wins, the others get its thread.
     claimIssueThread: async (s, key, thread) => issueIdx[`${s}|${key}`] ??= thread,
@@ -217,6 +281,11 @@ export function memStore(opts: { failPutOnce?: boolean } = {}) {
     listPushes: async (u) => Object.values(pushes[u] ?? {}).map(x => structuredClone(x)),
     putPush: async (u, x) => { (pushes[u] ??= {})[x.id] = structuredClone(x) },
     deletePush: async (u, id) => { delete pushes[u]?.[id] },
+    putNotifs: async (us, n) => { for (const u of new Set(us)) (notifs[u] ??= {})[n.id] = { ...structuredClone(n), ttl: Math.floor((n.at + NOTIF_TTL_MS) / 1000) } },
+    listNotifs: async (u, limit) => Object.values(notifs[u] ?? {}).sort((a, b) => a.id < b.id ? 1 : -1).slice(0, limit).map(({ ttl: _t, ...n }) => structuredClone(n)),
+    readNotif: async (u, id) => { const n = notifs[u]?.[id]; if (!n) return false; n.read = true; return true },
+    notifSeen: async (u) => notifSeenAt[u] ?? 0,
+    putNotifSeen: async (u, at) => { if ((notifSeenAt[u] ?? 0) >= at) return false; notifSeenAt[u] = at; return true },
     putPreview: async (x) => { previews[x.session] = structuredClone(x) },
     getPreview: async (k) => previews[k] ? structuredClone(previews[k]) : null,
     deletePreview: async (k) => { delete previews[k] },
@@ -234,6 +303,9 @@ export function memStore(opts: { failPutOnce?: boolean } = {}) {
     putBgWatch: async (x) => { bgWatches[x.thread] = structuredClone(x) },
     listBgWatches: async () => Object.values(bgWatches).map(x => structuredClone(x)),
     deleteBgWatch: async (th, d) => { if (!bgWatches[th] || (d !== null && bgWatches[th].deadline !== d)) return false; delete bgWatches[th]; return true },
+    putTurnWatch: async (x) => { turnWatches[`${x.thread}#${x.agent}`] = structuredClone(x) },
+    listTurnWatches: async () => Object.values(turnWatches).map(x => structuredClone(x)),
+    deleteTurnWatch: async (th, a, since) => { const k = `${th}#${a}`; if (!turnWatches[k] || (since !== null && turnWatches[k].since !== since)) return false; delete turnWatches[k]; return true },
     deleteCiWatch: async (th, r, sha) => { const k = `${th}#${r}`; if (ciWatches[k]?.sha !== sha) return false; delete ciWatches[k]; return true },
     listMemory: async (sp) => Object.values(memory).filter((x: any) => x.space === sp).map((x: any) => structuredClone(x)),
     getMemory: async (sp, id) => memory[`${sp}|${id}`] ? structuredClone(memory[`${sp}|${id}`]) : null,
@@ -253,5 +325,5 @@ export function memStore(opts: { failPutOnce?: boolean } = {}) {
     setMemoryPending: async (sp, n) => { spaces[sp].memPending = n },
     putMemory: async (x, expected) => { const k = `${x.space}|${x.id}`; if ((memory[k] ? memory[k].version : null) !== expected) return false; memory[k] = structuredClone(x); return true },
   };
-  return { store, spaces, instances, subs, seenAt, instConns, threads, msgs, searchReads, summaries, atts, exch, pins, mutes, seenM, reacts, locks, resources, issueIdx, flowRecs, previews, visitors, pushes, ciWatches, bgWatches, events, memory, memcfg, memvocab, flowcfg, flowPilots, flowLive, flowWake, agentTopics, flowStat, routines, applets, items, signals, radarcfg, hiddenCost, flowGit, admins, agentInvites, gh: () => gh };
+  return { store, profiles, pilots, agentOwners, agentAsks, emailInvites, rates, spaces, instances, subs, seenAt, instConns, threads, msgs, searchReads, summaries, atts, exch, pins, mutes, seenM, reacts, locks, resources, issueIdx, flowRecs, previews, visitors, pushes, notifs, notifSeenAt, ciWatches, bgWatches, turnWatches, events, memory, memcfg, memvocab, flowcfg, flowPilots, flowLive, flowWake, agentTopics, flowStat, routines, applets, items, signals, radarcfg, hiddenCost, flowGit, admins, agentInvites, ghIndex, gh: () => gh };
 }

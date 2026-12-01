@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { bumpMru, parseMru, switchMod, spaceIndex, isHelp, startSwitch, stepSwitch, MRU_KEEP, SWITCH_SHOWN, type Keys } from '../src/shortcuts.ts';
+import { bumpMru, parseMru, switchMod, spaceIndex, isHelp, isSpacePicker, pickerOrder, pickerStart, filterSpaces, startSwitch, stepSwitch, MRU_KEEP, SWITCH_SHOWN, type Keys } from '../src/shortcuts.ts';
 
 const k = (key: string, m: Partial<Keys> = {}): Keys => ({ key, ctrlKey: false, altKey: false, metaKey: false, shiftKey: false, ...m });
 
@@ -70,4 +70,37 @@ test('stepSwitch: Tab next, Shift+Tab back, wrapping around', () => {
   assert.equal(stepSwitch(s, false).i, 2);
   assert.equal(stepSwitch(stepSwitch(s, false), false).i, 0);
   assert.equal(stepSwitch({ ...s, i: 0 }, true).i, 2);
+});
+
+test('isSpacePicker: ⌘P on a Mac, Ctrl+P elsewhere, nothing else', () => {
+  assert.ok(isSpacePicker(k('p', { metaKey: true }), true));
+  assert.ok(isSpacePicker(k('P', { metaKey: true }), true)); // caps lock
+  assert.ok(isSpacePicker(k('p', { ctrlKey: true }), false));
+  assert.ok(!isSpacePicker(k('p', { ctrlKey: true }), true));
+  assert.ok(!isSpacePicker(k('p', { metaKey: true, shiftKey: true }), true));
+  assert.ok(!isSpacePicker(k('p', { metaKey: true, altKey: true }), true));
+  assert.ok(!isSpacePicker(k('p'), true));
+});
+
+test('pickerOrder: recent spaces first, the others in sidebar order, gone ones dropped', () => {
+  assert.deepEqual(pickerOrder(['c', 'gone', 'a'], ['a', 'b', 'c', 'd']), ['c', 'a', 'b', 'd']);
+  assert.deepEqual(pickerOrder([], ['a', 'b']), ['a', 'b']);
+  assert.deepEqual(pickerOrder(['a', 'a'], ['a', 'b']), ['a', 'b']);
+});
+
+test('pickerStart: the previous space when the first is on screen, else the first', () => {
+  assert.equal(pickerStart(['c', 'a', 'b'], 'c'), 1);
+  assert.equal(pickerStart(['c', 'a', 'b'], null), 0);   // from Now: the last space opened
+  assert.equal(pickerStart(['c', 'a', 'b'], 'b'), 0);
+  assert.equal(pickerStart(['c'], 'c'), 0);               // alone: itself
+});
+
+test('filterSpaces: every word in the name or the id, accents and case ignored, order kept', () => {
+  const s = [{ id: 'r-d', name: 'R&D' }, { id: 'famille', name: 'Famille' }, { id: 'orion', name: 'Écoles Orion' }];
+  assert.deepEqual(filterSpaces(s, 'ecol').map(x => x.id), ['orion']);
+  assert.deepEqual(filterSpaces(s, 'FAM').map(x => x.id), ['famille']);
+  assert.deepEqual(filterSpaces(s, 'r-d').map(x => x.id), ['r-d']);       // by id
+  assert.deepEqual(filterSpaces(s, 'orion ecoles').map(x => x.id), ['orion']);
+  assert.deepEqual(filterSpaces(s, '  ').map(x => x.id), ['r-d', 'famille', 'orion']);
+  assert.deepEqual(filterSpaces(s, 'zzz'), []);
 });

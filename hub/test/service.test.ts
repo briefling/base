@@ -17,6 +17,8 @@ test('data folder per platform, BRIEFLING_DATA first', () => {
 test('cli arguments: commands, --port and --data, refusals', () => {
   assert.deepEqual(parseArgs([]), { cmd: 'start' });
   assert.deepEqual(parseArgs(['install', '--port', '9000', '--data', '/d']), { cmd: 'install', port: '9000', data: '/d' });
+  assert.deepEqual(parseArgs(['--master-key', '/k/master.key']), { cmd: 'start', masterKey: '/k/master.key' });
+  assert.throws(() => parseArgs(['--master-key']), /needs a value/);
   assert.deepEqual(parseArgs(['--version']), { cmd: 'version' });
   for (const bad of [['--port', '99999'], ['--port', 'x'], ['--port'], ['--data', '--port'], ['rm', '-rf'], ['start', 'url'], ['--token', 'x']])
     assert.throws(() => parseArgs(bad), Error, bad.join(' '));
@@ -44,9 +46,11 @@ test('systemd unit: quoted words, % and $ escaped, no line break injection', () 
   assert.throws(() => systemdUnit({ ...spec, env: { A: 'x\nExecStartPre=/bin/evil' } }), /line break/);
 });
 
-test('service env: PATH and BRIEFLING_* of the installing shell, the data folder fixed, nothing else', () => {
+test('service env: PATH, BRIEFLING_* and NODE_EXTRA_CA_CERTS of the installing shell, the data folder fixed, nothing else', () => {
   const e = serviceEnv({ env: { PATH: '/p', HOME: '/h', AWS_SECRET_ACCESS_KEY: 's', BRIEFLING_PORT: '9000', BRIEFLING_DATA: '/old' }, dataDir: '/d', cwd: '/w' });
   assert.deepEqual(e, { PATH: '/p', BRIEFLING_PORT: '9000', BRIEFLING_DATA: '/d', BRIEFLING_AGENT_CWD: '/w', BRIEFLING_SERVICE: '1' });
+  // the internal CA of a self-hosted GitLab, read by Node at start: the service must start with it too
+  assert.equal(serviceEnv({ env: { PATH: '/p', NODE_EXTRA_CA_CERTS: '/etc/ssl/corp-ca.pem' }, dataDir: '/d', cwd: '/w' }).NODE_EXTRA_CA_CERTS, '/etc/ssl/corp-ca.pem');
 });
 
 for (const platform of ['linux', 'darwin'] as const) test(`install / uninstall on ${platform}: program copied, unit 0600, service loaded`, () => {

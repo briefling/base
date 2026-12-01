@@ -1,5 +1,6 @@
 // Sidebar "working" dot: DOM-free rule, tested in client/test.
 import type { PublicThread } from '../../protocol/frames.ts';
+import type { Presence } from '../../protocol/presence.ts';
 
 /**
  * Conversations of the space with an agent at work, counted apart because each has its own sidebar entry:
@@ -19,10 +20,23 @@ export function busyCounts(threads: Iterable<PublicThread>, space: string): { th
 
 /**
  * Agents working in a conversation, for the « X is working… » line and chip: the hub lists them (`working`, several
- * agents can be called in a topic, or by a mention in a thread); else, in a thread, its owner while the turn runs.
+ * agents can be called in a topic, or by a mention in a thread, and the owner of a thread whose turn runs); else (older
+ * hub), in a thread, its owner while the turn runs. `working` counts even when the state is no longer `run`: a card
+ * posted mid-turn makes it `you` (pendingAsk wins in hub/src/state.ts) while the agent still writes, and the line must
+ * stay. A `calm` conversation shows nobody.
  */
 export const workingAgents = (f: Pick<PublicThread, 'state' | 'owner' | 'working'>): string[] =>
-  f.state !== 'run' ? [] : f.working?.length ? f.working : [f.owner];
+  f.state === 'calm' ? [] : f.working?.length ? f.working : f.state === 'run' ? [f.owner] : [];
+
+/**
+ * Agents among `agents` (in a turn) that the space's presence no longer lists: shown « disconnected », not « working »
+ * (the hub ends such a turn after its grace, hub/src/background.ts pollLostTurns). None before the first presence list.
+ */
+export const offAgents = (agents: readonly string[], list: readonly Pick<Presence, 'id'>[] | undefined): string[] =>
+  list ? agents.filter(a => !list.some(x => x.id === a)) : [];
+
+/** An agent's turn is on in this conversation: a thread's turn (`state`), or an agent called in a topic or by a mention (`working`). */
+export const turnOn = (f: Pick<PublicThread, 'state' | 'working'>): boolean => f.state === 'run' || !!f.working?.length;
 
 /** Tool phrase of one agent in one conversation (`thread.status`; `rev` only compares within one agent's instance). */
 export const statusKey = (thread: string, agent: string) => `${thread}\n${agent}`;

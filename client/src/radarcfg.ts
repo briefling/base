@@ -1,7 +1,8 @@
 // Settings › Radar: the form (settings + the profile to validate, one item per line) and its frames (pure, tested).
 // Rules in protocol/radar.ts (radarSettingsIn, profileIn): the hub checks the same ones again.
-import { RADAR_RUN_MS, profileIn, type RadarConfig, type RadarDetectors, type RadarProfile, type RadarRhythm } from '../../protocol/radar.ts';
+import { PROFILE_LISTS, RADAR_RUN_MS, listHardMax, profileIn, profileIssues, type ProfileIssue, type ProfileList, type RadarConfig, type RadarDetectors, type RadarProfile, type RadarRhythm } from '../../protocol/radar.ts';
 import { detectorsOf } from '../../protocol/radar.ts';
+import type { Key, Params } from './i18n.ts';
 
 export interface RadarForm {
   version: number; agent: string; detectors: RadarDetectors; rhythm: RadarRhythm;
@@ -21,7 +22,7 @@ export function radarForm(c: RadarConfig, defaultAgent: string, agents: string[]
     product: p?.product ?? '', competitors: lines(p?.competitors), tech: lines(p?.tech), sources: lines(p?.sources), ignore: lines(p?.ignore) };
 }
 
-export type ProfileList = 'competitors' | 'tech' | 'sources' | 'ignore';
+export type { ProfileList };
 /** What a waiting correction changes in the validated profile: per list, lines added and removed; product reworded. */
 export interface ProfileDiff { product: boolean; lists: { list: ProfileList; added: string[]; removed: string[] }[] }
 export function profileDiff(c: RadarConfig): ProfileDiff | null {
@@ -37,6 +38,23 @@ export function profileDiff(c: RadarConfig): ProfileDiff | null {
 /** The edited profile, or null if the hub would refuse it (too many lines, an item too long, a non-https source). */
 export const formProfile = (f: RadarForm): RadarProfile | null =>
   profileIn({ product: f.product, competitors: items(f.competitors), tech: items(f.tech), sources: items(f.sources), ignore: items(f.ignore) });
+
+/** What the hub would refuse in the edited profile, per field and rule; line numbers are the textarea's. */
+export const profileErrors = (f: RadarForm): ProfileIssue[] =>
+  profileIssues({ product: f.product, competitors: f.competitors.split('\n'), tech: f.tech.split('\n'), sources: f.sources.split('\n'), ignore: f.ignore.split('\n') });
+
+/**
+ * One issue in words: the field, then the rule (« Competitors: line 3 too long (160 characters max) »). `tr` = the
+ * app's `t` (a parameter so the tests run it in both languages).
+ */
+export const issueText = (i: ProfileIssue, tr: (k: Key, p?: Params) => string) =>
+  tr(`rc_e_${i.code}` as Key, { field: tr(`rc_${i.field}` as Key), ...('line' in i ? { line: i.line } : {}), ...('n' in i ? { n: i.n } : {}), ...('max' in i ? { max: i.max } : {}) });
+
+/** Counter under a list: lines filled, advised size, hard cap; `long` past the advised size (a warning, not a refusal). */
+export function listCount(f: RadarForm, list: ProfileList) {
+  const n = items(f[list]).length, max = PROFILE_LISTS[list], hard = listHardMax(list);
+  return { n, max, hard, long: n > max && n <= hard, over: n > hard };
+}
 
 /** What blocks a save (null = ready): a rhythm needs a validated profile, or this save validates one. */
 export function radarFormError(f: RadarForm, c: RadarConfig, validating: boolean): 'profile' | 'no_profile' | null {

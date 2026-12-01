@@ -64,15 +64,21 @@ export interface Applet extends AppletDraft {
   by: string;      // the lead who saved it last
   at: number;
   version: number;
-  // Who launches it: missing = the leads and the contributors of the space (default), true = the leads only.
-  // Chosen by the lead who saves a new applet, changed in the Applets menu (`applet.set`).
+  // Who launches it: missing = the leads and the contributors of the space (default), `leadsOnly` = the leads only,
+  // `members` = every member of the space too (« Point d'équipe », for this applet only). Never
+  // both. Chosen by the lead who saves a new applet, changed in the Applets menu (`applet.set`).
   leadsOnly?: true;
+  members?: true;
 }
-/** Who may launch `a`: a lead always, a contributor unless the applet is for leads only. */
-export const canLaunch = (a: Pick<Applet, 'leadsOnly'>, role: 'lead' | 'contributor' | null) => role === 'lead' || (role === 'contributor' && !a.leadsOnly);
+/** A person's role for applets: lead (`trusted`), contributor, member of the space, or none. */
+export type AppletRole = 'lead' | 'contributor' | 'member' | null;
+/** Who may launch `a`: a lead always, a contributor unless it is for leads only, a member when it is open to members. */
+export const canLaunch = (a: Pick<Applet, 'leadsOnly' | 'members'>, role: AppletRole) =>
+  role === 'lead' || (role === 'contributor' && !a.leadsOnly) || (role === 'member' && !!a.members && !a.leadsOnly);
 /** Applet card (`applet.propose`): the draft, the applet it updates (`id`, `version` when proposed), who proposed it,
- * and once a lead saved it, `saved`. */
-export interface AppletCard { draft: AppletDraft; by: string; id?: string; version?: number; why?: string; saved?: { id: string; by: string; at: number } }
+ * and once a lead saved it, `saved`. `members`: the card suggests opening it to members (the saving lead's switch
+ * starts on; the hub's « Point d'équipe » card, hub/src/welcome.ts). */
+export interface AppletCard { draft: AppletDraft; by: string; id?: string; version?: number; why?: string; members?: true; saved?: { id: string; by: string; at: number } }
 
 const AGENT = /^[a-z][a-z0-9_-]{0,31}$/;
 const FIELD_ID = /^[a-z][a-z0-9_]{0,31}$/;
@@ -322,7 +328,8 @@ export function appletPrompt(name: string, instruction: string, by: string, show
   // `topic`: the space has no threads (module off), the run is a Lounge topic: Lounge rules, no turn_outcome, never closed.
   return `Applet "${name}"${id ? ` (id ${id})` : ''} of this space (saved by a lead, launched by ${by} from the Applets menu): this `
     + (topic ? 'Lounge topic was opened for this run (this space has no threads). ' : 'thread was opened for this run. ')
-    + 'Do what the instruction says with the form values below. Deliver the result as a file attached to '
+    + 'Do what the instruction says with the form values below. Deliver the result as the instruction says; a '
+    + 'document goes as a file attached to '
     + (topic ? 'your reply (MEDIA:<path>); Lounge rules apply (no commit, no deploy, no shared resource). If a value is '
       + 'missing or unusable, say so and ask for it. '
       : 'your reply (MEDIA:<path>), then call turn_outcome done: the thread then closes. If a value is missing or unusable, '

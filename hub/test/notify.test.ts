@@ -1,7 +1,7 @@
 // Who gets notified: protocol/notify.ts (Blair's rule, Oct 2026).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PEOPLE_MAX, agentMentionTo, messageTo, unmuted, withPerson, yourTurnFor, yourTurnTo } from '../../protocol/notify.ts';
+import { PEOPLE_MAX, agentMentionTo, messageTo, unmuted, withMentioned, withPerson, yourTurnFor, yourTurnTo } from '../../protocol/notify.ts';
 
 test('notify: withPerson keeps the order of arrival, no duplicate, capped at PEOPLE_MAX', () => {
   assert.deepEqual(withPerson(undefined, 'a'), ['a']);
@@ -60,4 +60,12 @@ test('agentMentionTo: the mentioned members, once per turn', () => {
   assert.deepEqual(agentMentionTo(['a', 'x', 'a'], ['a', 'b'], 10, undefined), ['a'], 'members only, no duplicate');
   assert.deepEqual(agentMentionTo(['a'], ['a'], 10, 10), [], 'this turn already rang');
   assert.deepEqual(agentMentionTo(['a'], ['a'], 20, 10), ['a'], 'a new turn rings again');
+});
+
+test('withMentioned: members only, first mention order, no duplicate, same cap as people', () => {
+  assert.equal(withMentioned(undefined, [], ['u1']), undefined);
+  assert.deepEqual(withMentioned(undefined, ['u2', 'x', 'u1'], ['u1', 'u2']), ['u2', 'u1']);
+  assert.deepEqual(withMentioned(['u1'], ['u1', 'u3'], ['u1', 'u3']), ['u1', 'u3']);
+  const many = Array.from({ length: PEOPLE_MAX }, (_, i) => `p${i}`);
+  assert.equal(withMentioned(many, ['late'], [...many, 'late'])!.length, PEOPLE_MAX);
 });

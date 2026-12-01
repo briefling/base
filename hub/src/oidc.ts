@@ -121,6 +121,7 @@ export function openOidc(db: DatabaseSync, config: OidcConfig, o: { fetch?: Fetc
       async invite(email) { const id = newUserId(); insert.run(id, email.toLowerCase(), null, null, clock(), null); return { id, created: true } },
       async pending() { return new Map((db.prepare('SELECT id, invited FROM oidc_users WHERE sub IS NULL').all() as { id: string; invited: number }[]).map(r => [r.id, r.invited])) },
       async resend(id) { return db.prepare('UPDATE oidc_users SET invited = ? WHERE id = ? AND sub IS NULL').run(clock(), id).changes > 0 },
+      async emails() { return new Map((db.prepare('SELECT id, email FROM oidc_users WHERE email IS NOT NULL').all() as { id: string; email: string }[]).map(r => [r.id, r.email])) },
     },
   };
   return oidc;

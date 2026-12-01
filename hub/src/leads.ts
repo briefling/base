@@ -3,12 +3,13 @@
 // thread on the same subject, and listed, deleted or opened from the Leads view. Gated by the « threads » module: a lead
 // is only worth something if it can become a thread. Plugged in through hub/src/modules.ts.
 import { isGeneralId, topicText, type HubFrame, type LeadDecision, type LeadRecalled, type Message, type Principal } from '../../protocol/frames.ts';
-import { LEADS_MAX, LEAD_TEXT_MAX, leadId, leadMatch, recallLeads, stepKind, type Lead } from '../../protocol/leads.ts';
+import { LEADS_MAX, LEAD_ADD_MAX, LEAD_TEXT_MAX, MANUAL_FROM, OFFERED_KEEP, isManual, leadId, leadMatch, offerLeads, recallLeads, stepKind, type Lead } from '../../protocol/leads.ts';
 import { messageTo, withPerson } from '../../protocol/notify.ts';
 import { mentionedIds } from '../../client/src/recent.ts';
 import { type Deps, type Space, type StoredThread, afterHumanMessage, agentsOf, boardDriven, broadcast, canSee, deliver, humansOf, id as isId, modOn, mutateThread,
   need, peopleOf as threadPeople, publicThread, str, unarchive } from './router.ts';
 import type { HubModule } from './modules.ts';
+import { checkedTags } from './tags.ts';
 
 type Reply = (f: HubFrame) => Promise<boolean>;
 const KIND = 'LEAD';
@@ -27,16 +28,24 @@ const peopleOf = (space: Space) => [...agentsOf(space).map(id => ({ id, name: id
  * leads. Skipped: a line already opened (the button, `nextOpened`) or whose thread already exists (a conversation of the
  * space whose title matches: the next step of a plan, a card opened by hand).
  * Idempotent: a lead's id is its line, a lead already stored is left as it is (its recall stays done).
+ * Reconciled at each close: a lead of this thread whose line the summary no longer gives an agent (done after an aside
+ * answered « go », or opened) leaves the list, and a recall of it elsewhere shows « settled, done in » this thread.
  */
 export async function captureLeads(deps: Deps, space: Space, thread: StoredThread): Promise<Lead[]> {
-  if (!leadsOn(space) || thread.kind === 'topic' || thread.memoryReview || thread.applet || thread.routine || isGeneralId(thread.id)) return [];
+  // A private conversation leaves no lead: the list is the whole space's (hub/src/access.ts).
+  if (!leadsOn(space) || thread.kind === 'topic' || thread.access || thread.memoryReview || thread.applet || thread.routine || isGeneralId(thread.id)) return [];
   const sum = await deps.store.getSummary(thread.id);
   const people = peopleOf(space);
   const lines = (sum?.next_steps ?? []).filter(s => s.what.trim() && s.what.length <= LEAD_TEXT_MAX && stepKind(s.who, people) === 'agent'
     && !thread.nextOpened?.some(n => n.what === s.what));
+  const have = new Map((await list(deps, space.id)).map(l => [l.id, l]));
+  // No summary at all: nothing says the lines changed. A summary without them: its leads were settled here.
+  const keep = new Set(lines.map(s => leadId(thread.id, s.what)));
+  const stale = sum ? [...have.values()].filter(l => l.from === thread.id && !keep.has(l.id)) : [];
+  for (const l of stale) { have.delete(l.id); await settle(deps, space, l, thread.id, thread.owner) }
+  if (stale.length) console.log('leads_reconciled', JSON.stringify({ space: space.id, from: thread.id, n: stale.length }));
   if (!lines.length) return [];
   const others = (await deps.store.listThreads(space.id, 0)).filter(t => t.id !== thread.id && !isGeneralId(t.id));
-  const have = new Map((await list(deps, space.id)).map(l => [l.id, l]));
   const saved: Lead[] = [];
   for (const s of lines) {
     const id = leadId(thread.id, s.what);
@@ -45,12 +54,39 @@ export async function captureLeads(deps: Deps, space: Space, thread: StoredThrea
       tags: thread.tags?.list ?? [] };
     if (await deps.store.putItem(space.id, KIND, lead, null)) { saved.push(lead); have.set(id, lead); }
   }
-  // Past LEADS_MAX the oldest go: a lead nobody took for that long is not worth a recall.
-  const over = [...have.values()].sort((a, b) => a.at - b.at).slice(0, Math.max(0, have.size - LEADS_MAX));
-  for (const l of over) await deps.store.deleteItem(space.id, KIND, l.id);
-  if (saved.length || over.length) await changed(deps, space.id, { leads: saved.filter(l => !over.includes(l)), removed: over.map(l => l.id) });
+  await capped(deps, space.id, have, saved);
   if (saved.length) console.log('leads_saved', JSON.stringify({ space: space.id, from: thread.id, n: saved.length }));
   return saved;
+}
+
+/** Past LEADS_MAX the oldest go (a lead nobody took for that long is not worth a recall), then the views are told. */
+async function capped(deps: Deps, space: string, have: Map<string, Lead>, saved: Lead[]) {
+  const over = [...have.values()].sort((a, b) => a.at - b.at).slice(0, Math.max(0, have.size - LEADS_MAX));
+  for (const l of over) await deps.store.deleteItem(space, KIND, l.id);
+  if (saved.length || over.length) await changed(deps, space, { leads: saved.filter(l => !over.includes(l)), removed: over.map(l => l.id) });
+}
+
+/**
+ * lead.add: a lead notes an idea by hand in the Leads view, attached to no thread (`from` = MANUAL_FROM), so no close
+ * ever reconciles it away (captureLeads only touches its own thread's leads). Recalled, offered, opened, taken and
+ * deleted like the others. Idempotent: its id is the text's hash, the same text twice acks the stored one.
+ */
+async function addLead(deps: Deps, who: Principal, space: Space, f: any, reply: Reply) {
+  const what = typeof f.text === 'string' ? f.text.replace(/\s+/g, ' ').trim() : '';
+  need(!!what && what.length <= LEAD_ADD_MAX);
+  const tags = f.tags === undefined ? [] : await checkedTags(deps, space, f.tags);
+  const ack = () => reply({ v: 2, type: 'ack', client_id: f.client_id, thread: '', msg_id: '' });
+  const id = leadId(MANUAL_FROM, what);
+  const have = new Map((await list(deps, space.id)).map(l => [l.id, l]));
+  if (have.has(id)) return void await ack();
+  need(!!space.defaultAgent, 'no_agent'); // a lead is taken by an agent: none yet in this space
+  const lead: Lead = { id, space: space.id, from: MANUAL_FROM, fromTitle: '', agent: space.defaultAgent!, by: who.id, who: '', what, at: deps.now(), tags, version: 1 };
+  if (await deps.store.putItem(space.id, KIND, lead, null)) {
+    have.set(id, lead);
+    await capped(deps, space.id, have, [lead]);
+    console.log('lead_added', JSON.stringify({ space: space.id, lead: id, by: who.id }));
+  }
+  await ack();
 }
 
 /**
@@ -105,6 +141,55 @@ async function forget(deps: Deps, space: Space, id: string) {
   await changed(deps, space.id, { removed: [id] });
 }
 
+/** Conversations turned private (hub/src/access.ts): their leads leave the space's list, like none was ever saved. */
+export async function forgetLeadsOf(deps: Deps, space: Space, threads: string[]) {
+  const ids = (await list(deps, space.id)).filter(l => threads.includes(l.from)).map(l => l.id);
+  for (const id of ids) await forget(deps, space, id);
+}
+
+/** A lead settled by a thread's work (`by` = its agent): it leaves the list, and the conversation that recalled it, if
+ *  any and still undecided, shows « settled, done in » that thread. */
+async function settle(deps: Deps, space: Space, l: Lead, thread: string, by: string) {
+  await forget(deps, space, l.id);
+  if (l.recalled) await decide(deps, space, l.recalled.thread, l.id, { how: 'settled', by, at: deps.now() }, thread);
+}
+
+/**
+ * Each turn of a work thread, for its agent: the other threads' leads close to it (title, summary so far, this message),
+ * each offered once per thread (`leadsOffered`, kept on the thread: they are what turn_outcome may settle). One read of
+ * the space's leads per delivery; none for a topic, a guest, a hidden run, a board-driven space.
+ */
+export async function offerFor(deps: Deps, space: Space, thread: StoredThread, msg: Message, agent: string): Promise<Lead[]> {
+  if (!leadsOn(space) || thread.kind === 'topic' || agent !== thread.owner || thread.memoryReview || thread.applet || thread.routine
+    || thread.radar || isGeneralId(thread.id)) return [];
+  const pool = await list(deps, space.id);
+  if (!pool.length) return [];
+  const seen = new Set([...(thread.leadsOffered ?? []), ...(thread.leadsRecalled ?? []).map(r => r.id)]);
+  const sum = await deps.store.getSummary(thread.id);
+  const text = [thread.title, sum?.status ?? '', ...(sum?.decisions ?? []), msg.text].join('\n');
+  const got = offerLeads(pool, text, thread.id, seen);
+  if (!got.length) return [];
+  await mutateThread(deps, thread.id, { type: 'noop' }, undefined, undefined,
+    x => ({ ...x, leadsOffered: [...new Set([...(x.leadsOffered ?? []), ...got.map(l => l.id)])].slice(-OFFERED_KEEP) }), false);
+  console.log('leads_offered', JSON.stringify({ space: space.id, thread: thread.id, leads: got.map(l => l.id) }));
+  return got;
+}
+
+/** The leads a thread's agent may settle in its turn_outcome: those offered to it or recalled in it. */
+export const settleable = (thread: StoredThread) => new Set([...(thread.leadsOffered ?? []), ...(thread.leadsRecalled ?? []).map(r => r.id)]);
+
+/** turn_outcome done with `settled_leads` (checked against `settleable` before any write): each lead still there leaves
+ *  the list, its recall elsewhere shows « settled, done in » this thread. Never blocks the closure. */
+export async function settleLeads(deps: Deps, space: Space, thread: StoredThread, ids: string[]) {
+  let n = 0;
+  for (const id of ids) {
+    const l = await deps.store.getItem<Lead>(space.id, KIND, id);
+    if (!l) continue; // deleted or opened meanwhile
+    await settle(deps, space, l, thread.id, thread.owner); n++;
+  }
+  if (n) console.log('leads_settled', JSON.stringify({ space: space.id, thread: thread.id, leads: ids }));
+}
+
 /** A lead's summary line was opened as a thread (`next.open`): it leaves the list; the conversation that recalled it links the thread. */
 export async function dropLead(deps: Deps, space: Space, id: string, opened: string, by: string) {
   const l = await deps.store.getItem<Lead>(space.id, KIND, id);
@@ -117,14 +202,15 @@ export async function dropLead(deps: Deps, space: Space, id: string, opened: str
  *  the conversation that recalled it, else the space's agent. */
 function topicAgent(space: Space, origin: StoredThread | null, conv: StoredThread | null): string {
   const agents = agentsOf(space);
-  return [origin?.owner, conv?.kind === 'thread' || conv?.kind === undefined ? conv?.owner : undefined].find(a => a && agents.includes(a)) ?? space.defaultAgent;
+  return [origin?.owner, conv?.kind === 'thread' || conv?.kind === undefined ? conv?.owner : undefined].find(a => a && agents.includes(a)) ?? space.defaultAgent ?? '';
 }
 
 /** The lead's ask in a topic opened from a lead (never stored): its view in one message, then a wait. */
 export function leadTopicGo(topic: StoredThread, by: string, first: Message, fromTitle: string, from: string, deps: Pick<Deps, 'newId' | 'now'>): Message {
   return { id: deps.newId(), thread: topic.id, author: { kind: 'human', id: by }, type: 'text', at: deps.now(),
-    text: `Topic opened from a pending lead: a step planned when the thread "${fromTitle.replace(/\s+/g, ' ').slice(0, 120)}" (id ${from}) closed, `
-      + 'never started. We discuss it before acting. Post your view in one message: is it still needed, what it involves, '
+    text: (from === MANUAL_FROM ? 'Topic opened from a pending lead: an idea a lead noted by hand in the Leads view, attached to no thread. '
+      : `Topic opened from a pending lead: a step planned when the thread "${fromTitle.replace(/\s+/g, ' ').slice(0, 120)}" (id ${from}) closed, never started. `)
+      + 'We discuss it before acting. Post your view in one message: is it still needed, what it involves, '
       + 'the risks, what you recommend. Then wait for the team: start no work and open no thread on your own.\n\n' + first.text };
 }
 
@@ -153,7 +239,7 @@ async function openTopic(deps: Deps, who: Principal, space: Space, f: any, reply
     }
   } else if (!(await decide(deps, space, conv!.id, rec!.id, { how: 'topic', by: who.id, at: deps.now() }, topicId)))
     return void await ack((await deps.store.getThread(conv!.id))?.leadsRecalled?.find(r => r.id === rec!.id)?.thread ?? '');
-  const origin = await deps.store.getThread(src.from);
+  const origin = isManual(src) ? null : await deps.store.getThread(src.from);
   const from = origin?.space === space.id ? origin.id : undefined;
   const topic = await mutateThread(deps, null, { type: 'human.post', trusted: true },
     { id: topicId, space: space.id, title: src.what.replace(/\s+/g, ' ').trim().slice(0, 80), owner: topicAgent(space, origin, conv), kind: 'topic', author: who.id,
@@ -232,6 +318,7 @@ async function human(deps: Deps, who: Principal, f: any, reply: Reply) {
     const leads = (await withTags(deps, space.id, await list(deps, space.id))).sort((a, b) => b.at - a.at);
     return void await reply({ v: 2, type: 'lead.list', client_id: f.client_id, space: space.id, leads });
   }
+  if (f.type === 'lead.add') return await addLead(deps, who, await spaceOf(deps, who, f, true), f, reply);
   if (f.type === 'lead.delete' || f.type === 'lead.open' || f.type === 'lead.take') {
     const space = await spaceOf(deps, who, f, true);
     need(str(f.id, 200) && (f.thread === undefined || isId(f.thread)));
@@ -240,7 +327,7 @@ async function human(deps: Deps, who: Principal, f: any, reply: Reply) {
     const l = await deps.store.getItem<Lead>(space.id, KIND, f.id); need(!!l, 'not_found');
     await forget(deps, space, l!.id);
     if (l!.recalled) await decide(deps, space, l!.recalled.thread, l!.id, { how: 'dropped', by: who.id, at: deps.now() });
-    return void await reply({ v: 2, type: 'ack', client_id: f.client_id, thread: l!.from, msg_id: '' });
+    return void await reply({ v: 2, type: 'ack', client_id: f.client_id, thread: isManual(l!) ? '' : l!.from, msg_id: '' });
   }
   need(false, 'unknown_type');
 }

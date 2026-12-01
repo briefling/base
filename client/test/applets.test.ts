@@ -51,6 +51,7 @@ test('description, emoji (one pictograph, sequences included) and who launches',
   assert.equal(appletIn({ ...base, emoji: 'AB' }), null);
   assert.equal(appletIn({ ...base, description: 'a\nb' }), null);
   assert.equal(appletIn({ ...base, description: 'x'.repeat(201) }), null);
+  assert.deepEqual([canLaunch({}, 'member'), canLaunch({ members: true }, 'member'), canLaunch({ members: true }, 'contributor'), canLaunch({ members: true }, null)], [false, true, true, false], 'members: only when open to them');
   assert.deepEqual([canLaunch({}, 'lead'), canLaunch({}, 'contributor'), canLaunch({}, null), canLaunch({ leadsOnly: true }, 'contributor'), canLaunch({ leadsOnly: true }, 'lead')],
     [true, true, false, false, true]);
 });

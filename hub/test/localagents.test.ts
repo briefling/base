@@ -2,7 +2,7 @@
 // line and the child's environment. The launch itself is proven by test/e2e-standalone.ts (a fake ACP agent through uvx).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -54,6 +54,18 @@ test('scan: cursor-agent preferred over agent; an adapter-based CLI without npx 
   assert.deepEqual(s.agents.map(x => [x.id, x.bin, x.missing ?? '']), [['codex', 'codex', 'npx'], ['cursor', 'cursor-agent', '']]);
   assert.equal(s.uv, false);
   assert.deepEqual((await scan({ path: '', ports: closed })).agents, []);
+});
+
+test('scan: Grok Build; its installer\'s `agent` link is grok, not Cursor; a real Cursor `agent` still counts', { skip: process.platform === 'win32' }, async () => {
+  const gk = join(dir, 'gk'), cu = join(dir, 'cu');
+  bin(join(gk, 'dl'), 'grok-linux'); mkdirSync(gk, { recursive: true });
+  symlinkSync(join(gk, 'dl', 'grok-linux'), join(gk, 'grok')); symlinkSync(join(gk, 'dl', 'grok-linux'), join(gk, 'agent'));
+  const s = await scan({ path: gk, ports: closed, allow: true });
+  assert.deepEqual(s.agents.map(x => [x.id, x.command.join(' ')]), [['grok', 'grok agent --always-approve stdio']]);
+  bin(cu, 'agent'); // Cursor's, first on the PATH: `agent` runs Cursor, so both are listed
+  assert.deepEqual((await scan({ path: [cu, gk].join(':'), ports: closed })).agents.map(x => [x.id, x.bin]), [['grok', 'grok'], ['cursor', 'agent']]);
+  // grok's link first: `agent` would run grok, Cursor is not there
+  assert.deepEqual((await scan({ path: [gk, cu].join(':'), ports: closed })).agents.map(x => x.id), ['grok']);
 });
 
 test('scan: the local-model agents (maki, pi through its pinned adapter, opencode, goose, Qwen Code, Mistral Vibe)', { skip: process.platform === 'win32' }, async () => {

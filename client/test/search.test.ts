@@ -63,3 +63,9 @@ test('jumpTarget: an answer scrolls to its question card; moveSel wraps', () => 
   assert.equal(jumpTarget([], 'zz'), 'zz');
   assert.equal(moveSel(0, 3, -1), 2); assert.equal(moveSel(2, 3, 1), 0); assert.equal(moveSel(0, 0, 1), -1);
 });
+
+test('fold: the whole-text path gives the code-point result (accents, ligatures, emoji, combining marks, final sigma)', () => {
+  for (const s of ['Évènement À l’ÉTÉ', 'ﬁn Œuvre ß', 'e\u0301te\u0301 👍🏽 naïve', 'ΟΔΟΣ Σ σ ς', 'İstanbul', 'ǅ ǈ', 'a\u0308\u0323b', ''])
+    assert.equal(fold(s), foldMap(s).text, s);
+  assert.equal(fold('ΟΔΟΣ'), 'οδοσ', 'Σ never turns into a final ς: query and text fold alike');
+});

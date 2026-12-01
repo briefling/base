@@ -1,13 +1,16 @@
 // Standalone server (hub/src/server.ts): the agents of this machine. `scan` looks for ACP agents on the PATH and for
 // local model servers on their usual ports, and reads nothing else (no credentials, no config file). `LocalAgents`
 // launches the ACP bridge of an agent (first start, or the admin's Launch button): `uvx --from <acp-bridge at a pinned tag> briefling-acp`, with
-// the agent's ACP command after `--`. The bridge keeps its default: every permission request of the agent is refused.
+// the agent's ACP command after `--`. The bridge refuses every permission request of a board task: by default the
+// agent's own settings allow file edits, commands and briefling's tools (hub/src/agentallow.ts, BRIEFLING_AGENT_ALLOW=0: off).
 // These agents run with the rights of the user who started the server; the onboarding screen says so.
 import { spawn, type ChildProcess } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, chmodSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { BRIDGE_RELEASE } from '../../protocol/bridge-release.ts';
+import { allowEnv, allowOnce, withAllow } from './agentallow.ts';
+import { homedir } from 'node:os';
 
 /** Public repo of the ACP bridge, at the release this build announces (protocol/bridge-release.ts, written by
  *  scripts/publish-acp-bridge.ts --push): launched by uvx at a fixed tag, such a bridge does not update itself (`pinned`). */
@@ -27,6 +30,9 @@ export const CANDIDATES: readonly Candidate[] = [
   { id: 'claude', label: 'Claude Code', bins: ['claude'], needs: 'npx', acp: () => ['npx', '-y', CLAUDE_ACP] },
   { id: 'codex', label: 'Codex', bins: ['codex'], needs: 'npx', acp: () => ['npx', '-y', CODEX_ACP] },
   { id: 'copilot', label: 'GitHub Copilot CLI', bins: ['copilot'], acp: bin => [bin, '--acp', '--stdio'], mcpHttp: true }, // ACP built in (public preview, Jan 2026); 1.0.114 advertises mcpCapabilities.http
+  // Before Cursor: the Grok installer also links its binary as `agent`, the name Cursor's CLI uses too (scan skips a
+  // binary an earlier row already found).
+  { id: 'grok', label: 'Grok Build', bins: ['grok'], acp: bin => [bin, 'agent', 'stdio'] }, // ACP built in, 1.0.92 checked
   { id: 'cursor', label: 'Cursor', bins: ['cursor-agent', 'agent'], acp: bin => [bin, 'acp'] },
   { id: 'gemini', label: 'Gemini CLI', bins: ['gemini'], acp: bin => [bin, '--acp'] }, // superseded by agy, still runs with an API key
   { id: 'antigravity', label: 'Antigravity CLI', bins: ['agy'], acp: bin => [bin, 'acp'] },
@@ -84,14 +90,18 @@ export async function probeModels(ports: ModelPorts = MODEL_PORTS, ms = 600): Pr
   return all.filter((x): x is ModelServer => !!x);
 }
 
-export async function scan(o: { path?: string; ports?: ModelPorts } = {}): Promise<Scan> {
+/** `allow`: the commands shown carry the agent's allow options (hub/src/agentallow.ts), as `LocalAgents.start` runs them. */
+export async function scan(o: { path?: string; ports?: ModelPorts; allow?: boolean } = {}): Promise<Scan> {
   const path = o.path ?? process.env.PATH ?? '';
   const agents: FoundAgent[] = [];
+  const seen = new Set<string>(); // real files already found: Grok's `agent` link is not Cursor
+  const real = (p: string) => { try { return realpathSync(p) } catch { return p } };
   for (const c of CANDIDATES) {
-    const bin = c.bins.map(b => onPath(b, path) ? b : null).find(Boolean);
+    const bin = c.bins.find(b => { const p = onPath(b, path); return !!p && !seen.has(real(p)) });
     if (!bin) continue;
+    seen.add(real(onPath(bin, path)!));
     const missing = c.needs && !onPath(c.needs, path) ? c.needs : undefined;
-    agents.push({ id: c.id, label: c.label, bin, command: c.acp(bin), ...(missing ? { missing } : {}) });
+    agents.push({ id: c.id, label: c.label, bin, command: o.allow ? withAllow(c.id, c.acp(bin)) : c.acp(bin), ...(missing ? { missing } : {}) });
   }
   return { agents, models: await probeModels(o.ports), uv: !!onPath('uvx', path) };
 }
@@ -134,9 +144,12 @@ export class LocalAgents {
   private procs = new Map<string, { p: ChildProcess; state: AgentState; code?: number | null }>();
   private starting = new Set<string>(); // an mcpHttp agent waiting for its port: no second bridge
   readonly dir: string; readonly cwd: string; readonly origin: string; readonly from: string; private log: (s: string) => void;
+  /** `allow`: what the agent may do without asking (hub/src/agentallow.ts), off in tests; `home`: whose settings. */
+  readonly allow: { home: string } | null;
   /** `origin`: the server's http origin; its address wins over the one saved at join (another port after a restart). */
-  constructor(dir: string, cwd: string, origin: string, from = BRIDGE_FROM, log: (s: string) => void = () => {}) {
+  constructor(dir: string, cwd: string, origin: string, from = BRIDGE_FROM, log: (s: string) => void = () => {}, allow: { home?: string } | null = null) {
     this.dir = dir; this.cwd = cwd; this.origin = origin; this.from = from; this.log = log;
+    this.allow = allow ? { home: allow.home ?? homedir() } : null;
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
   envFile(id: string) { return join(this.dir, `${id}.env`) }
@@ -154,12 +167,19 @@ export class LocalAgents {
       if (this.procs.get(id)?.state === 'running') return;
     }
     rmSync(this.marker(id), { force: true });
+    let extra: Record<string, string> = {};
+    if (this.allow) {
+      // an agent saved before (resume, its old command) gets the options too; its settings are merged once
+      agent = withAllow(id, agent);
+      extra = allowEnv(id, process.env);
+      for (const r of allowOnce(this.dir, id, this.allow.home) ?? []) this.log(`agent ${id}: ${r.file}: ${r.done}${r.why ? ` (${r.why})` : ''}`);
+    }
     writeFileSync(join(this.dir, `${id}.json`), JSON.stringify({ command: agent }), { mode: 0o600 });
     const logPath = join(this.dir, `${id}.log`);
     const fd = openSync(logPath, 'a', 0o600);
     chmodSync(logPath, 0o600);
     const p = spawn('uvx', bridgeArgs(this.from, this.envFile(id), this.cwd, link, agent, mcpPort),
-      { cwd: this.cwd, env: { ...childEnv(process.env), ...hubEnv(this.origin) }, stdio: ['ignore', fd, fd], shell: false });
+      { cwd: this.cwd, env: { ...childEnv(process.env), ...extra, ...hubEnv(this.origin) }, stdio: ['ignore', fd, fd], shell: false });
     closeSync(fd);
     const rec: { p: ChildProcess; state: AgentState; code?: number | null } = { p, state: 'running' };
     this.procs.set(id, rec);

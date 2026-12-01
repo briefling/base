@@ -3,6 +3,7 @@
 // only when STORE_CONTRACT_TABLE names a disposable table). DynamoDB in prod is the reference: every expectation here is
 // what aws.ts does, read from its conditions. Guards first (versions, revs, locks, resources, atomic counters, pagination).
 // Ids carry a per-run prefix: the suite runs on a shared table without cleaning it.
+import type { PilotItem } from '../src/pilot.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -14,6 +15,8 @@ export interface Backend {
   store: Store;
   /** The global admin role is written outside the hub (INDEX/ADMINS): each backend seeds it its own way. */
   seedAdmin(user: string): Promise<void>;
+  /** A pilot sign-up is written by the pilot Lambda (hub/src/pilot.ts), outside the Store: each backend seeds it its own way. */
+  seedPilot(item: PilotItem): Promise<void>;
   close?(): Promise<void>;
 }
 /** Known divergences of a backend: test title -> why. The test still runs, as `todo` (reported, never failing the run). */
@@ -40,10 +43,10 @@ const msg = (thread: string, id: string, x: Record<string, unknown> = {}): any =
 /** Every optional field of Message the store writes (aws.ts lists them one by one, mvz7ppijf3e4d4847d41). */
 const OPTIONAL: Record<string, unknown> = {
   ask: { id: 'q1', options: ['Yes', 'No'] }, propose: { title: 'Card', status: 'open', by: 'gaston' }, about: { text: 'about', base: '', by: 'gaston' },
-  applet: { name: 'A', instruction: 'do', status: 'open' }, reminder: { text: 'r', at: 5, status: 'open' }, stop: { by: 'blair', acted: true },
-  voiceAsk: true, secret: { name: 'S', kind: 'text', status: 'sent' }, preview: { label: 'dev', port: 3000 }, notice: true, relayCap: 6,
-  plugin: { to: '0.3.1', agents: ['gaston'] }, edited: 1234, origin: { space: 'other', thread: 'x' }, gh: { kind: 'pr', title: 'PR' },
-  newIssue: { title: 'Issue', status: 'open' }, plan: { title: 'Plan', steps: [] }, elevation: { account: 'a', status: 'open' },
+  applet: { name: 'A', instruction: 'do', status: 'open' }, reminder: { text: 'r', at: 5, status: 'open' }, doc: { id: 'd1', title: 'D', format: 'md', version: 2, size: 9 }, stop: { by: 'blair', acted: true },
+  voiceAsk: true, voiceReply: true, secret: { name: 'S', kind: 'text', status: 'sent' }, preview: { label: 'dev', port: 3000 }, notice: true, relayCap: 6, welcome: { kind: 'plan', name: 'Sam', agent: 'gaston', done: ['name'] },
+  plugin: { to: '0.3.1', agents: ['gaston'] }, edited: 1234, origin: { space: 'other', thread: 'x' }, replyTo: { id: 'm0', author: { kind: 'human', id: 'blair' }, name: 'Blair', text: 'hello' }, gh: { kind: 'pr', title: 'PR' },
+  newIssue: { title: 'Issue', status: 'open' }, newAction: { name: 'gpu:mlx', rule: 'r', opts: { agents: [], max: 1, go: false }, by: 'gaston', status: 'open' }, plan: { title: 'Plan', steps: [] }, elevation: { account: 'a', status: 'open' },
   ci: { repo: 'o/r', sha: 'abc', verdict: 'pass' }, files: [{ id: 'f1', name: 'a.png', mime: 'image/png', size: 10 }],
 };
 const pub = (t: any) => ({ id: t.id, updatedAt: t.updatedAt });
@@ -266,6 +269,26 @@ export function storeContract(name: string, open: () => Promise<Backend>, quirks
     await s.deleteMessage(th, mid(1)); // already gone: no-op
     assert.equal(await s.getMessage(th, mid(1)), null);
   });
+  it('pollWrite: one key per voter (votes at once both land), rev + 1 each, closed once, then nothing', async () => {
+    const th = uid('t');
+    const items = [{ label: 'A', q: 'a?', options: ['x', 'y'] }];
+    await s.upsertMessage(msg(th, mid(1), { type: 'ask', ask: { id: mid(1), options: [], items, poll: { voters: ['gideon'], votes: {} } } }));
+    await s.upsertMessage(msg(th, mid(2), { type: 'ask', ask: { id: mid(2), options: [], items } }));
+    const [a, b] = await Promise.all([s.pollWrite(th, mid(1), { key: 'h:blair', vote: { picks: [0], at: 5 } }),
+      s.pollWrite(th, mid(1), { key: 'a:gideon', vote: { picks: [1], at: 6, agent: true } })]);
+    assert.ok(a && b);
+    assert.deepEqual([a!.rev, b!.rev].sort(), [1, 2]);
+    const changed = await s.pollWrite(th, mid(1), { key: 'h:blair', vote: { picks: [1], at: 7 } });
+    assert.deepEqual(changed!.ask!.poll!.votes, { 'h:blair': { picks: [1], at: 7 }, 'a:gideon': { picks: [1], at: 6, agent: true } }, 'a vote changed in place');
+    assert.equal(changed!.rev, 3);
+    const c = await s.pollWrite(th, mid(1), { closed: { by: 'blair', at: 8 } });
+    assert.deepEqual(c!.ask!.poll!.closed, { by: 'blair', at: 8 }); assert.equal(c!.rev, 4);
+    assert.equal(await s.pollWrite(th, mid(1), { closed: { by: 'blair', at: 9 } }), null, 'closed once');
+    assert.equal(await s.pollWrite(th, mid(1), { key: 'h:joachim', vote: { picks: [0], at: 9 } }), null, 'no vote once closed');
+    assert.equal(await s.pollWrite(th, mid(2), { key: 'h:blair', vote: { picks: [0], at: 9 } }), null, 'not a poll');
+    assert.equal(await s.pollWrite(th, mid(9), { key: 'h:blair', vote: { picks: [0], at: 9 } }), null, 'missing');
+    assert.equal((await s.getMessage(th, mid(1)))!.ask!.poll!.votes['h:blair'].picks[0], 1);
+  });
   it('reads are copies: mutating a result never changes the store', async () => {
     const th = uid('t');
     await s.upsertMessage(msg(th, mid(1), { text: 'kept' }));
@@ -294,13 +317,13 @@ export function storeContract(name: string, open: () => Promise<Backend>, quirks
   });
   it('resource: creation once, version guard, concurrent acquirers, listed per space', async () => {
     const sp = uid('s');
-    const res = (v: number, holder: string | null): any => ({ space: sp, resource: 'stack:dev', holder, agent: holder ? 'gaston' : null, queue: [], since: 1, version: v, by: {} });
+    const res = (v: number, holder: string | null): any => ({ space: sp, resource: 'stack:dev', holders: holder ? [holder] : [], agents: holder ? ['gaston'] : [], queue: [], since: 1, version: v, by: {} });
     assert.equal(await s.getResource(sp, 'stack:dev'), null);
     assert.equal(await s.putResource(res(1, null), null), true);
     assert.equal(await s.putResource(res(1, 'x'), null), false);
     const r = await Promise.all(['t1', 't2', 't3'].map(h => s.putResource(res(2, h), 1)));
     assert.equal(r.filter(Boolean).length, 1);
-    assert.equal((await s.getResource(sp, 'stack:dev'))?.holder, ['t1', 't2', 't3'][r.indexOf(true)]);
+    assert.deepEqual((await s.getResource(sp, 'stack:dev'))?.holders, [['t1', 't2', 't3'][r.indexOf(true)]]);
     assert.equal(await s.putResource(res(3, null), 1), false, 'stale');
     await s.putResource({ ...res(1, null), resource: 'emulator' }, null);
     assert.deepEqual((await s.listResources(sp)).map(x => x.resource).sort(), ['emulator', 'stack:dev']);
@@ -313,6 +336,149 @@ export function storeContract(name: string, open: () => Promise<Backend>, quirks
     assert.equal(r.filter(Boolean).length, 3);
     assert.equal(await s.countAgentTopic(sp, 'gaston', '2026-11-17', 3), true, 'another day');
     assert.equal(await s.countAgentTopic(sp, 'mary', '2026-11-16', 3), true, 'another agent');
+  });
+  it('spaceKey: kept once per space, concurrent puts keep one, never in Space nor after an update', async () => {
+    const sp = uid('s');
+    assert.equal(await s.putSpaceKey(sp, 'k0'), false, 'no space, no key row');
+    assert.equal(await s.getSpaceKey(sp), null);
+    await s.createSpace({ id: sp, members: [], trusted: [], defaultAgent: 'gaston', version: 1 } as any);
+    assert.equal(await s.getSpaceKey(sp), null);
+    const r = await Promise.all(['k1', 'k2', 'k3', 'k4'].map(k => s.putSpaceKey(sp, k)));
+    assert.equal(r.filter(Boolean).length, 1, 'exactly one writer wins');
+    const won = ['k1', 'k2', 'k3', 'k4'][r.indexOf(true)];
+    assert.equal(await s.getSpaceKey(sp), won);
+    const space: any = await s.getSpace(sp);
+    assert.equal(space.dek, undefined, 'the wrapped key never rides in Space');
+    assert.equal(await s.updateSpace({ ...space, name: 'renamed', version: 2 }, 1), true);
+    assert.equal(await s.getSpaceKey(sp), won, 'a settings update keeps the key');
+    assert.equal(((await s.listSpaces()) as any[]).find(x => x.id === sp)?.dek, undefined);
+  });
+  it('profile: validated and quota written, the owned count never by putProfile', async () => {
+    const u = uid('u');
+    assert.equal(await s.getProfile(u), null, 'no profile = never written');
+    await s.putProfile(u, { validated: true, quota: { spaces: 2 } });
+    assert.deepEqual(await s.getProfile(u), { validated: true, quota: { spaces: 2 }, owned: 0 });
+    await s.putProfile(u, { validated: false });
+    assert.deepEqual(await s.getProfile(u), { validated: false, owned: 0 }, 'no quota given = removed (unlimited)');
+    await s.putProfile(u, { validated: true, quota: { spaces: 0 } });
+    assert.deepEqual(await s.getProfile(u), { validated: true, quota: { spaces: 0 }, owned: 0 }, 'a zero quota is a quota');
+    assert.equal(await s.getProfile(uid('u')), null, 'one account\'s profile is its own');
+  });
+  it('emailInvite: listed by space and by account, replaced per space + address, taken once by the right account', async () => {
+    const sp = uid('s'), u = uid('u'), v = uid('u'), e1 = `${uid('a')}@x.fr`, e2 = `${uid('b')}@x.fr`;
+    const now = Date.now();
+    await s.putEmailInvite({ space: sp, email: e1, user: u, by: 'blair', at: now });
+    await s.putEmailInvite({ space: sp, email: e2, user: v, by: 'blair', at: now });
+    await s.putEmailInvite({ space: sp, email: e1, user: u, by: 'zoe', at: now + 1 }); // sent again: replaced
+    const list = (await s.listEmailInvites(sp)).sort((a, b) => a.email.localeCompare(b.email));
+    assert.deepEqual(list.map(i => [i.email, i.user, i.by, i.at]), [[e1, u, 'zoe', now + 1], [e2, v, 'blair', now]].sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
+    assert.deepEqual((await s.emailInvitesOf(u)).map(i => [i.space, i.email, i.at]), [[sp, e1, now + 1]]);
+    assert.deepEqual(await s.emailInvitesOf(uid('u')), [], 'another account has none');
+    assert.equal(await s.takeEmailInvite(sp, e1, v), false, 'not this account\'s');
+    const r = await Promise.all([s.takeEmailInvite(sp, e1, u), s.takeEmailInvite(sp, e1, u), s.takeEmailInvite(sp, e1, u)]);
+    assert.equal(r.filter(Boolean).length, 1, 'taken exactly once');
+    assert.deepEqual([(await s.listEmailInvites(sp)).map(i => i.email), await s.emailInvitesOf(u)], [[e2], []]);
+  });
+  it('agent owner: one account per name, listed by account, released only by its owner', async () => {
+    const a = uid('ag'), b = uid('ag'), u = uid('u'), v = uid('u');
+    assert.equal(await s.getAgentOwner(a), null);
+    const r = await Promise.all([s.claimAgent(a, u, 10), s.claimAgent(a, v, 11)]);
+    assert.equal(r.filter(Boolean).length, 1, 'one account wins the name');
+    const owner = r[0] ? u : v, other = r[0] ? v : u;
+    assert.equal(await s.getAgentOwner(a), owner);
+    assert.equal(await s.claimAgent(a, owner, 12), true, 'its owner again: still theirs');
+    assert.equal(await s.claimAgent(a, other, 13), false);
+    assert.equal(await s.claimAgent(b, owner, 20), true);
+    assert.deepEqual((await s.ownedAgents(owner)).map(x => x.agent), [a, b], 'oldest first');
+    assert.deepEqual(await s.ownedAgents(other), []);
+    await s.releaseAgent(a, other);
+    assert.equal(await s.getAgentOwner(a), owner, 'not theirs to release');
+    await s.releaseAgent(a, owner);
+    assert.deepEqual([await s.getAgentOwner(a), (await s.ownedAgents(owner)).map(x => x.agent)], [null, [b]]);
+    assert.equal(await s.claimAgent(a, other, 30), true, 'a released name is free');
+  });
+  it('agentAsk: one per space and agent, replaced, taken once by its sender', async () => {
+    const sp = uid('s'), a = uid('ag'), b = uid('ag'), now = Date.now();
+    await s.putAgentAsk({ space: sp, agent: a, by: 'zoe', at: now });
+    await s.putAgentAsk({ space: sp, agent: b, by: 'zoe', at: now });
+    await s.putAgentAsk({ space: sp, agent: a, by: 'blair', at: now + 1 }); // asked again: replaced
+    const list = (await s.listAgentAsks(sp)).sort((x, y) => x.agent.localeCompare(y.agent));
+    assert.deepEqual(list, [{ space: sp, agent: a, by: 'blair', at: now + 1 }, { space: sp, agent: b, by: 'zoe', at: now }].sort((x, y) => x.agent.localeCompare(y.agent)));
+    assert.deepEqual(await s.listAgentAsks(uid('s')), []);
+    assert.equal(await s.takeAgentAsk(sp, a, 'zoe'), false, 'not this sender\'s any more');
+    const r = await Promise.all([s.takeAgentAsk(sp, a, 'blair'), s.takeAgentAsk(sp, a, 'blair')]);
+    assert.equal(r.filter(Boolean).length, 1, 'taken exactly once');
+    assert.deepEqual((await s.listAgentAsks(sp)).map(x => x.agent), [b]);
+  });
+  it('bumpRate: counts up to max, then refuses without counting; another key counts apart', async () => {
+    const pk = uid('RATE#'), ttl = Math.floor(Date.now() / 1000) + 60;
+    const r: boolean[] = [];
+    for (let i = 0; i < 4; i++) r.push(await s.bumpRate(pk, 'H#1', 3, ttl));
+    assert.deepEqual(r, [true, true, true, false]);
+    assert.equal(await s.bumpRate(pk, 'H#2', 3, ttl), true, 'the next hour');
+  });
+  it('setSpaceOwner: owner and counters in one write, quota and expected owner guarded', async () => {
+    const a = uid('u'), b = uid('u'), sp1 = uid('s'), sp2 = uid('s'), sp3 = uid('s');
+    for (const id of [sp1, sp2, sp3]) await s.createSpace({ id, members: [a, b], trusted: [a], defaultAgent: 'gaston', version: 1 } as any);
+    assert.equal(await s.setSpaceOwner(uid('s'), a, null), 'stale', 'no space');
+    assert.equal(await s.setSpaceOwner(sp1, a, null), 'ok', 'no profile yet = unlimited');
+    assert.equal((await s.getSpace(sp1))!.owner, a, 'owner read back');
+    assert.equal((await s.getProfile(a))!.owned, 1);
+    assert.equal((await s.getProfile(a))!.validated, false, 'the counter alone does not validate');
+    assert.equal(await s.setSpaceOwner(sp1, b, null), 'stale', 'already owned');
+    assert.equal(await s.setSpaceOwner(sp1, b, uid('u')), 'stale', 'owned by someone else');
+    assert.equal(await s.setSpaceOwner(sp1, a, a), 'ok', 'same owner: nothing moves');
+    assert.equal((await s.getProfile(a))!.owned, 1);
+    await s.putProfile(a, { validated: true, quota: { spaces: 2 } });
+    assert.equal((await s.getProfile(a))!.owned, 1, 'putProfile keeps the count');
+    assert.equal(await s.setSpaceOwner(sp2, a, null), 'ok');
+    assert.equal(await s.setSpaceOwner(sp3, a, null), 'quota', 'two owned, quota 2');
+    assert.equal((await s.getSpace(sp3))!.owner, undefined, 'refused = nothing written');
+    assert.equal((await s.getProfile(a))!.owned, 2);
+    await s.putProfile(b, { validated: true, quota: { spaces: 0 } });
+    assert.equal(await s.setSpaceOwner(sp3, b, null), 'quota', 'quota 0, no count yet');
+    await s.putProfile(b, { validated: true, quota: { spaces: 1 } });
+    assert.equal(await s.setSpaceOwner(sp2, b, a), 'ok', 'moved: one less for a, one more for b');
+    assert.equal((await s.getProfile(a))!.owned, 1); assert.equal((await s.getProfile(b))!.owned, 1);
+    assert.equal((await s.getSpace(sp2))!.owner, b);
+    const sp: any = await s.getSpace(sp1);
+    assert.equal(await s.updateSpace({ ...sp, name: 'renamed', version: 2 }, 1), true);
+    assert.equal((await s.getSpace(sp1))!.owner, a, 'a settings update keeps the owner');
+    assert.equal(((await s.listSpaces()) as any[]).find(x => x.id === sp1)?.owner, a, 'listed with its owner');
+    // a: 1 owned, quota 2 -> of three concurrent claims one wins (a lost one is 'quota' or a transaction conflict).
+    const more = [sp3, uid('s'), uid('s')];
+    for (const id of more.slice(1)) await s.createSpace({ id, members: [a], trusted: [a], defaultAgent: 'gaston', version: 1 } as any);
+    const r = await Promise.all(more.map(id => s.setSpaceOwner(id, a, null).catch(() => 'conflict')));
+    const won = r.filter(x => x === 'ok').length;
+    assert.ok(won <= 1 && r.every(x => x === 'ok' || x === 'quota' || x === 'conflict'), `at most one claim wins: ${r}`);
+    assert.equal((await s.getProfile(a))!.owned, 1 + won, 'the count follows the owners, never past the quota');
+    assert.equal((await Promise.all(more.map(id => s.getSpace(id)))).filter(x => x?.owner === a).length, won);
+  });
+  it('createSpace with an owner: the owner\'s counter in the same write, under the quota', async () => {
+    const a = uid('u'), sp1 = uid('s'), sp2 = uid('s');
+    await s.putProfile(a, { validated: true, quota: { spaces: 1 } });
+    assert.equal(await s.createSpace({ id: sp1, members: [a], trusted: [a], agents: [], owner: a, version: 1 } as any), true);
+    assert.deepEqual([(await s.getSpace(sp1))!.owner, (await s.getProfile(a))!.owned], [a, 1]);
+    assert.equal((await s.getSpace(sp1))!.defaultAgent, undefined, 'a space without an agent has no default');
+    assert.equal(await s.createSpace({ id: sp2, members: [a], trusted: [a], agents: [], owner: a, version: 1 } as any), 'quota');
+    assert.deepEqual([await s.getSpace(sp2), (await s.getProfile(a))!.owned], [null, 1], 'refused = nothing written');
+    assert.ok(!((await s.listSpaces()) as any[]).some(x => x.id === sp2), 'not listed either');
+    assert.equal(await s.createSpace({ id: sp1, members: [a], trusted: [a], agents: [], owner: uid('u'), version: 1 } as any), false, 'id taken');
+    // no agent written as such by an update, read back without a default
+    const cur: any = await s.getSpace(sp1);
+    assert.equal(await s.updateSpace({ ...cur, name: 'x', version: 2 }, 1), true);
+    assert.deepEqual([(await s.getSpace(sp1))!.defaultAgent, (await s.getSpace(sp1))!.agents], [undefined, []]);
+  });
+  it('pilot sign-ups: listed oldest first, accepted with its account (rejection TTL dropped)', async () => {
+    const id1 = `20261128T070000000Z-${uid('p').replace(/[^0-9a-f]/g, '').padEnd(8, '0').slice(0, 8)}`;
+    const item = { pk: 'PILOTS', sk: `PILOT#${id1}`, id: id1, at: 1, status: 'rejected' as const, name: 'Ana', email: 'ana@acme.test', company: 'Acme', role: 'CTO', teamSize: '1-5', agents: ['hermes'], ttl: 4102444800 };
+    await b.seedPilot(item);
+    const mine = (await s.listPilots()).find(p => p.id === id1);
+    assert.equal(mine?.email, 'ana@acme.test');
+    assert.equal(await s.setPilotAccepted(id1, 'sub-1', 42), true);
+    const after = (await s.listPilots()).find(p => p.id === id1) as any;
+    assert.deepEqual([after.status, after.account, after.acceptedAt, after.ttl], ['accepted', 'sub-1', 42, undefined]);
+    assert.equal(await s.setPilotAccepted('20261128T070000000Z-ffffffff', 'sub-1', 42), false, 'no such sign-up');
   });
   it('addMemoryPending: atomic, concurrent adds all counted; set repairs it', async () => {
     const sp = uid('s');
@@ -404,6 +570,13 @@ export function storeContract(name: string, open: () => Promise<Backend>, quirks
     await s.putMute('other', { space: sp, on: false, at: 1 });
     assert.deepEqual(await s.mutedIn(sp), [u]);
     assert.deepEqual(await s.mutesOf(u, [sp, sp, uid('s')]), [{ space: sp, on: true, at: 10 }]);
+    assert.equal(await s.getSpaceGroups(u), null);
+    const gs = (at: number, name: string) => ({ groups: [{ id: 'g1', name, icon: 'rocket', spaces: [sp] }], at });
+    assert.equal(await s.putSpaceGroups(u, gs(10, 'Clients')), true);
+    assert.equal(await s.putSpaceGroups(u, gs(10, 'Same at')), false);
+    assert.equal(await s.putSpaceGroups(u, gs(9, 'Older')), false);
+    assert.deepEqual(await s.getSpaceGroups(u), gs(10, 'Clients'));
+    assert.equal(await s.getSpaceGroups('other'), null, 'one person\'s groups are theirs only');
     assert.equal(await s.putSeen(u, sp, { thread: th, at: 10 }), true);
     assert.equal(await s.putSeen(u, sp, { thread: th, at: 10 }), false);
     assert.deepEqual(await s.seenMarks(u, sp, [th, th, uid('t')]), [{ thread: th, at: 10 }]);
@@ -435,14 +608,19 @@ export function storeContract(name: string, open: () => Promise<Backend>, quirks
     assert.equal(await s.createSpace(sp), false);
     assert.ok((await s.listSpaces()).some(x => x.id === id));
     assert.equal(await s.getSpace(uid('missing')), null);
-    const next = { ...sp, name: 'S2', about: 'about', members: ['blair', 'joachim'], version: 1, archived: { by: 'blair', at: 1 }, ci: true, repos: ['o/r'], admins: ['joachim'] };
+    const next = { ...sp, name: 'S2', about: 'about', members: ['blair', 'joachim'], version: 1, archived: { by: 'blair', at: 1 }, ci: true, repos: ['o/r'], admins: ['joachim'],
+      approvals: { gaston: { mode: 'always', by: 'blair', at: 5 } }, agentOwners: { gaston: 'blair' }, icon: 'rocket' };
     assert.equal(await s.updateSpace(next, 0), true, 'no version yet = 0');
     assert.equal(await s.updateSpace({ ...next, version: 2 }, 0), false, 'stale');
     const got: any = await s.getSpace(id);
     assert.equal(got.name, 'S2'); assert.equal(got.version, 1); assert.deepEqual(got.archived, { by: 'blair', at: 1 }); assert.equal(got.ci, true);
     assert.deepEqual(got.repos, ['o/r']); assert.deepEqual(got.members, ['blair', 'joachim']); assert.deepEqual(got.admins, ['joachim']);
-    assert.equal(await s.updateSpace({ ...next, archived: undefined, version: 2 }, 1), true);
+    assert.deepEqual(got.approvals, { gaston: { mode: 'always', by: 'blair', at: 5 } }, 'command approvals read back (they were written but dropped on read)');
+    assert.deepEqual(got.agentOwners, { gaston: 'blair' }, 'agent owners read back');
+    assert.equal(got.icon, 'rocket', 'space icon read back');
+    assert.equal(await s.updateSpace({ ...next, archived: undefined, icon: undefined, version: 2 }, 1), true);
     assert.equal((await s.getSpace(id) as any).archived, undefined, 'unarchived');
+    assert.equal((await s.getSpace(id) as any).icon, undefined, 'icon removed (the folder)');
     assert.equal(await s.updateSpace({ ...sp, id: uid('missing') }, 0), false, 'missing space');
     const r = await Promise.all([1, 2, 3].map(i => s.updateSpace({ ...next, name: `c${i}`, version: 3 }, 2)));
     assert.equal(r.filter(Boolean).length, 1);
@@ -453,6 +631,20 @@ export function storeContract(name: string, open: () => Promise<Backend>, quirks
     await s.putGithub(snap);
     assert.deepEqual(await s.getGithub(a), snap);
     assert.equal(await s.getGithub(bb), null);
+  });
+  it('space: GitHub Project attached and detached, version untouched; missing space refused', async () => {
+    const id = uid('s');
+    await s.createSpace({ id, members: ['blair'], trusted: [], defaultAgent: 'gaston', version: 3 } as any);
+    const g = { owner: 'acme', project: 2, repos: ['acme/app'] };
+    assert.equal(await s.setSpaceGithub(id, g), true);
+    let got: any = await s.getSpace(id);
+    assert.deepEqual([got.github, got.version], [g, 3]);
+    assert.equal(await s.updateSpace({ ...got, name: 'renamed', version: 4 }, 3), true);
+    assert.deepEqual((await s.getSpace(id) as any).github, g, 'a settings save keeps it');
+    assert.equal(await s.setSpaceGithub(id, null), true);
+    got = await s.getSpace(id);
+    assert.deepEqual([got.github, got.name], [undefined, 'renamed']);
+    assert.equal(await s.setSpaceGithub(uid('missing'), g), false);
   });
   it('space: profile of a member only, role and avatar removable', async () => {
     const id = uid('s');
@@ -466,6 +658,17 @@ export function storeContract(name: string, open: () => Promise<Backend>, quirks
     await s.setProfile(id, 'blair', 'B2', '', '');
     assert.equal((await s.getSpace(id) as any).avatars.blair, undefined);
     assert.equal(await s.setProfile(id, 'mallory', 'M', '', undefined), false);
+  });
+  it('space: gitlab flag set and removed, settings and version untouched', async () => {
+    const id = uid('s');
+    await s.createSpace({ id, members: ['blair'], trusted: [], defaultAgent: 'gaston', version: 3, name: 'N' } as any);
+    await s.setSpaceGitlab(id, true);
+    let sp: any = await s.getSpace(id);
+    assert.deepEqual([sp.gitlab, sp.version, sp.name], [true, 3, 'N']);
+    await s.setSpaceGitlab(id, false);
+    sp = await s.getSpace(id);
+    assert.equal(sp.gitlab, undefined);
+    await s.setSpaceGitlab(uid('none'), true); // no space: nothing written
   });
   it('isAdmin: written outside the hub', async () => {
     const u = uid('admin');
@@ -490,8 +693,8 @@ export function storeContract(name: string, open: () => Promise<Backend>, quirks
     await s.setInstancePlugin(id, { version: '0.3.0', at: 10 });
     await s.setInstancePlugin(id, { version: '0.2.0', at: 5 });
     assert.deepEqual((await s.getInstance(id))?.plugin, { version: '0.3.1', at: 10 });
-    await s.setInstancePlugin(id, { version: '0.3.2', at: 11, voice: true, cacheTtl: '5m' as any });
-    assert.deepEqual((await s.getInstance(id))?.plugin, { version: '0.3.2', at: 11, voice: true, cacheTtl: '5m' });
+    await s.setInstancePlugin(id, { version: '0.3.2', at: 11, voice: true, cacheTtl: '5m' as any, noUns: ['kevin'], tools: ['ask_choices', 'turn_outcome'] });
+    assert.deepEqual((await s.getInstance(id))?.plugin, { version: '0.3.2', at: 11, voice: true, cacheTtl: '5m', noUns: ['kevin'], tools: ['ask_choices', 'turn_outcome'] });
     // an ACP bridge keeps its kind on reread: without it the hub compares it to the plugin's release (banner « pas à
     // jour », plugin release frame sent to bridges)
     await s.setInstancePlugin(id, { version: '0.3.42', at: 12, kind: 'acp' });
@@ -558,6 +761,18 @@ export function storeContract(name: string, open: () => Promise<Backend>, quirks
     const many = await s.searchCorpus([sp, uid('s')]);
     assert.ok(many.threads.some(t => t.id === th) && many.messages.some(x => x.id === mid(1) && x.thread === th), 'several spaces: at least those');
   });
+  it('searchCorpus: edits, erasures and deletions are seen at once', async () => {
+    const sp = uid('s'), th = uid('t');
+    await s.putThread(thread(th, sp, { title: 'x' }), null);
+    for (const i of [1, 2, 3]) await s.upsertMessage(msg(th, mid(i), { text: `old ${i}`, at: i }));
+    await s.upsertMessage(msg(th, mid(1), { text: 'new 1', at: 1, rev: 1 }));
+    await s.eraseMessage(th, mid(2), 1, { at: 9, by: 'blair' });
+    await s.deleteMessage(th, mid(3));
+    const texts = (await s.searchCorpus([sp])).messages.filter(x => x.thread === th && x.text).map(x => x.text);
+    assert.deepEqual(texts, ['new 1']);
+    const m = await s.getMessage(th, mid(1));
+    assert.ok(m && !('wt' in m) && !('space' in m), 'search attributes stay inside the store');
+  });
   it('threadActivity: opener, authors, opened and open cards', async () => {
     const sp = uid('s'), th = uid('t');
     await s.putThread(thread(th, sp, { opener: 'blair' }), null);
@@ -607,6 +822,27 @@ export function storeContract(name: string, open: () => Promise<Backend>, quirks
     assert.deepEqual((await s.listPushes(u)).sort((x, y) => x.at - y.at), [dev('d1', 2), dev('d2', 3)]);
     await s.deletePush(u, 'd1');
     assert.deepEqual(await s.listPushes(u), [dev('d2', 3)]);
+    await s.putPush(u, { ...dev('d2', 3), visibleAt: 4, visibleThread: 't1' }); // the on-screen mark (push.visible) round-trips, and goes
+    assert.deepEqual(await s.listPushes(u), [{ ...dev('d2', 3), visibleAt: 4, visibleThread: 't1' }]);
+    await s.putPush(u, dev('d2', 3));
+    assert.deepEqual(await s.listPushes(u), [dev('d2', 3)]);
+  });
+  it('notification history: one row per recipient, newest first, limit, read one, seen forward only', async () => {
+    const a = uid('u'), b = uid('u'), id = (at: number, h: string) => `${String(at).padStart(13, '0')}-${h}abcdef`;
+    await s.putNotifs([a, b, a], { id: id(100, 'x'), at: 100, kind: 'turn', space: 'sp', thread: 't1', upd: 90 });
+    await s.putNotifs([a], { id: id(200, 'y'), at: 200, kind: 'msg', space: 'sp', thread: 't1', msg: 'm1', by: b, byAgent: true });
+    await s.putNotifs([a], { id: id(150, 'z'), at: 150, kind: 'memory', space: 'sp', n: 3 });
+    assert.deepEqual((await s.listNotifs(a, 10)).map(n => n.id), [id(200, 'y'), id(150, 'z'), id(100, 'x')]);
+    assert.deepEqual(await s.listNotifs(a, 1), [{ id: id(200, 'y'), at: 200, kind: 'msg', space: 'sp', thread: 't1', msg: 'm1', by: b, byAgent: true }]);
+    assert.deepEqual(await s.listNotifs(b, 10), [{ id: id(100, 'x'), at: 100, kind: 'turn', space: 'sp', thread: 't1', upd: 90 }]);
+    assert.equal(await s.readNotif(a, id(100, 'x')), true);
+    assert.equal(await s.readNotif(a, id(999, 'q')), false, 'missing');
+    assert.equal((await s.listNotifs(a, 10)).at(-1)!.read, true);
+    assert.equal((await s.listNotifs(b, 10))[0].read, undefined, 'the other recipient\'s row is untouched');
+    assert.equal(await s.notifSeen(a), 0);
+    assert.equal(await s.putNotifSeen(a, 150), true);
+    assert.equal(await s.putNotifSeen(a, 120), false);
+    assert.equal(await s.notifSeen(a), 150);
   });
   it('previews and visitor links', async () => {
     const sess = uid('p');
@@ -644,6 +880,19 @@ export function storeContract(name: string, open: () => Promise<Backend>, quirks
     assert.equal(await s.deleteBgWatch(th, null), true);
     await s.deleteBgWatch(th, null); // already gone: unconditional, its result is not read (background.ts)
     assert.deepEqual((await s.listBgWatches()).filter(x => x.thread === th), []);
+  });
+  it('turn watches: one per agent and thread, deleted on its start or unconditionally', async () => {
+    const th = uid('t'), now = Date.now();
+    await s.putTurnWatch({ thread: th, space: 'sp', agent: 'a', since: now });
+    await s.putTurnWatch({ thread: th, space: 'sp', agent: 'a', since: now + 1 });
+    await s.putTurnWatch({ thread: th, space: 'sp', agent: 'b', since: now });
+    const mine = async () => (await s.listTurnWatches()).filter(x => x.thread === th).sort((x, y) => x.agent.localeCompare(y.agent));
+    assert.deepEqual(await mine(), [{ thread: th, space: 'sp', agent: 'a', since: now + 1 }, { thread: th, space: 'sp', agent: 'b', since: now }]);
+    assert.equal(await s.deleteTurnWatch(th, 'a', now), false, 'a newer turn started');
+    assert.equal(await s.deleteTurnWatch(th, 'a', now + 1), true);
+    assert.equal(await s.deleteTurnWatch(th, 'b', null), true);
+    await s.deleteTurnWatch(th, 'b', null); // already gone: unconditional, its result is not read (router.ts)
+    assert.deepEqual(await mine(), []);
   });
 
   // ---------------------------------------------------------------- versioned records (JSON or attributes)

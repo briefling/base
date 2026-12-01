@@ -6,9 +6,9 @@ import { GH_CARD_MAX, VETTING_LABEL, type IssueBoard, type Message, type GhCard 
 import { broadcast, mutateThread, publicThread, reposOf, type Deps, type Space } from './router.ts';
 import { visibleAgents, type BackstageOf } from '../../protocol/memory.ts';
 import { computeState } from './state.ts';
-import type { BoardIssue, GhPost, GitHub, IssueDetail } from './github.ts';
+import type { BoardIssue, Forge, GhPost, IssueDetail } from './forge.ts';
 
-type JobDeps = Deps & { gh: GitHub };
+type JobDeps = Deps & { forge: Forge };
 type StoredThread = NonNullable<Awaited<ReturnType<Deps['store']['getThread']>>>;
 
 export { VETTING_LABEL };
@@ -36,20 +36,20 @@ export const issueKey = (repo: string, number: number) => `${repo}#${number}`;
 export function ownerOf(labels: string[], space: BackstageOf): string {
   const agents = visibleAgents(space);
   for (const l of labels) {
-    const m = /^[^:\s]+:([a-z][a-z0-9_-]{0,31})$/.exec(l);
+    const m = /^[^:\s]+::?([a-z][a-z0-9_-]{0,31})$/.exec(l); // `dev:gideon`, or GitLab's scoped `dev::gideon`
     if (m && agents.includes(m[1])) return m[1];
   }
-  return space.defaultAgent;
+  return space.defaultAgent ?? ''; // never '' on a board: a board-driven space keeps an agent (space.save, agent.remove)
 }
 
 /** Trusted author: org member or collaborator, an agent identity, the briefling App, a platform bot, or a repo writer. */
-export function makeTrust(gh: GitHub, identities: string[]) {
-  const ids = new Set(identities.map(x => x.toLowerCase()));
+export function makeTrust(gh: Forge, identities: string[]) {
+  const ids = new Set(identities.map(x => x.toLowerCase())); // logins compared in lower case (GitHub and GitLab ignore case)
   const writers = new Map<string, Promise<boolean>>(); // per poll: one permission call per (repo, login)
   return {
     ids,
     async trusted(repo: string, login: string, assoc: string): Promise<boolean> {
-      if (TRUSTED_ASSOC.has(assoc) || ids.has(login) || (!!appLogin() && login === appLogin()) || PLATFORM_BOTS.has(login)) return true;
+      if (TRUSTED_ASSOC.has(assoc) || ids.has(login.toLowerCase()) || (!!appLogin() && login === appLogin()) || PLATFORM_BOTS.has(login)) return true;
       if (!login) return false; // deleted account
       const k = `${repo}|${login}`;
       if (!writers.has(k)) writers.set(k, gh.canWrite(repo, login));
@@ -57,7 +57,8 @@ export function makeTrust(gh: GitHub, identities: string[]) {
     },
   };
 }
-type Trust = ReturnType<typeof makeTrust>;
+/** Who is trusted on the board's forge: `ids` = agent identities (trusted, never a member's go). */
+export interface Trust { ids: Set<string>; trusted(repo: string, login: string, assoc: string): Promise<boolean> }
 
 const ms = (iso: string) => { const t = Date.parse(iso); return Number.isFinite(t) ? t : 0; };
 /** Card id: the GitHub date first (message ids are time-sortable, they order the thread), then a stable suffix (idempotent). */
@@ -75,7 +76,7 @@ export async function vet(issue: BoardIssue, d: IssueDetail, trust: Trust) {
   const posts = [...d.comments.map(c => ({ c, kind: 'comment' as const })), ...d.prs.map(c => ({ c, kind: 'pr' as const }))];
   const ok = new Map<GhPost, boolean>();
   for (const { c } of posts) ok.set(c, await t(c.login, c.assoc));
-  const isGo = (c: GhPost) => ok.get(c) && !trust.ids.has(c.login) && c.login !== appLogin() && !PLATFORM_BOTS.has(c.login) && !AGENT_MARK.test(c.body) && !STATUS_MARK.test(c.body);
+  const isGo = (c: GhPost) => ok.get(c) && !trust.ids.has(c.login.toLowerCase()) && c.login !== appLogin() && !PLATFORM_BOTS.has(c.login) && !AGENT_MARK.test(c.body) && !STATUS_MARK.test(c.body);
   const go = posts.filter(p => p.kind === 'comment' && isGo(p.c)).reduce((a, p) => p.c.createdAt > a ? p.c.createdAt : a, '');
   const outside = [...(author ? [] : [d.editedAt > d.createdAt ? d.editedAt : d.createdAt]), ...posts.filter(p => !ok.get(p.c)).map(p => p.c.updatedAt)];
   const outsiderAt = outside.reduce((a, x) => x > a ? x : a, '');
@@ -89,7 +90,7 @@ export async function vet(issue: BoardIssue, d: IssueDetail, trust: Trust) {
 }
 
 /** GitHub hides HTML comments (agent and status markers, issue templates): so does the card, then the length bound. */
-const cut = (raw: string) => {
+export const cut = (raw: string) => {
   const text = raw.replace(/<!--[\s\S]*?(?:-->|$)/g, '').trim();
   return text.length > GH_CARD_MAX ? { text: text.slice(0, GH_CARD_MAX), cut: true } : { text, cut: false };
 };
@@ -106,8 +107,8 @@ function ghCard(thread: string, id: string, at: string, upd: string, text: strin
 export const createdBodyCard = (thread: string, number: number, url: string, createdAt: string, body: string): Message =>
   ghCard(thread, cardId(createdAt, `i${number}`), createdAt, createdAt, body, { kind: 'issue', login: appLogin(), url });
 
-export function cardsOf(thread: string, issue: BoardIssue, d: IssueDetail, v: Awaited<ReturnType<typeof vet>>): Message[] {
-  const card = (id: string, at: string, upd: string, text: string, gh: GhCard) => ghCard(thread, id, at, upd, text, gh);
+export function cardsOf(thread: string, issue: BoardIssue, d: IssueDetail, v: Awaited<ReturnType<typeof vet>>, forge?: 'gitlab'): Message[] {
+  const card = (id: string, at: string, upd: string, text: string, gh: GhCard) => ghCard(thread, id, at, upd, text, forge ? { ...gh, forge } : gh);
   const strip = (g: GhCard): GhCard => Object.fromEntries(Object.entries(g).filter(([, x]) => x !== undefined && x !== false)) as GhCard;
   const out = [card(cardId(d.createdAt, `i${issue.number}`), d.createdAt, d.editedAt, d.body,
     strip({ kind: 'issue', login: issue.author, url: issue.url, held: v.heldBody }))];
@@ -122,7 +123,7 @@ export function cardsOf(thread: string, issue: BoardIssue, d: IssueDetail, v: Aw
 }
 
 /** Writes the cards that are new or changed (idempotent: same rev = nothing), broadcasts them. Returns how many changed. */
-async function putCards(deps: JobDeps, space: string, cards: Message[]): Promise<number> {
+async function putCards(deps: Deps, space: string, cards: Message[]): Promise<number> {
   let n = 0;
   for (const m of cards) {
     const old = await deps.store.getMessage(m.thread, m.id);
@@ -148,22 +149,31 @@ function sameBoard(a: IssueBoard | undefined, b: IssueBoard): boolean {
  * label; never changed mid-turn), column, labels, closed / reopened, and the cards when the issue moved.
  * Returns issue key -> thread id (the Board links each item to its thread).
  */
-export async function syncIssues(deps: JobDeps, space: Space, issues: BoardIssue[]): Promise<Map<string, string>> {
-  const owner = space.github!.owner;
+export function syncIssues(deps: JobDeps, space: Space, issues: BoardIssue[]): Promise<Map<string, string>> {
+  return syncBoard(deps, space, issues, { allowed: r => reposOf(space).includes(r), trust: makeTrust(deps.forge, space.identities ?? []),
+    details: is => deps.forge.issueDetails(space.github!.owner, is.map(i => i.node)) });
+}
+
+/** Where a board's issues come from (GitHub Project or GitLab board, hub/src/gitlabdriver.ts): the repos it may open
+ *  threads for, how to read the detail of the issues that moved, who is trusted. `forge` marks cards and board. */
+export interface BoardSource { allowed(repo: string): boolean; details(issues: BoardIssue[]): Promise<IssueDetail[]>; trust: Trust; forge?: 'gitlab' }
+
+/** syncIssues for any forge. */
+export async function syncBoard(deps: Deps, space: Space, issues: BoardIssue[], src: BoardSource): Promise<Map<string, string>> {
   const index = await deps.store.issueThreads(space.id);
   const links = new Map(Object.entries(index));
   const todo: { issue: BoardIssue; thread: StoredThread | null; detail: boolean }[] = [];
   for (const issue of issues) {
-    if (!reposOf(space).includes(issue.repo)) continue; // only the attached repos
+    if (!src.allowed(issue.repo)) continue; // only the attached repos
     const id = index[issueKey(issue.repo, issue.number)];
     const thread = id ? await deps.store.getThread(id) : null;
     if (thread && thread.space !== space.id) continue;
     if (!thread && issue.state !== 'OPEN') continue; // closed issues never get a thread
     todo.push({ issue, thread, detail: !thread || thread.board?.sig !== sigOf(issue) });
   }
-  const want = todo.filter(x => x.detail).slice(0, DETAIL_MAX).map(x => x.issue.node);
-  const details = new Map((want.length ? await deps.gh.issueDetails(owner, want) : []).map(d => [d.node, d]));
-  const trust = makeTrust(deps.gh, space.identities ?? []);
+  const want = todo.filter(x => x.detail).slice(0, DETAIL_MAX).map(x => x.issue);
+  const details = new Map((want.length ? await src.details(want) : []).map(d => [d.node, d]));
+  const trust = src.trust;
   for (const { issue, thread: found, detail } of todo) {
     const d = detail ? details.get(issue.node) : undefined;
     if (detail && !d) continue; // over this poll's budget, or not readable: next poll
@@ -178,10 +188,10 @@ export async function syncIssues(deps: JobDeps, space: Space, issues: BoardIssue
         f => ({ ...f, issue: { repo: issue.repo, number: issue.number, url: issue.url } }));
       links.set(key, id);
     }
-    const cards = d ? cardsOf(thread.id, issue, d, v!) : [];
+    const cards = d ? cardsOf(thread.id, issue, d, v!, src.forge) : [];
     const moved = await putCards(deps, space.id, cards);
     const board: IssueBoard = { node: issue.node, column: issue.column, labels: issue.labels,
-      ...(issue.labelColors ? { labelColors: issue.labelColors } : {}), state: issue.state,
+      ...(issue.labelColors ? { labelColors: issue.labelColors } : {}), ...(src.forge ? { forge: src.forge } : {}), state: issue.state,
       vetting: v ? v.vetting : thread.board?.vetting ?? false, sig: d ? sigOf(issue) : thread.board?.sig ?? '',
       ...(cards[0] ? { body: cards[0].id } : thread.board?.body ? { body: thread.board.body } : {}) };
     // The agent in charge stays during a turn and while a flow task holds the thread (its turns must keep speaking there).

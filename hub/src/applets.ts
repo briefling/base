@@ -9,7 +9,7 @@ import { visibleAgents } from '../../protocol/memory.ts';
 import type { FileRef, HubFrame, Message, Principal } from '../../protocol/frames.ts';
 import { MAX_FILES, topicText } from '../../protocol/frames.ts';
 import { APPLETS_MAX, APPLET_RUNS_MAX, APPLET_RUNS_SHOWN, acceptOk, appletIn, canLaunch, runState, runText, talkId, talkPrompt, valuesIn,
-  type Applet, type AppletCard, type AppletRun, type AppletRunInfo, type AppletValue } from '../../protocol/applets.ts';
+  type Applet, type AppletRole, type AppletCard, type AppletRun, type AppletRunInfo, type AppletValue } from '../../protocol/applets.ts';
 import { dropPin } from './pinapp.ts';
 import { afterHumanMessage, attach, broadcast, canSee, inTurn, modOn, mutateThread, need, publicThread, turnAuthor, workingIn, type Deps, type Space, type StoredThread } from './router.ts';
 
@@ -20,12 +20,25 @@ const RUN_READ = 50;
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const okId = (x: unknown): x is string => typeof x === 'string' && ID.test(x);
 const cid = (x: unknown) => typeof x === 'string' && x.length > 0 && x.length <= 64;
-/** A person's role for applets in a space: lead, contributor, or none (a member never launches nor sees them). */
-export const appletRole = (space: { trusted: string[]; contributors?: string[] }, who: string) =>
-  space.trusted.includes(who) ? 'lead' as const : (space.contributors ?? []).includes(who) ? 'contributor' as const : null;
+/** A person's role for applets in a space: lead, contributor, member (sees and launches only the applets open to
+ *  members), or none. */
+export const appletRole = (space: { trusted: string[]; contributors?: string[]; members?: string[] }, who: string): AppletRole =>
+  space.trusted.includes(who) ? 'lead' : (space.contributors ?? []).includes(who) ? 'contributor' : (space.members ?? []).includes(who) ? 'member' : null;
+/** Who launches, as stored: `leadsOnly` and `members` never together. */
+const whoOf = (w: 'leads' | 'contributors' | 'members') => w === 'leads' ? { leadsOnly: true as const } : w === 'members' ? { members: true as const } : {};
+/**
+ * The person who launched the run `t` when its newest human message is the run's own first message (their launch):
+ * the launch is their go for that turn, whatever their role (a member's run reaches the agent, which may read the space
+ * back and end the run). Null otherwise: a member's later messages never wake the agent.
+ */
+export async function runLauncher(deps: Deps, space: Space, t: StoredThread): Promise<string | null> {
+  if (!t.applet || !space.members.includes(t.applet.by)) return null;
+  const human = (await deps.store.lastMessages(t.id, 100)).filter(m => m.author.kind === 'human').at(-1);
+  return human?.id === t.applet.msg && human.author.id === t.applet.by ? t.applet.by : null;
+}
 const sorted = (xs: Applet[]) => [...xs].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
 
-/** Human frames: leads (everything), contributors (list and launch what they may), nobody else. */
+/** Human frames: leads (everything), contributors and members (list and launch what they may), nobody else. */
 export async function appletHuman(deps: Deps, who: Principal, f: any, reply: (f: HubFrame) => Promise<boolean>) {
   need(cid(f.client_id));
   if (f.type === 'applet.accept') return await accept(deps, who, f, reply);
@@ -37,6 +50,8 @@ export async function appletHuman(deps: Deps, who: Principal, f: any, reply: (f:
   const list = async () => void await reply({ v: 2, type: 'applet.list', client_id: f.client_id, space: space!.id,
     applets: sorted((await deps.store.listApplets(space!.id)).filter(a => canLaunch(a, role))) });
   if (f.type === 'applet.list') return await list();
+  // « Discuss the result »: a member's messages never wake the agent, so no discussion topic for them
+  if (f.type === 'applet.talk') need(role !== 'member', 'not_trusted');
   if (f.type === 'applet.result' || f.type === 'applet.talk') return await runFrame(deps, who, space!, role!, f, reply);
   need(okId(f.id) && (f.type === 'applet.runs' || Number.isSafeInteger(f.version)));
   const cur = (await deps.store.listApplets(space!.id)).find(x => x.id === f.id);
@@ -53,11 +68,13 @@ export async function appletHuman(deps: Deps, who: Principal, f: any, reply: (f:
     return await list();
   }
   if (f.type === 'applet.set') {
-    need(typeof f.leadsOnly === 'boolean');
-    const { leadsOnly: _, ...rest } = cur!;
-    const next: Applet = { ...rest, ...(f.leadsOnly ? { leadsOnly: true as const } : {}), by: who.id, at: deps.now(), version: cur!.version + 1 };
+    // one switch per frame: « leads only » (on = leads, off = contributors) or « members too » (on = members, off = contributors)
+    need((typeof f.leadsOnly === 'boolean') !== (typeof f.members === 'boolean'));
+    const { leadsOnly: _, members: __, ...rest } = cur!;
+    const w = f.leadsOnly === true ? 'leads' : f.members === true ? 'members' : 'contributors';
+    const next: Applet = { ...rest, ...whoOf(w), by: who.id, at: deps.now(), version: cur!.version + 1 };
     need(await deps.store.putApplet(space!.id, next, cur!.version), 'stale');
-    console.log('applet_set', JSON.stringify({ space: space!.id, applet: cur!.id, leadsOnly: f.leadsOnly, by: who.id }));
+    console.log('applet_set', JSON.stringify({ space: space!.id, applet: cur!.id, who: w, by: who.id }));
     return await list();
   }
   need(f.type === 'applet.run');
@@ -110,10 +127,13 @@ async function accept(deps: Deps, who: Principal, f: any, reply: (f: HubFrame) =
   const cur = c.id ? all.find(x => x.id === c.id) : undefined;
   if (c.id) { need(!!cur, 'not_found'); need(cur!.version === c.version, 'stale'); }
   else need(all.length < APPLETS_MAX, 'too_many');
-  need(f.contributors === undefined || typeof f.contributors === 'boolean');
-  // Who launches: chosen for a new applet (default: leads and contributors); an update keeps it (changed in the menu).
-  const leadsOnly = cur ? cur.leadsOnly : f.contributors === false ? true as const : undefined;
-  const next: Applet = { ...c.draft, id: cur?.id ?? deps.newId(), by: who.id, at: deps.now(), version: (cur?.version ?? 0) + 1, ...(leadsOnly ? { leadsOnly } : {}) };
+  need((f.contributors === undefined || typeof f.contributors === 'boolean') && (f.members === undefined || typeof f.members === 'boolean'));
+  need(!(f.contributors === false && f.members === true));
+  // Who launches: chosen for a new applet (default: leads and contributors, members when the card suggests it and the
+  // frame does not say otherwise); an update keeps it (changed in the menu).
+  const w = f.contributors === false ? 'leads' : (f.members ?? !!c.members) ? 'members' : 'contributors';
+  const keep = cur ? { ...(cur.leadsOnly ? { leadsOnly: true as const } : {}), ...(cur.members ? { members: true as const } : {}) } : whoOf(w);
+  const next: Applet = { ...c.draft, id: cur?.id ?? deps.newId(), by: who.id, at: deps.now(), version: (cur?.version ?? 0) + 1, ...keep };
   // The card is claimed first (its rev): of two leads saving it at once, one only writes the applet.
   const rev = (card!.rev ?? 0) + 1;
   const r = await deps.store.upsertMessage({ ...card!, applet: { ...c, saved: { id: next.id, by: who.id, at: deps.now() } }, rev });
@@ -208,7 +228,7 @@ async function runsOf(deps: Deps, space: Space, a: Applet, f: any, reply: (f: Hu
 }
 
 /** A run the reader may read: its applet still there and open to their role, its conversation visible to them. */
-async function readable(deps: Deps, space: Space, role: 'lead' | 'contributor', id: unknown) {
+async function readable(deps: Deps, space: Space, role: AppletRole, id: unknown) {
   need(okId(id));
   const run = await deps.store.getItem<AppletRun>(space.id, RUN, id as string);
   need(!!run, 'not_found');
@@ -220,7 +240,7 @@ async function readable(deps: Deps, space: Space, role: 'lead' | 'contributor', 
 }
 
 /** `applet.result` (the run, its values, the agent's final text) and `applet.talk` (its discussion topic). */
-async function runFrame(deps: Deps, who: Principal, space: Space, role: 'lead' | 'contributor', f: any, reply: (f: HubFrame) => Promise<boolean>) {
+async function runFrame(deps: Deps, who: Principal, space: Space, role: AppletRole, f: any, reply: (f: HubFrame) => Promise<boolean>) {
   const { run, a, t } = await readable(deps, space, role, f.run);
   if (f.type === 'applet.result') {
     const d = delivered(t, await deps.store.lastMessages(t.id, RUN_READ));

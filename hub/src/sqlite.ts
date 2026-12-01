@@ -7,12 +7,15 @@
 // synchronous, so nothing else of this process runs in between, and IMMEDIATE takes the write lock up front against another
 // process on the same file. Records are written whole (JSON): no attribute list to keep in sync with the types, unlike
 // aws.ts (a field missing there is silently dropped).
+import { agentsOf } from './agentowners.ts';
+import { PILOT_PK } from './pilot.ts';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { publicThread, type Store, type Sub, type Space, type Instance, type StoredAgentInvite, type ThreadCursor } from './router.ts';
-import type { Message, PublicThread } from '../../protocol/frames.ts';
+import { AGENT_ASK_TTL_MS, EMAIL_INVITE_TTL_MS, type Message, type PublicThread } from '../../protocol/frames.ts';
 import { approvedColumn, workColumns, EMPTY_TEAM } from '../../protocol/flowteam.ts';
 import { vocabIn } from '../../protocol/memory.ts';
 import { PREVIEW_SESSION_S } from '../../protocol/preview.ts';
+import { NOTIF_TTL_MS } from '../../protocol/notiflog.ts';
 
 const CONN_TTL_S = 3 * 3600; // like aws.ts: API Gateway drops connections at 2 h
 const PUSH_TTL_S = 60 * 86_400;
@@ -73,7 +76,8 @@ export function openSqliteStore(path = ':memory:'): SqliteStore {
     put('INDEX', sk, { [attr]: next });
   };
   const indexed = (sk: string, attr: string): string[] => row('INDEX', sk)?.[attr] ?? [];
-  const toSpace = (s: any): Space => ({ ...s, members: s.members ?? [], trusted: s.trusted ?? [], contributors: s.contributors ?? [], nontech: s.nontech ?? [], admins: s.admins ?? [] });
+  // `dek` (the space's wrapped data key, hub/src/crypt.ts) stays in the row: only getSpaceKey reads it.
+  const toSpace = ({ dek: _dek, ...s }: any): Space => ({ ...s, members: s.members ?? [], trusted: s.trusted ?? [], contributors: s.contributors ?? [], nontech: s.nontech ?? [], admins: s.admins ?? [] });
   const msgOut = (m: any): Message => { if (m.ask === null) delete m.ask; if (m.propose === null) delete m.propose; return m };
 
   const store: Store = {
@@ -82,7 +86,16 @@ export function openSqliteStore(path = ':memory:'): SqliteStore {
     async listSpaces() { return indexed('SPACES', 'spaces').map(id => row(`SPACE#${id}`, 'META')).filter(Boolean).map(toSpace) },
     async isAdmin(user) { return indexed('ADMINS', 'users').includes(user) },
     async createSpace(s) {
-      return tx(() => { if (row(`SPACE#${s.id}`, 'META')) return false; put(`SPACE#${s.id}`, 'META', s); indexAdd('SPACES', 'spaces', s.id, true); return true });
+      return tx(() => {
+        if (row(`SPACE#${s.id}`, 'META')) return false;
+        // Its owner's counter, under the quota, in the same transaction (like aws.ts).
+        if (s.owner) {
+          const p = row(`USER#${s.owner}`, 'PROFILE') ?? {};
+          if (typeof p.quota?.spaces === 'number' && (p.owned ?? 0) >= p.quota.spaces) return 'quota' as const;
+          put(`USER#${s.owner}`, 'PROFILE', { ...p, owned: (p.owned ?? 0) + 1 });
+        }
+        put(`SPACE#${s.id}`, 'META', s); indexAdd('SPACES', 'spaces', s.id, true); return true;
+      });
     },
     async updateSpace(s, expected) {
       return tx(() => {
@@ -90,17 +103,93 @@ export function openSqliteStore(path = ':memory:'): SqliteStore {
         if (!cur || (cur.version ?? 0) !== expected) return false;
         // Same attributes as aws.ts updateSpace: the settings; `github`, the memory counters and the rest kept.
         const next: any = { ...cur, name: s.name ?? s.id, about: s.about ?? '', members: s.members, trusted: s.trusted, contributors: s.contributors ?? [],
-          agents: s.agents ?? [s.defaultAgent], defaultAgent: s.defaultAgent, names: s.names ?? {}, roles: s.roles ?? {}, agentRoles: s.agentRoles ?? {},
+          agents: agentsOf(s), defaultAgent: s.defaultAgent, names: s.names ?? {}, roles: s.roles ?? {}, agentRoles: s.agentRoles ?? {},
           avatars: s.avatars ?? {}, agentAvatars: s.agentAvatars ?? {}, nontech: s.nontech ?? [], admins: s.admins ?? [], version: s.version };
-        for (const f of ['parallel', 'driver', 'identities', 'repos', 'repoOrgs', 'memory', 'memoryAgent', 'memoryBatch', 'memoryCompact', 'modulesOff', 'modulesIn'] as const)
+        for (const f of ['parallel', 'driver', 'identities', 'repos', 'repoOrgs', 'memory', 'memoryAgent', 'memoryBatch', 'memoryCompact', 'modulesOff', 'modulesIn', 'approvals', 'agentOwners'] as const)
           if (s[f]) next[f] = s[f];
         if (typeof s.ci === 'boolean') next.ci = s.ci;
         if (typeof s.memoryHidden === 'boolean') next.memoryHidden = s.memoryHidden;
         if (s.tagMax !== undefined) next.tagMax = s.tagMax;
         if (s.relayMax !== undefined) next.relayMax = s.relayMax;
+        if (typeof s.logsAgent === 'string') next.logsAgent = s.logsAgent;
         if (s.archived) next.archived = s.archived; else delete next.archived;
+        if (s.icon) next.icon = s.icon; else delete next.icon;
         put(`SPACE#${s.id}`, 'META', next); return true;
       });
+    },
+    async getSpaceKey(space) { const s = row(`SPACE#${space}`, 'META'); return typeof s?.dek === 'string' ? s.dek : null },
+    async putSpaceKey(space, wrapped) {
+      return tx(() => {
+        const s = row(`SPACE#${space}`, 'META');
+        if (!s || s.dek) return false;
+        s.dek = wrapped; put(`SPACE#${space}`, 'META', s);
+        return true;
+      });
+    },
+    async putEmailInvite(i) {
+      const ttl = Math.floor((i.at + EMAIL_INVITE_TTL_MS) / 1000);
+      tx(() => { put(`INVITE#${i.space}`, `EMAIL#${i.email}`, { ...i }, { ttl }); put(`USER#${i.user}`, `INVITE#${i.space}`, { ...i }, { ttl }) });
+    },
+    async listEmailInvites(space) { return docs(`INVITE#${space}`, 'EMAIL#') },
+    // « My agents » (hub/src/myagents.ts): same rows and guards as aws.ts.
+    async getAgentOwner(agent) { return row(`AGENT#${agent}`, 'OWNER')?.owner ?? null },
+    async ownedAgents(user) { return docs(`USER#${user}`, 'AGENT#').map((i: any) => ({ agent: i.agent, at: i.at })).sort((a: any, b: any) => a.at - b.at) },
+    async claimAgent(agent, owner, at) {
+      return tx(() => {
+        const cur = row(`AGENT#${agent}`, 'OWNER');
+        if (cur) return cur.owner === owner;
+        put(`AGENT#${agent}`, 'OWNER', { owner, at }); put(`USER#${owner}`, `AGENT#${agent}`, { agent, at }); return true;
+      });
+    },
+    async releaseAgent(agent, owner) {
+      tx(() => { if (row(`AGENT#${agent}`, 'OWNER')?.owner !== owner) return; del(`AGENT#${agent}`, 'OWNER'); del(`USER#${owner}`, `AGENT#${agent}`) });
+    },
+    async putAgentAsk(a) { put(`ASK#${a.space}`, `AGENT#${a.agent}`, { space: a.space, agent: a.agent, by: a.by, at: a.at }, { ttl: Math.floor((a.at + AGENT_ASK_TTL_MS) / 1000) }) },
+    async listAgentAsks(space) { return docs(`ASK#${space}`, 'AGENT#') },
+    async takeAgentAsk(space, agent, by) {
+      return tx(() => { if (row(`ASK#${space}`, `AGENT#${agent}`)?.by !== by) return false; del(`ASK#${space}`, `AGENT#${agent}`); return true });
+    },
+    async emailInvitesOf(user) { return docs(`USER#${user}`, 'INVITE#') },
+    async takeEmailInvite(space, email, user) {
+      return tx(() => {
+        const a = row(`INVITE#${space}`, `EMAIL#${email}`), b = row(`USER#${user}`, `INVITE#${space}`);
+        if (a?.user !== user || b?.email !== email) return false;
+        del(`INVITE#${space}`, `EMAIL#${email}`); del(`USER#${user}`, `INVITE#${space}`); return true;
+      });
+    },
+    async bumpRate(pk, sk, max, ttl) {
+      return tx(() => { const n = row(pk, sk)?.n ?? 0; if (n >= max) return false; put(pk, sk, { n: n + 1 }, { ttl }); return true });
+    },
+    // Account profile (hub/src/accounts.ts): same rows and guards as aws.ts.
+    async listPilots() { return docs(PILOT_PK, 'PILOT#') },
+    async setPilotAccepted(id, account, at) {
+      return tx(() => { const p = row(PILOT_PK, `PILOT#${id}`); if (!p) return false; const { ttl: _t, ...rest } = p; put(PILOT_PK, `PILOT#${id}`, { ...rest, status: 'accepted', account, acceptedAt: at }); return true });
+    },
+    async getProfile(user) {
+      const p = row(`USER#${user}`, 'PROFILE');
+      return p ? { validated: p.validated === true, ...(typeof p.quota?.spaces === 'number' ? { quota: { spaces: p.quota.spaces } } : {}), owned: p.owned ?? 0 } : null;
+    },
+    async putProfile(user, p) {
+      tx(() => {
+        const { quota: _q, ...cur } = row(`USER#${user}`, 'PROFILE') ?? {};
+        put(`USER#${user}`, 'PROFILE', { ...cur, validated: p.validated, ...(p.quota?.spaces !== undefined ? { quota: { spaces: p.quota.spaces } } : {}) });
+      });
+    },
+    async setSpaceOwner(space, owner, from) {
+      return tx(() => {
+        const s = row(`SPACE#${space}`, 'META');
+        if (!s || (s.owner ?? null) !== from) return 'stale' as const;
+        if (owner === from) return 'ok' as const;
+        const p = row(`USER#${owner}`, 'PROFILE') ?? {};
+        if (typeof p.quota?.spaces === 'number' && (p.owned ?? 0) >= p.quota.spaces) return 'quota' as const;
+        put(`SPACE#${space}`, 'META', { ...s, owner });
+        put(`USER#${owner}`, 'PROFILE', { ...p, owned: (p.owned ?? 0) + 1 });
+        if (from !== null) { const o = row(`USER#${from}`, 'PROFILE') ?? {}; put(`USER#${from}`, 'PROFILE', { ...o, owned: (o.owned ?? 0) - 1 }) }
+        return 'ok' as const;
+      });
+    },
+    async setSpaceGitlab(space, on) {
+      tx(() => { const s = row(`SPACE#${space}`, 'META'); if (!s) return; if (on) s.gitlab = true; else delete s.gitlab; put(`SPACE#${space}`, 'META', s); });
     },
     async setProfile(space, user, name, role, avatar) {
       return tx(() => {
@@ -247,7 +336,7 @@ export function openSqliteStore(path = ':memory:'): SqliteStore {
     async searchCorpus(spaces) {
       const threads = [], messages = [];
       for (const space of new Set(spaces)) for (const t of docs(`SPACE#${space}`, 'THREAD#')) {
-        threads.push({ id: t.id, space: t.space, title: t.title, ...(t.kind ? { kind: t.kind } : {}), updatedAt: t.updatedAt });
+        threads.push({ id: t.id, space: t.space, title: t.title, ...(t.kind ? { kind: t.kind } : {}), updatedAt: t.updatedAt, ...(t.access ? { access: t.access } : {}) });
         for (const m of docs(`THREAD#${t.id}`, 'MSG#')) messages.push({ id: m.id, thread: m.thread, author: m.author, type: m.type, text: m.text, ...(m.files ? { files: m.files } : {}), at: m.at });
       }
       return { threads, messages };
@@ -282,6 +371,15 @@ export function openSqliteStore(path = ':memory:'): SqliteStore {
       return tx(() => { const m = row(`THREAD#${thread}`, `MSG#${id}`); if (!m || m.subtopic) return false; m.subtopic = topic; put(`THREAD#${thread}`, `MSG#${id}`, m); return true });
     },
     async deleteMessage(thread, id) { del(`THREAD#${thread}`, `MSG#${id}`) },
+    async pollWrite(thread, id, w) {
+      return tx(() => {
+        const m = row(`THREAD#${thread}`, `MSG#${id}`), p = m?.ask?.poll;
+        if (!p?.votes || p.closed) return null;
+        if ('key' in w) p.votes[w.key] = w.vote; else p.closed = w.closed;
+        m.rev = (m.rev ?? 0) + 1;
+        put(`THREAD#${thread}`, `MSG#${id}`, m); return msgOut(m);
+      });
+    },
     async eraseMessage(thread, id, rev, deleted) {
       return tx(() => {
         const m = row(`THREAD#${thread}`, `MSG#${id}`);
@@ -313,6 +411,14 @@ export function openSqliteStore(path = ':memory:'): SqliteStore {
     },
     async getGithub(space) { return row(`SPACE#${space}`, 'GITHUB') },
     async putGithub(s) { put(`SPACE#${s.space}`, 'GITHUB', s) },
+    async setSpaceGithub(space, github) {
+      return tx(() => {
+        const s = row(`SPACE#${space}`, 'META');
+        if (!s) return false;
+        if (github) s.github = github; else delete s.github;
+        put(`SPACE#${space}`, 'META', s); indexAdd('GITHUB', 'spaces', space, !!github); return true;
+      });
+    },
     async listPins(user, space) { return docs(`USER#${user}`, 'PIN#').filter(p => p.space === space) },
     async putPin(user, p) { return putLater(`USER#${user}`, `PIN#${p.thread}`, p) },
     async mutedIn(space) { return docs(`SPACE#${space}`, 'MUTE#').filter(m => m.on === true).map(m => m.user) },
@@ -320,6 +426,8 @@ export function openSqliteStore(path = ':memory:'): SqliteStore {
       return [...new Set(spaces)].map(s => row(`SPACE#${s}`, `MUTE#${user}`)).filter(Boolean).map(m => ({ space: m.space, on: m.on === true, at: m.at }));
     },
     async putMute(user, m) { return putLater(`SPACE#${m.space}`, `MUTE#${user}`, { user, ...m }) },
+    async getSpaceGroups(user) { const r = row(`USER#${user}`, 'SPGROUPS'); return r ? { groups: r.groups, ...(Array.isArray(r.order) ? { order: r.order } : {}), at: r.at } : null },
+    async putSpaceGroups(user, g) { return putLater(`USER#${user}`, 'SPGROUPS', { groups: g.groups, ...(g.order ? { order: g.order } : {}), at: g.at }) },
     async seenMarks(user, space, threads) {
       return [...new Set(threads)].map(t => row(`USER#${user}`, `SEEN#${space}#${t}`)).filter(Boolean).map(m => ({ thread: m.thread, at: m.at }));
     },
@@ -337,6 +445,13 @@ export function openSqliteStore(path = ':memory:'): SqliteStore {
     async listPushes(user) { return docs(`USER#${user}`, 'PUSH#') },
     async putPush(user, p) { put(`USER#${user}`, `PUSH#${p.id}`, p, { ttl: Math.floor(p.at / 1000) + PUSH_TTL_S }) },
     async deletePush(user, id) { del(`USER#${user}`, `PUSH#${id}`) },
+    async putNotifs(users, n) { tx(() => { for (const u of new Set(users)) put(`USER#${u}`, `NOTIF#${n.id}`, n, { ttl: Math.floor((n.at + NOTIF_TTL_MS) / 1000) }) }) },
+    async listNotifs(user, limit) { return docs(`USER#${user}`, 'NOTIF#', { desc: true, limit }) },
+    async readNotif(user, id) {
+      return tx(() => { const n = row(`USER#${user}`, `NOTIF#${id}`); if (!n) return false; put(`USER#${user}`, `NOTIF#${id}`, { ...n, read: true }, { ttl: ttlOf(`USER#${user}`, `NOTIF#${id}`) ?? undefined }); return true });
+    },
+    async notifSeen(user) { return row(`USER#${user}`, 'NOTIFSEEN')?.at ?? 0 },
+    async putNotifSeen(user, at) { return putLater(`USER#${user}`, 'NOTIFSEEN', { at }) },
     async putPreview(p) { put(`PREVIEW#${p.session}`, 'META', p, { ttl: Math.floor(p.at / 1000) + PREVIEW_SESSION_S }) },
     async getPreview(session) { return row(`PREVIEW#${session}`, 'META') },
     async deletePreview(session) { del(`PREVIEW#${session}`, 'META') },
@@ -352,6 +467,12 @@ export function openSqliteStore(path = ':memory:'): SqliteStore {
     async listBgWatches() { return docs('BGWATCH', '') },
     async deleteBgWatch(thread, deadline) {
       return tx(() => { const w = row('BGWATCH', thread); if (!w || (deadline !== null && w.deadline !== deadline)) return false; return del('BGWATCH', thread) });
+    },
+    async putTurnWatch(w) { put('TURNWATCH', `${w.thread}#${w.agent}`, w, { ttl: Math.floor(w.since / 1000) + 7 * 86_400 }) },
+    async listTurnWatches() { return docs('TURNWATCH', '') },
+    async deleteTurnWatch(thread, agent, since) {
+      const k = `${thread}#${agent}`;
+      return tx(() => { const w = row('TURNWATCH', k); if (!w || (since !== null && w.since !== since)) return false; return del('TURNWATCH', k) });
     },
 
     // ------------------------------------------------------------ project memory

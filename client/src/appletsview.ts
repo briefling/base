@@ -30,6 +30,8 @@ export interface AppletsDeps {
   md(text: string, space: string): Node;
   /** Read URL of an attachment (null: asked from the hub, a render follows its answer). */
   urlFor(fid: string): string | null;
+  /** What an agent lacks to run an applet (protocol/agentcaps.ts NEEDS.applet): [] = fine, null = unknown (no warning). */
+  capsWarn?(space: string, agent: string): string | null;
 }
 export interface Applets {
   appletsView(space: string): HTMLElement;
@@ -67,6 +69,8 @@ export function appletsModule(kit: UiKit, S: AppletsShared, d: AppletsDeps): App
   const runsBy = new Map<string, AppletRunInfo[]>(), results = new Map<string, AppletResult>();
   /** Applet cards a lead switched to « leads only » before saving (default: contributors launch it too). */
   const appletLeadsOnly = new Set<string>();
+  /** Applet cards whose « members too » switch a lead flipped from the card's suggestion (`AppletCard.members`). */
+  const appletMembersFlip = new Set<string>();
   const appletErr = (code: string) => hasKey(`ap_err_${code}`) ? t(`ap_err_${code}` as Key) : errText(code);
   /** One applet frame; its answer updates the list, a refusal is shown in the menu (elsewhere: the banner). */
   async function appletReq(frame: { type: string; [k: string]: unknown }, ms = 8000): Promise<HubFrame | null> {
@@ -159,7 +163,9 @@ export function appletsModule(kit: UiKit, S: AppletsShared, d: AppletsDeps): App
         appletArt(a), h('div', { class: 'apl-tt' }, h('h3', {}, a.name),
         h('div', { class: 'apl-meta' }, t('ap_by_agent', { agent: cap(a.agent) })))),
       a.description ? h('p', { class: 'apl-desc' }, a.description) : null,
+      lead ? runnerWarn(space, a.agent) : null,
       lead ? apSwitch(!a.leadsOnly, `ap-who-${a.id}`, t('ap_who_contrib'), () => void appletReq({ type: 'applet.set', space, id: a.id, version: a.version, leadsOnly: !a.leadsOnly }), !!appletBusy) : null,
+      lead ? apSwitch(!!a.members, `ap-mem-${a.id}`, t('ap_who_members'), () => void appletReq({ type: 'applet.set', space, id: a.id, version: a.version, members: !a.members }), !!appletBusy) : null,
       h('div', { class: 'apl-foot' },
         h('button', { class: 'btn pri apl-go', type: 'button', 'data-k': `ap-run-${a.id}`, disabled: !!appletBusy, onclick: () => { appletRun = appletForm(a); refill = ''; appletMsg = null; render(); } },
           icon('play', 13), t('ap_launch')),
@@ -372,6 +378,10 @@ export function appletsModule(kit: UiKit, S: AppletsShared, d: AppletsDeps): App
         h('button', { class: 'btn ghost apl-talk', type: 'button', 'data-k': 'ap-talk', disabled: !!appletBusy, onclick: () => void talk() }, icon('messageCircle', 14), t('ap_talk')),
         h('button', { class: 'btn pri', type: 'button', 'data-k': 'ap-relaunch', disabled: !!appletBusy, onclick: relaunch }, t('ap_relaunch'))));
   }
+  /** The card's « members too » switch: its suggestion, unless the lead flipped it. */
+  const cardMembers = (msg: string, c: { members?: true }) => !!c.members !== appletMembersFlip.has(msg);
+  /** The runner lacks a feature an applet run needs (its plugin or bridge said so): one warning line. */
+  const runnerWarn = (space: string, agent: string) => { const w = d.capsWarn?.(space, agent); return w ? h('div', { class: 'sp-hint apl-cap-warn', 'data-k': 'ap-cap-warn' }, w) : null; };
   /** Applet card: what the agent proposes (agent, fields, instruction folded); a lead saves it, then it says so. */
   function appletCardEl(m: Message, th: PublicThread) {
     const c = m.applet!, d = c.draft;
@@ -380,14 +390,16 @@ export function appletsModule(kit: UiKit, S: AppletsShared, d: AppletsDeps): App
     const go2menu = h('a', { href: '#', class: 'apl-open', onclick: (e: Event) => { e.preventDefault(); S.view = { kind: 'applets', id: th.space }; S.sel = null; appletRun = null; render(); } }, t('ap_card_menu'));
     const foot = c.saved ? h('div', { class: 'pc apl-saved', 'data-k': 'apl-saved' }, t('ap_card_saved', { name: personName(c.saved.by) ?? t('a_member') }), ' · ', go2menu)
       : S.trusted.has(th.space) ? h('div', { class: 'opts apl-opts' },
-        c.id ? null : apSwitch(!appletLeadsOnly.has(m.id), 'ap-card-who', t('ap_who_contrib'), () => { if (!appletLeadsOnly.delete(m.id)) appletLeadsOnly.add(m.id); render(); }),
+        c.id ? null : apSwitch(!appletLeadsOnly.has(m.id), 'ap-card-who', t('ap_who_contrib'), () => { if (!appletLeadsOnly.delete(m.id)) appletLeadsOnly.add(m.id); if (appletLeadsOnly.has(m.id) && cardMembers(m.id, c)) { if (!appletMembersFlip.delete(m.id)) appletMembersFlip.add(m.id) } render(); }), // leads only: members off
+        c.id ? null : apSwitch(cardMembers(m.id, c), 'ap-card-mem', t('ap_who_members'), () => { if (!appletMembersFlip.delete(m.id)) appletMembersFlip.add(m.id); if (cardMembers(m.id, c)) appletLeadsOnly.delete(m.id); render(); }),
         h('button', { class: 'btn pri', 'data-k': 'ap-accept', disabled: appletBusy === 'applet.accept',
-          onclick: () => void appletReq({ type: 'applet.accept', thread: m.thread, msg: m.id, ...(c.id ? {} : { contributors: !appletLeadsOnly.has(m.id) }) }) }, ...go(c.id ? t('ap_card_update_btn') : t('ap_card_save'))))
+          onclick: () => void appletReq({ type: 'applet.accept', thread: m.thread, msg: m.id, ...(c.id ? {} : { contributors: !appletLeadsOnly.has(m.id), members: cardMembers(m.id, c) }) }) }, ...go(c.id ? t('ap_card_update_btn') : t('ap_card_save'))))
       : h('div', { class: 'pc' }, t('ap_card_lead'));
     return h('div', { class: 'propose k-applet', 'data-k': `ap-card-${m.id}` }, cardBand('applet', t(c.id ? 'ap_card_update' : 'ap_card_q', { name: d.name }), t('card_by', { agent: cap(c.by) })),
       h('div', { class: 'k-body' }, c.why ? h('div', { class: 'pw' }, c.why) : null,
         h('div', { class: 'apl-top apl-in-card' }, appletArt(d), h('div', { class: 'apl-tt' }, h('h3', {}, d.name), d.description ? h('div', { class: 'apl-meta' }, d.description) : null)),
         h('div', { class: 'pc' }, t('ap_card_agent', { agent: cap(d.agent) })),
+        runnerWarn(th.space, d.agent),
         d.steps ? h('div', { class: 'pc', 'data-k': 'ap-card-steps' }, t('ap_card_steps', { steps: d.steps.map(s => s.title).join(' → ') })) : null,
         h('ul', { class: 'apl-fields' }, ...d.fields.map(x => h('li', {}, h('b', {}, x.label), h('span', { class: 'sp-desc' }, ` · ${kind(x)}`), x.hint ? h('div', { class: 'sp-hint' }, x.hint) : null))),
         h('details', { class: 'apl-ins' }, h('summary', {}, t('ap_instruction')), h('div', { class: 'pb ab-text' }, d.instruction)),

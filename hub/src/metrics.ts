@@ -1,11 +1,12 @@
 // Metrics of a space, computed on demand (frame `metrics.get`): pure, so the router tests drive it through the fake store.
-import { METRICS_MAX_DAYS, METRICS_TOP, type MetricsBucket, type MetricsCount, type MetricsDay, type MetricsPeriod, type MetricsSplit, type PublicThread, type SpaceMetrics, type Usage, type HiddenOrigin, type HiddenUsage, type RadarMetrics, costSplit } from '../../protocol/frames.ts';
-import { RADAR_TYPES, type RadarPassCost, type Signal } from '../../protocol/radar.ts';
+import { METRICS_MAX_DAYS, METRICS_TOP, type MetricsBucket, type MetricsCount, type MetricsDay, type MetricsPeriod, type MetricsSplit, type PublicThread, type SpaceMetrics, type Thread, type Usage, type HiddenOrigin, type HiddenUsage, type RadarMetrics, costSplit } from '../../protocol/frames.ts';
+import { RADAR_TYPES, humanDismissed, type RadarPassCost, type Signal } from '../../protocol/radar.ts';
 import { addSplit, addUsage } from './usage.ts';
 import { METRICS_MAX_THREADS, METRICS_PERIODS } from '../../protocol/frames.ts';
 import { RADAR_LIST_MAX } from '../../protocol/radar.ts';
 import { byActivity, id, memberSpace, METRICS_READS, need, pool, Refused, type Deps, type Space } from './router.ts';
 import type { HubModule } from './modules.ts';
+import { visibleTo } from './access.ts';
 
 /** What the hub reads per thread for the metrics: the opener (never public) and its messages, oldest first. */
 export interface ThreadActivity {
@@ -123,16 +124,17 @@ export function radarMetrics(signals: Signal[], passes: RadarPassCost[], since: 
   if (!mine.length && !ran.length) return undefined;
   const kinds = RADAR_TYPES.map(kind => {
     const of = mine.filter(s => s.kind === kind);
-    return { kind, n: of.length, thread: of.filter(s => s.state === 'thread').length, topic: of.filter(s => s.state === 'topic').length, dismissed: of.filter(s => s.state === 'dismissed').length };
+    return { kind, n: of.length, thread: of.filter(s => s.state === 'thread').length, topic: of.filter(s => s.state === 'topic').length, dismissed: of.filter(humanDismissed).length };
   }).filter(k => k.n > 0);
   return { kinds, passes: ran.length, usd: ran.reduce((s, p) => s + p.usd, 0), signals: ran.reduce((s, p) => s + p.signals, 0) };
 }
 
 /** Metrics view of a space (humans: `metrics.get`; agents: `space_metrics`). */
-export async function metricsOf(deps: Deps, space: Space, period: MetricsPeriod, tz?: string): Promise<SpaceMetrics> {
+/** `keep`: the conversations this reader may count (private ones: hub/src/access.ts), decided by the caller. */
+export async function metricsOf(deps: Deps, space: Space, period: MetricsPeriod, keep: (t: Pick<Thread, 'access'>) => boolean, tz?: string): Promise<SpaceMetrics> {
   const now = deps.now(), span = PERIOD_MS[period], since = span === null ? null : now - span;
   // Bounded work per call: past METRICS_MAX_THREADS, the least recently active threads are left out (said in the view).
-  const all = (await deps.store.listThreads(space.id, since ?? 0)).sort(byActivity);
+  const all = (await deps.store.listThreads(space.id, since ?? 0)).filter(keep).sort(byActivity);
   const threads = all.slice(0, METRICS_MAX_THREADS);
   const rows = await pool(threads, METRICS_READS, async thread => ({ thread, activity: await deps.store.threadActivity(thread.id) }));
   // Hidden turns: whole UTC days from the period's start (a day's row is not split by hour).
@@ -150,7 +152,7 @@ export const metrics: HubModule = {
     if (f.type === 'metrics.get') {
       need(id(f.space) && METRICS_PERIODS.includes(f.period) && (f.tz === undefined || (typeof f.tz === 'string' && f.tz.length <= 64)));
       const space = await memberSpace(deps, who, f.space);
-      await reply({ v: 2, type: 'metrics', space: space.id, metrics: await metricsOf(deps, space, f.period, f.tz) });
+      await reply({ v: 2, type: 'metrics', space: space.id, metrics: await metricsOf(deps, space, f.period, t => visibleTo(t, who.id), f.tz) });
       return;
     }
     throw new Refused('unknown_type');

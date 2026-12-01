@@ -4,6 +4,7 @@
 // them as untrusted DATA, one clipped JSON object per line, each with the dedup key the hub imposes: a bug or security
 // signal of a managed pass is accepted only under one of these keys (hub/src/radar.ts radarSignal).
 import { createHash } from 'node:crypto';
+import { OPEN_ISSUES_PAGE, type SourceReader } from './forge.ts';
 import { RADAR_SEVERITIES, SIGNAL_KEY_MAX, normKey, type SignalSeverity } from '../../protocol/radar.ts';
 
 export const TITLE_MAX = 120;
@@ -164,13 +165,6 @@ export function sourcesBlock(items: SourceItem[], notes: string[] = []): string 
 
 // ---------------------------------------------------------------- live reads (GitHub Lambda)
 
-export interface SourceReader {
-  openIssues(repo: string): Promise<any[]>;
-  defaultBranch(repo: string): Promise<string>;
-  branchHead(repo: string, branch: string): Promise<string>;
-  commitTree(repo: string, sha: string): Promise<{ tree: string; blobs: Map<string, string> }>;
-  blobText(repo: string, sha: string): Promise<string>;
-}
 
 const short = (e: unknown) => clip((e as Error)?.message ?? e, 80);
 async function pool<T, R>(xs: T[], n: number, f: (x: T) => Promise<R>): Promise<R[]> {
@@ -187,33 +181,56 @@ async function osvIds(fetchFn: typeof fetch, pins: Pin[]): Promise<string[][]> {
     const r = await fetchFn(`${OSV}/querybatch`, { method: 'POST', body: JSON.stringify({ queries }), headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(15_000) });
     if (!r.ok) throw new Error(`osv_${r.status}`);
     const j: any = await r.json();
+    // one result per query, or the read failed: a short answer would read as « no advisory » and clear real ones
+    if (!Array.isArray(j?.results) || j.results.length !== queries.length) throw new Error('osv_partial');
     out.push(...queries.map((_, k) => ((j?.results?.[k]?.vulns ?? []) as any[]).map(v => String(v?.id ?? '')).filter(Boolean)));
   }
   return out;
 }
 
 /**
- * Everything the bug and security detectors read for these repos. Failures become notes (the pass still runs); items
- * whose key a human already sorted (`decided`) are left out, counted in a note.
+ * What a pass read in full, per repo (lower case): every open issue (the page was not full), and the lockfiles at a
+ * commit (all read, OSV answered). Only there may the hub clear a signal it no longer finds (radar.ts radarPassSources).
  */
-export async function collectSources(gh: SourceReader, repos: string[], opts: { issues: boolean; advisories: boolean; decided: Set<string>; fetchFn?: typeof fetch }): Promise<{ items: SourceItem[]; notes: string[] }> {
-  const fetchFn = opts.fetchFn ?? fetch, notes: string[] = [], items: SourceItem[] = [];
+export interface SourcesRead { issues: Set<string>; advisories: Map<string, string> }
+
+/** Repo of an issue or advisory key (lower case, as normKey writes it), or null. */
+export function keyRepo(key: string): string | null {
+  const m = /^issue (\S+)#\d+$/.exec(key) ?? /^advisory (\S+) /.exec(key);
+  return m ? m[1] : null;
+}
+
+/**
+ * Everything the bug and security detectors read for these repos. Failures become notes (the pass still runs); items
+ * whose key a human already sorted (`decided`) are left out, counted in a note. `read`: what was read in full.
+ */
+export async function collectSources(gh: SourceReader, repos: string[], opts: { issues: boolean; advisories: boolean; decided: Set<string>; fetchFn?: typeof fetch }): Promise<{ items: SourceItem[]; notes: string[]; read: SourcesRead }> {
+  const fetchFn = opts.fetchFn ?? fetch, notes: string[] = [], items: SourceItem[] = [], read: SourcesRead = { issues: new Set(), advisories: new Map() };
   for (const repo of repos) {
     if (opts.issues) {
-      try { items.push(...issueItems(repo, await gh.openIssues(repo))); }
-      catch (e) { notes.push(`Open issues of ${repo} unavailable (${short(e)}).`); }
+      try {
+        const raw = await gh.openIssues(repo);
+        items.push(...issueItems(repo, raw));
+        if (raw.length < OPEN_ISSUES_PAGE) read.issues.add(repo.toLowerCase()); // a full page may hide older open issues
+      } catch (e) { notes.push(`Open issues of ${repo} unavailable (${short(e)}).`); }
     }
     if (!opts.advisories) continue;
     try {
-      const blobs = (await gh.commitTree(repo, await gh.branchHead(repo, await gh.defaultBranch(repo)))).blobs;
+      const sha = await gh.branchHead(repo, await gh.defaultBranch(repo));
+      const blobs = (await gh.commitTree(repo, sha)).blobs;
       const paths = manifestPaths([...blobs.keys()]);
-      if (paths.length > MANIFESTS_MAX) notes.push(`${repo}: ${paths.length - MANIFESTS_MAX} more lockfiles not read.`);
+      let full = paths.length <= MANIFESTS_MAX;
+      if (!full) notes.push(`${repo}: ${paths.length - MANIFESTS_MAX} more lockfiles not read.`);
       const pins: Pin[] = [];
       for (const p of paths.slice(0, MANIFESTS_MAX)) {
         try { pins.push(...pinsOf(p, await gh.blobText(repo, blobs.get(p)!))); }
-        catch (e) { notes.push(`${repo}/${p} not read (${short(e)}).`); }
+        catch (e) { full = false; notes.push(`${repo}/${p} not read (${short(e)}).`); }
       }
-      if (!pins.length) { if (!paths.length) notes.push(`${repo}: no lockfile found (package-lock.json, requirements*.txt, pyproject.toml).`); continue; }
+      if (!pins.length) {
+        if (!paths.length) notes.push(`${repo}: no lockfile found (package-lock.json, requirements*.txt, pyproject.toml).`);
+        if (full) read.advisories.set(repo.toLowerCase(), sha);
+        continue;
+      }
       const ids = await osvIds(fetchFn, pins);
       const all = [...new Set(ids.flat())];
       if (all.length > OSV_DETAILS_MAX) notes.push(`${repo}: ${all.length - OSV_DETAILS_MAX} more advisories not detailed.`);
@@ -223,9 +240,10 @@ export async function collectSources(gh: SourceReader, repos: string[], opts: { 
         catch { /* listed without details */ }
       });
       items.push(...advisoryItems(repo, pins.map((pin, k) => ({ pin, ids: ids[k] })), vulns));
+      if (full) read.advisories.set(repo.toLowerCase(), sha);
     } catch (e) { notes.push(`Advisories of ${repo} unavailable (${short(e)}).`); }
   }
   const kept = items.filter(i => !opts.decided.has(i.key));
   if (kept.length < items.length) notes.push(`${items.length - kept.length} item(s) already sorted by the team (thread or dismissed) left out.`);
-  return { items: kept, notes };
+  return { items: kept, notes, read };
 }

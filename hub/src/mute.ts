@@ -5,18 +5,19 @@
 // (`agentMentions`) live here too: both decide who a message rings for. A module without on/off, plugged in through
 // hub/src/modules.ts.
 import { type HubFrame, type Message, type Mute, type Principal } from '../../protocol/frames.ts';
-import { agentMentionTo, unmuted } from '../../protocol/notify.ts';
+import { agentMentionTo, unmuted, withMentioned } from '../../protocol/notify.ts';
 import { mentionedIds } from '../../client/src/recent.ts';
 import { broadcast, humansOf, memberSpace, mutateThread, need, publicThread, sendOne, type Deps, type Space, type StoredThread } from './router.ts';
 import type { HubModule } from './modules.ts';
 
 type Reply = (f: HubFrame) => Promise<boolean>;
 
-/** `to` minus the members who muted `space`, unless `text` @mentions them. No read when nobody is to be notified. */
-export async function withoutMuted(deps: Pick<Deps, 'store'>, space: Space, to: string[], text: string): Promise<string[]> {
+/** `to` minus the members who muted `space`, unless `text` @mentions them or the message replies to them (`replied`,
+ *  hub/src/reply.ts). No read when nobody is to be notified. */
+export async function withoutMuted(deps: Pick<Deps, 'store'>, space: Space, to: string[], text: string, replied: readonly string[] = []): Promise<string[]> {
   if (!to.length) return to;
   const muted = new Set(await deps.store.mutedIn(space.id));
-  return muted.size ? unmuted(to, muted, mentionedIds(text, humansOf(space))) : to;
+  return muted.size ? unmuted(to, muted, [...mentionedIds(text, humansOf(space)), ...replied]) : to;
 }
 
 /**
@@ -30,11 +31,13 @@ export async function agentMentions(deps: Deps, cur: StoredThread, as: string, m
   if (!space) return [];
   const mentioned = mentionedIds(msg.text, humansOf(space));
   const turnAt = cur.turns?.[as]?.at ?? cur.lastTurnAt;
-  if (!agentMentionTo(mentioned, space.members, turnAt, cur.mentionAt).length) return [];
+  // Also kept on the conversation (`mentioned`, the « For me » filter), even when this turn already rang.
+  if (!agentMentionTo(mentioned, space.members, turnAt, cur.mentionAt).length && withMentioned(cur.mentioned, mentioned, space.members)?.length === (cur.mentioned?.length ?? 0)) return [];
   let to: string[] = [];
   const next = await mutateThread(deps, cur.id, { type: 'noop' }, undefined, undefined, x => {
     to = agentMentionTo(mentioned, space.members, turnAt, x.mentionAt);
-    return to.length ? { ...x, mentionAt: turnAt } : x;
+    const m = withMentioned(x.mentioned, mentioned, space.members);
+    return { ...x, ...(to.length ? { mentionAt: turnAt } : {}), ...(m?.length ? { mentioned: m } : {}) };
   }, false);
   // The write moved the version: the tabs get it, so a lead action sent with the version they hold is not refused stale.
   await broadcast(deps, cur.space, { v: 2, type: 'event', event: 'thread.upserted', data: publicThread(next) });

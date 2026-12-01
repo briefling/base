@@ -1,12 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { dueKey, openSchedules, wallClock } from '../src/localsched.ts';
 import { openLocalAuth, bindAllowed, publicUrlAllowed } from '../src/localauth.ts';
-import { startServer, turnCredentials } from '../src/server.ts';
+import { HOME, masterKeyFromEnv, startServer, turnCredentials } from '../src/server.ts';
+import { Crypt, bytesMasterKey } from '../src/crypt.ts';
+import { randomBytes } from 'node:crypto';
+import { openSqliteStore } from '../src/sqlite.ts';
 import { diskSite } from '../src/localfiles.ts';
 import { readFileSync, existsSync } from 'node:fs';
 import { request } from 'node:http';
@@ -142,6 +145,18 @@ test('server in the image: listens on every address, gives its public address, w
   try { assert.ok(existsSync(join(dir, 'invite', 'join-link')), 'still unserved: a new link at each start') } finally { await again.close(); rmSync(dir, { recursive: true, force: true }) }
 });
 
+test('first start: Home has the admin as lead and space admin, its Bar feed on; a restart changes nothing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bl-home-'));
+  try {
+    for (let i = 0; i < 2; i++) { const s = await startServer({ dataDir: dir, port: 0, tick: false, log: () => {}, machine: { path: '' } }); await s.close() }
+    const sql = openSqliteStore(join(dir, 'briefling.db'));
+    try {
+      const h = (await sql.store.getSpace(HOME))!;
+      assert.deepEqual([h.members, h.trusted, h.admins, h.modulesOff ?? [], h.version], [['admin'], ['admin'], ['admin'], [], 1]);
+    } finally { sql.close() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+});
+
 test('pinned applets on a standalone server: the hub writes only a token\'s three files, the server serves them, nothing else of the folder', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'bl-pin-'));
   const tok = 'AbCdEfGhIjKlMnOpQrSt_-';
@@ -159,4 +174,51 @@ test('pinned applets on a standalone server: the hub writes only a token\'s thre
     await site.remove(`a/${tok}/manifest.webmanifest`);
     assert.equal((await get(s.port, `/a/${tok}/manifest.webmanifest`)).status, 404, 'removed with the applet');
   } finally { await s.close(); rmSync(dir, { recursive: true, force: true }) }
+});
+
+test('master key out of the data folder: no master.key written, the same key reopens, a wrong or missing key is refused at start', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bl-mk-')), data = join(dir, 'data'), key = randomBytes(32), logs: string[] = [];
+  const start = (o: { masterKey?: Buffer }) => startServer({ dataDir: data, port: 0, tick: false, log: l => void logs.push(l), machine: { path: '' }, ...o });
+  try {
+    await (await start({ masterKey: key })).close();
+    assert.ok(!existsSync(join(data, 'master.key')), 'the key stays where it was given');
+    assert.ok(!logs.some(l => /warning/.test(l)), 'no warning with the key out of the folder');
+    // Something sealed under the Home space's data key (the store Crypt of the server, its master key).
+    const sql = openSqliteStore(join(data, 'briefling.db'));
+    try { await new Crypt(sql.store, bytesMasterKey(key)).seal(HOME, 'p', 's', 'x') } finally { sql.close() }
+    await (await start({ masterKey: key })).close();
+    await assert.rejects(start({ masterKey: randomBytes(32) }), /does not open this data/);
+    await assert.rejects(start({}), /not here/, 'no key given, no master.key: refused, never a new key');
+    assert.ok(!existsSync(join(data, 'master.key')), 'and no new master.key made');
+    // The same key in master.key too (moved out, copy not deleted yet): starts, with a warning; another one: refused.
+    writeFileSync(join(data, 'master.key'), key.toString('base64') + '\n', { mode: 0o600 });
+    logs.length = 0;
+    await (await start({ masterKey: key })).close();
+    assert.ok(logs.some(l => /still in the data folder/.test(l)));
+    await (await start({})).close(); // what the key file holds: the default path still works
+    writeFileSync(join(data, 'master.key'), randomBytes(32).toString('base64') + '\n');
+    await assert.rejects(start({ masterKey: key }), /is not the master key given/);
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+});
+
+test('default master key: master.key in the data folder, with a warning at start', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bl-mk0-')), logs: string[] = [];
+  try {
+    await (await startServer({ dataDir: dir, port: 0, tick: false, log: l => void logs.push(l), machine: { path: '' } })).close();
+    assert.ok(logs.some(l => /master key is in the data folder/.test(l)));
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+});
+
+test('masterKeyFromEnv: base64 value or a file, 32 bytes, never both', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bl-mke-')), key = randomBytes(32), f = join(dir, 'k');
+  try {
+    assert.equal(masterKeyFromEnv({}), undefined);
+    assert.ok(masterKeyFromEnv({ BRIEFLING_MASTER_KEY: ` ${key.toString('base64')}\n` })!.equals(key));
+    writeFileSync(f, key.toString('base64') + '\n');
+    assert.ok(masterKeyFromEnv({ BRIEFLING_MASTER_KEY_FILE: f })!.equals(key));
+    assert.throws(() => masterKeyFromEnv({ BRIEFLING_MASTER_KEY: randomBytes(16).toString('base64') }), /not a 32-byte key/);
+    assert.throws(() => masterKeyFromEnv({ BRIEFLING_MASTER_KEY: key.toString('hex') }), /not a 32-byte key/);
+    assert.throws(() => masterKeyFromEnv({ BRIEFLING_MASTER_KEY_FILE: join(dir, 'none') }), /ENOENT.*openssl rand/);
+    assert.throws(() => masterKeyFromEnv({ BRIEFLING_MASTER_KEY: key.toString('base64'), BRIEFLING_MASTER_KEY_FILE: f }), /one or the other/);
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 });

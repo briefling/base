@@ -86,10 +86,12 @@ export function unitPath(platform: NodeJS.Platform, home: string, env: NodeJS.Pr
   return null;
 }
 
-/** The settings the service starts with: the installing shell's PATH and BRIEFLING_* (but the data folder, fixed here). */
+/** The settings the service starts with: the installing shell's PATH, BRIEFLING_* (but the data folder, fixed here) and
+ *  NODE_EXTRA_CA_CERTS (the internal CA of a self-hosted GitLab, briefling.app/docs/self-hosted « Your own GitLab »). */
 export function serviceEnv(c: Pick<InstallCtx, 'env' | 'dataDir' | 'cwd'>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(c.env)) if (k.startsWith('BRIEFLING_') && v !== undefined && k !== 'BRIEFLING_DATA' && k !== 'BRIEFLING_SERVICE') out[k] = v;
+  if (c.env.NODE_EXTRA_CA_CERTS) out.NODE_EXTRA_CA_CERTS = c.env.NODE_EXTRA_CA_CERTS;
   return { PATH: c.env.PATH ?? '/usr/bin:/bin', ...out, BRIEFLING_DATA: c.dataDir, BRIEFLING_AGENT_CWD: c.env.BRIEFLING_AGENT_CWD ?? c.cwd, BRIEFLING_SERVICE: '1' };
 }
 

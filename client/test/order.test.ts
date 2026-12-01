@@ -13,7 +13,7 @@ test('a card created mid-turn shows after the agent message that announces it', 
 });
 
 test('the turn card types move, other system messages do not', () => {
-  for (const type of ['propose', 'issue', 'about', 'plan', 'elevation'] as const)
+  for (const type of ['propose', 'issue', 'about', 'plan', 'elevation', 'action'] as const)
     assert.deepEqual(ids(convOrder([msg('c', 1, 'system', type), msg('a', 2, 'agent')])), ['a', 'c'], type);
   assert.deepEqual(ids(convOrder([msg('g', 1, 'system', 'github'), msg('a', 2, 'agent')])), ['g', 'a']);
   assert.deepEqual(ids(convOrder([msg('l', 1, 'system'), msg('a', 2, 'agent')])), ['l', 'a']);
@@ -43,6 +43,23 @@ test('a To decide card (agent ask with items) moves after the agent text; a plai
   assert.deepEqual(ids(convOrder(all)), ['q', 'a', 'card', 'h']);
   const approval: Message = { ...msg('ok?', 2, 'agent', 'ask'), ask: { id: 'ok?', options: ['once', 'deny'] } };
   assert.deepEqual(ids(convOrder([msg('q', 1, 'human'), approval, msg('a', 3, 'agent')])), ['q', 'ok?', 'a']);
+});
+
+test('turn still running: a card at the tail is hidden; once over, it shows under the text', () => {
+  const card: Message = { ...msg('card', 2, 'agent', 'ask'), ask: { id: 'card', options: [], items: [{ label: 'Motif', q: 'Quel fond ?', options: ['A', 'B'] }] } };
+  const during = [msg('q', 1, 'human'), card, msg('p', 2.5, 'system', 'plan')];
+  assert.deepEqual(ids(convOrder(during, true)), ['q']);
+  assert.deepEqual(ids(convOrder([...during, msg('a', 3, 'agent')], true)), ['q', 'a']);
+  assert.deepEqual(ids(convOrder([...during, msg('a', 3, 'agent')], false)), ['q', 'a', 'card', 'p']);
+  // A turn that ends without text still shows its cards.
+  assert.deepEqual(ids(convOrder(during, false)), ['q', 'card', 'p']);
+});
+
+test('turn running: cards already flushed by a later message stay, approvals stay', () => {
+  const all = [msg('c', 1, 'system', 'propose'), msg('a1', 2, 'agent'), msg('h', 3, 'human'), msg('a2', 4, 'agent')];
+  assert.deepEqual(ids(convOrder(all, true)), ['a1', 'c', 'h', 'a2']);
+  const approval: Message = { ...msg('ok?', 2, 'agent', 'ask'), ask: { id: 'ok?', options: ['once', 'deny'] } };
+  assert.deepEqual(ids(convOrder([msg('q', 1, 'human'), approval], true)), ['q', 'ok?']);
 });
 
 test('same timestamp: ids break the tie as before', () => {

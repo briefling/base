@@ -43,6 +43,27 @@ export function spaceIndex(e: Keys, mac: boolean): number | null {
 /** ⌘/ (Shift allowed: on an AZERTY Mac « / » is Shift+:). */
 export const isHelp = (e: Keys, mac: boolean) => cmdOnly(e, mac, true) && e.key === '/';
 
+/** ⌘P (Ctrl+P off a Mac): the space picker; the caller prevents the browser's print dialog. */
+export const isSpacePicker = (e: Keys, mac: boolean) => cmdOnly(e, mac) && e.key.toLowerCase() === 'p';
+
+/** The picker's spaces: the recently opened ones first (`mru`, most recent first), then the others in sidebar order. */
+export function pickerOrder(mru: readonly string[], spaces: readonly string[]): string[] {
+  const known = new Set(spaces), seen = mru.filter(id => known.has(id));
+  return [...new Set(seen), ...spaces.filter(id => !seen.includes(id))];
+}
+
+/** First selection: the previous space when the first one is the space on screen (⌘P then Enter goes back), else the first. */
+export const pickerStart = (order: readonly string[], open: string | null) => order.length > 1 && order[0] === open ? 1 : 0;
+
+/** Accents and case dropped, for the typed filters (⌘P, ⌘K). */
+export const fold = (x: string) => x.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+/** Typed filter: every word of `q` in the name or the id, accents and case ignored; order kept. */
+export function filterSpaces<T extends { id: string; name: string }>(items: readonly T[], q: string): T[] {
+  const words = fold(q).split(/\s+/).filter(Boolean);
+  if (!words.length) return [...items];
+  return items.filter(s => { const hay = `${fold(s.name)} ${fold(s.id)}`; return words.every(w => hay.includes(w)); });
+}
+
 /** The switcher while its modifier is held: the conversations offered and the one selected. */
 export interface Switch { ids: string[]; i: number; mod: SwitchMod }
 

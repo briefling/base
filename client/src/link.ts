@@ -18,3 +18,16 @@ export function splitMsg(hash: string): { route: string; msg: string | null } {
 export function linkUrl(loc: { origin: string; pathname: string }, route: string): string {
   return `${loc.origin}${loc.pathname}${route}`;
 }
+
+/** Route (`#/…`) of a link to this app (same origin, same page, no query), else null: such a link is followed in
+ *  place by the hash router instead of opening a new tab (which reloads the installed app). `/tour`, other paths
+ *  and other sites stay external. */
+export function internalRoute(href: string, loc: { origin: string; pathname: string } | null): string | null {
+  if (!loc) return null;
+  let u: URL;
+  try { u = new URL(href); } catch { return null; }
+  return u.origin === loc.origin && u.pathname === loc.pathname && !u.search && u.hash.startsWith('#/') ? u.hash : null;
+}
+
+/** The page's location, null outside a browser (tests). */
+export const here = (): { origin: string; pathname: string } | null => (typeof location === 'undefined' ? null : location);

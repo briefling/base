@@ -39,6 +39,20 @@ export function labelInk(hex: string): string {
   return ratio(l, luminance(LABEL_DARK)) >= ratio(l, 1) ? LABEL_DARK : LABEL_LIGHT;
 }
 
+/** Short reference of an item: `app#3` for an issue, `app!1` for a GitLab merge request (GitLab's own notation), the
+ *  project's last path segment (a GitLab path may have subgroups). Null without repo or number. */
+export function itemRef(i: Pick<GhItem, 'repo' | 'number' | 'kind' | 'id'>): string | null {
+  if (!i.repo || !i.number) return null;
+  const gl = i.id.startsWith('gl:'), name = i.repo.split('/').pop() || i.repo, num = `${i.kind === 'pr' && gl ? '!' : '#'}${i.number}`;
+  // GitLab: the number must stay readable in the List's narrow column, so a long project name is cut, never the number.
+  // GitHub items keep their full reference (unchanged; the column's CSS ellipsis as before).
+  return gl && name.length + num.length > REF_MAX ? `${name.slice(0, Math.max(1, REF_MAX - num.length - 1))}…${num}` : `${name}${num}`;
+}
+export const REF_MAX = 16;
+
+/** The Board asks the hub for a GitLab read on entry (the hub has no poll for GitLab): once per entry of the view. */
+export const gitlabReadDue = (gh: GhSnapshot | null | undefined, asked: string, space: string): boolean => gh?.forge === 'gitlab' && asked !== space;
+
 /** A board is linked: snapshot received, or linked repos (the hub only sends them if the space has a `github`). */
 export function hasBoard(gh: GhSnapshot | null | undefined, repos: readonly string[] | undefined): boolean {
   return !!gh || !!repos?.length;

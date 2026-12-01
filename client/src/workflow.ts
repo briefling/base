@@ -4,6 +4,7 @@
 import { FLOW_TRIGGERS, flowText, type FlowDef, type FlowIssue, type FlowRole, type FlowTrigger, type RoleAssign } from '../../protocol/flowcfg.ts';
 import { FLOW_TEMPLATES } from '../../protocol/flow-templates.ts';
 import { lineDiff, type DiffLine } from './about.ts';
+import type { BoardSync } from '../../protocol/boardsync.ts';
 import { teamText, type FlowAgent, type FlowTeam, type LimitKey, type TrustedAuthor } from '../../protocol/flowteam.ts';
 
 export type FlowTemplate = keyof typeof FLOW_TEMPLATES;
@@ -163,6 +164,18 @@ export const parseBots = (text: string): string[] => text.split(/[\n,]/).map(b =
 export function renameTeamRole(t: FlowTeam, from: string, to: string | null): FlowTeam {
   return { ...t, agents: t.agents.map(a => a.roles.includes(from) ? { ...a, roles: to === null ? a.roles.filter(r => r !== from) : a.roles.map(r => r === from ? to : r) } : a) };
 }
+// ---------------------------------------------------------------- board sync (protocol/boardsync.ts, read from the hub)
+const lowName = (s: string) => s.trim().toLowerCase();
+/** The boards (paths) that lack `column` now: the editor shows it red. */
+export const missingOn = (sync: BoardSync | null, column: string): string[] =>
+  !column.trim() ? [] : (sync?.projects ?? []).filter(p => p.missing.some(m => lowName(m) === lowName(column))).map(p => p.path);
+/** Lists no column names (one row per board and list): shown grey, their issues are ignored by the flow. */
+export const orphansOf = (sync: BoardSync | null): { path: string; list: string }[] => (sync?.projects ?? []).flatMap(p => p.orphans.map(list => ({ path: p.path, list })));
+/** What the save would write, per board with something to do (the preview line above Save). */
+export const syncPreview = (sync: BoardSync | null): { path: string; create: string[]; rename: { from: string; to: string }[]; reorder: boolean }[] =>
+  (sync?.projects ?? []).filter(p => p.create.length || p.rename.length || p.reorder)
+    .map(p => ({ path: p.path, create: p.create.map(s => s.column), rename: p.rename.map(({ from, to }) => ({ from, to })), reorder: !!p.reorder }));
+
 /** Line diff of a whole version (flow files, then the team). */
 export const configDiff = (a: { def: FlowDef; team: FlowTeam } | null, b: { def: FlowDef; team: FlowTeam }): DiffLine[] =>
   lineDiff(a ? flowText(a.def) + teamText(a.team) : '', flowText(b.def) + teamText(b.team));

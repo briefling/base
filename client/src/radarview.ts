@@ -4,8 +4,9 @@
 // Its own file since the modules refactor: main.ts keeps the sidebar entry (badge from `by`), the route hook and
 // Settings › Radar (radarcfg.*, whose answer also feeds the « last pass · next » line here).
 import type { HubFrame } from '../../protocol/frames.ts';
-import { RADAR_TYPES, SIGNAL_REASON_MAX, type RadarConfig, type Signal, type SignalType } from '../../protocol/radar.ts';
-import { RD_ICON, filterSignals, radarEmpty, radarPasses, radarPrimary, signalCounts, signalTodo, summarySections, upsertSignal, type StateFilter, type TypeFilter } from './radar.ts';
+import { CLEARED_BY_HUB, RADAR_TYPES, SIGNAL_REASON_MAX, type RadarConfig, type Signal, type SignalType } from '../../protocol/radar.ts';
+import { radarRunning } from './radarcfg.ts';
+import { RD_ICON, filterSignals, hubProof, radarEmpty, radarPasses, radarPrimary, signalCounts, signalTodo, summarySections, upsertSignal, type StateFilter, type TypeFilter } from './radar.ts';
 import { routeOf } from './route.ts';
 import { lang, type Key } from './i18n.ts';
 import type { UiKit } from './modules.ts';
@@ -68,6 +69,37 @@ export function radarModule(k: UiKit, admin: (space: string) => boolean, opened:
       last || next ? h('div', { class: 'rd-passes', 'data-k': 'rd-passes' }, [last, next].filter(Boolean).join(' · ')) : null,
       admin(space) ? h('a', { href: routeOf({ kind: 'settings', id: space, tab: 'radar' }, null), 'data-k': 'rd-settings' }, t('rd_settings')) : null);
   }
+  // « Run a pass » (admins, a validated profile): the detectors enabled in Settings › Radar, all ticked; radarcfg.run
+  // carries the pick (`only`) when some are unticked, the hub refuses one turned off meanwhile (detector_off).
+  let rpOpen = false, rpPick: SignalType[] = [], rpBusy = false, rpMsg: { text: string; err: boolean } | null = null;
+  async function runPass(space: string, on: SignalType[]) {
+    rpBusy = true; rpMsg = null; render();
+    const only = rpPick.length < on.length ? { only: rpPick } : {};
+    const r = await request({ type: 'radarcfg.run', space, what: 'pass', ...only }, 8000, true);
+    rpBusy = false;
+    if (!r || r.type === 'error') { const code = r?.type === 'error' ? r.code : 'timeout'; rpMsg = { text: code === 'detector_off' ? t('rd_run_off') : code === 'no_profile' ? t('rc_err_no_profile') : errText(code), err: true }; }
+    else if (r.type === 'radarcfg') { rpMsg = r.run === 'started' ? { text: t('rd_run_started'), err: false } : { text: t(`rc_res_${r.run}` as Key), err: true }; if (r.run === 'started') rpOpen = false; }
+    render();
+  }
+  function runBox(space: string) {
+    const c = radarCfgBy.get(space);
+    if (!admin(space) || !c?.profile) return null;
+    const on = RADAR_TYPES.filter(k => c.detectors[k]), running = radarRunning(c, Date.now());
+    if (!on.length) return null;
+    const msg = rpMsg ? h('span', { class: rpMsg.err ? 'err' : 'sp-notice', role: 'status', 'data-k': 'rd-run-msg' }, rpMsg.text) : null;
+    if (!rpOpen) return h('div', { class: 'rd-run' },
+      h('button', { class: 'btn ghost', type: 'button', 'data-k': 'rd-run', disabled: running || rpBusy,
+        onclick: () => { rpOpen = true; rpPick = [...on]; rpMsg = null; render(); } }, withIcon('radar', running ? t('rc_passing') : t('rc_run_pass'), 14)), msg);
+    const tick = (k: SignalType) => h('label', { class: `rd-pick rd-t-${k}` }, h('input', { type: 'checkbox', checked: rpPick.includes(k), 'data-k': `rd-run-${k}`,
+      onchange: (e: Event) => { rpPick = (e.target as HTMLInputElement).checked ? on.filter(x => x === k || rpPick.includes(x)) : rpPick.filter(x => x !== k); render(); } }),
+      icon(RD_ICON[k], 13), t(`rc_det_${k}` as Key));
+    return h('div', { class: 'rd-run open', role: 'group', 'aria-label': t('rd_run_which'), 'data-k': 'rd-run-box' },
+      h('span', { class: 'rd-run-lbl' }, t('rd_run_which')), h('div', { class: 'rd-picks' }, ...on.map(tick)),
+      h('div', { class: 'rd-run-acts' },
+        h('button', { class: 'btn ghost', type: 'button', 'data-k': 'rd-run-cancel', disabled: rpBusy, onclick: () => { rpOpen = false; rpMsg = null; render(); } }, t('cancel')),
+        h('button', { class: 'btn pri', type: 'button', 'data-k': 'rd-run-go', disabled: rpBusy || running || !rpPick.length, onclick: () => runPass(space, on) },
+          rpBusy ? t('rc_passing') : rpPick.length < on.length ? tn('rd_run_go_n', rpPick.length) : t('rd_run_go_all'))), msg);
+  }
   let rdOpen = '';
   function radarView(space: string) {
     const list = radarBy.get(space);
@@ -115,7 +147,12 @@ export function radarModule(k: UiKit, admin: (space: string) => boolean, opened:
       const goto = (id: string, key: Key, k: string) => h('a', { href: '#', class: 'rd-goto', 'data-k': k, onclick: (e: Event) => { e.preventDefault(); goThread(id); } }, t(key));
       const after = s.state === 'thread' && s.thread ? h('span', {}, s.topic ? goto(s.topic, 'rd_goto_topic', 'rd-goto-topic') : null, s.topic ? ' · ' : null, goto(s.thread, 'rd_goto', 'rd-goto'))
         : s.state === 'topic' && s.topic ? goto(s.topic, 'rd_goto_topic', 'rd-goto-topic')
+        : s.state === 'dismissed' && s.cleared ? h('span', { class: 'rd-reason', 'data-k': 'rd-cleared' }, t('rd_cleared', { who: s.cleared.by === CLEARED_BY_HUB ? t('rd_cleared_hub') : t('rd_by', { agent: cap(s.cleared.by) }), when: ago(s.cleared.at) }))
         : s.state === 'dismissed' && s.reason ? h('span', { class: 'rd-reason' }, t('rd_reason', { reason: s.reason })) : null;
+      // « no longer found »: the proof and where to check it, the human's way to undo a wrong clear (open it again)
+      const proof = s.state === 'dismissed' && s.cleared ? h('section', { class: 'rd-sec rd-proof', 'data-k': 'rd-proof' },
+        h('div', { class: 'rd-lbl' }, t('rd_proof')), h('p', {}, ((p) => p ? (p.key === 'rd_proof_issue' ? t(p.key, { ref: p.ref }) : t(p.key, { repo: p.repo, sha: p.sha })) : s.cleared!.proof)(hubProof(s))),
+        s.cleared.sources?.length ? h('ul', { class: 'rd-sources' }, ...s.cleared.sources.map(u => h('li', {}, h('a', { href: u, target: '_blank', rel: 'noopener noreferrer nofollow' }, u.replace(/^https:\/\/(www\.)?/, ''))))) : null) : null;
       return h('article', { class: `rd-detail rd-${s.severity}`, 'data-detail': s.id },
         h('div', { class: 'rd-dhead' }, h('button', { class: 'btn ic rd-back', type: 'button', 'data-k': 'rd-back', title: t('mem_back'), 'aria-label': t('mem_back'), onclick: () => { rdOpen = ''; rdAsk = ''; render(); } }, '‹'),
           h('span', { class: `rd-sev rd-sev-${s.severity}` }, sevDot(s), t(`rd_sev_${s.severity}` as Key)), h('span', { class: `rd-kind rd-t-${s.kind}` }, icon(RD_ICON[s.kind], 13), t(`rd_type_${s.kind}` as Key)),
@@ -129,11 +166,12 @@ export function radarModule(k: UiKit, admin: (space: string) => boolean, opened:
           s.trial ? h('li', { 'data-k': 'rd-trial' }, t('rd_trial', { trial: s.trial })) : null) : null,
         h('div', { class: 'rd-lbl' }, tn('rd_sources_n', s.sources.length)),
         h('ul', { class: 'rd-sources' }, ...s.sources.map(u => h('li', {}, h('a', { href: u, target: '_blank', rel: 'noopener noreferrer nofollow' }, u.replace(/^https:\/\/(www\.)?/, ''))))),
+        proof,
         h('div', { class: 'rd-meta' }, t('rd_seen', { n: s.seen, when: ago(s.lastAt) }), ' · ', t('rd_by', { agent: cap(s.agent) }), after ? ' · ' : null, after),
         rdErr ? h('div', { class: 'err', role: 'status' }, rdErr) : null,
         actions);
     };
-    return h('section', { class: `overview radar${rdOpen && sel?.id === rdOpen ? ' has-open' : ''}` }, head, h('div', { class: 'scroll' }, filters,
+    return h('section', { class: `overview radar${rdOpen && sel?.id === rdOpen ? ' has-open' : ''}` }, head, h('div', { class: 'scroll' }, runBox(space), filters,
       shown.length ? h('div', { class: 'rd-lay' }, h('div', { class: 'rd-items', role: 'list' }, ...shown.map(line)), detail(sel!)) : radarEmptyView(space)));
   }
   return {
@@ -149,7 +187,7 @@ export function radarModule(k: UiKit, admin: (space: string) => boolean, opened:
         // Admins: the Radar config too, for the « last pass · next » line of the empty list (radarcfg.get is admin-only).
         if (adm) k.post({ type: 'radarcfg.get', client_id: newCid(), space }); }
     },
-    left() { radarFor = ''; rdAsk = ''; rdErr = ''; rdOpen = ''; },
+    left() { radarFor = ''; rdAsk = ''; rdErr = ''; rdOpen = ''; rpOpen = false; rpMsg = null; },
     by: radarBy,
     detail: () => rdOpen,
   };

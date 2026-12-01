@@ -32,6 +32,25 @@ export function fmtDur(s: number): string {
 
 /** Waveform of the player: BARS bars, each at a height level 1..LEVELS (CSS classes `l1`..`l8`: the CSP forbids inline
  *  heights). Peak of each slice of the samples, scaled to the loudest one, so a quiet recording still fills the pill. */
+/** Bars of the recording panel's live level meter. */
+export const LIVE_BARS = 15;
+/**
+ * Live level meter of the recording panel: `n` bar heights in 0..1 from an AnalyserNode's byte spectrum, mirrored
+ * so the loudest (low, voice) bands sit in the middle. Only the bins up to ~4 kHz (`voiceBins`) count: higher ones
+ * stay near 0 for a voice and would leave dead bars. Floor 0.08 so silence still shows a thin line.
+ */
+export function liveLevels(freq: ArrayLike<number>, voiceBins: number, n = LIVE_BARS): number[] {
+  const half = Math.ceil(n / 2), bins = Math.max(1, Math.min(voiceBins, freq.length - 1));
+  const band = (i: number) => {
+    const lo = 1 + Math.floor(i * bins / half), hi = Math.max(lo + 1, 1 + Math.floor((i + 1) * bins / half));
+    let s = 0; for (let j = lo; j < hi; j++) s += freq[j] ?? 0;
+    return Math.max(0.08, Math.min(1, (s / (hi - lo) - 60) / 170)); // minus a noise floor: a near voice no longer pins every bar at the top
+  };
+  const side = Array.from({ length: half }, (_, i) => band(i)); // low -> high
+  const out = [...side.slice(n % 2 ? 1 : 0).reverse(), ...side];
+  return out;
+}
+
 export const BARS = 36;
 export const LEVELS = 8;
 export function peaksOf(samples: ArrayLike<number>, n = BARS): number[] {

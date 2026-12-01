@@ -1,22 +1,37 @@
 // briefling protocol v2: JSON frames exchanged over the hub WebSocket.
 // Single source of truth for the TypeScript types (the Hermes Python plugin follows this file).
 
+import type { SpaceGroup, SpaceGroups } from './spacegroups.ts';
+import type { NotifItem } from './notiflog.ts';
 import type { BrowserFrame } from './browser.ts';
-import type { AgentMemoryEntry, MemoryAction, MemoryBatch, MemoryCompact, MemoryEntry, MemoryFileError, MemoryKind, MemoryMode, MemoryReviewVerdict, MemoryRun, MemoryVocab, MemoryWake, PushedMemoryEntry } from './memory.ts';
-import type { FlowDef } from './flowcfg.ts';
+import type { AgentMemoryEntry, MemoryAction, MemoryBatch, MemoryCompact, MemoryEntry, MemoryFileError, MemoryKind, MemoryMode, MemoryReviewVerdict, MemoryRun, MemoryVocab, MemoryWake, PushedMemoryEntry, PinnedRule, IndexedRule } from './memory.ts';
+import type { FlowDef, FlowState } from './flowcfg.ts';
+import type { BoardSync, BoardWrite } from './boardsync.ts';
 import type { BundleFile, BundleTarget, FlowSource, FlowTeam } from './flowteam.ts';
+import type { BOARD_OPS, BoardItem } from './flowboard.ts';
 import type { SecretKind, SecretLine } from './secret.ts';
 import type { Routine, RoutineDraft } from './routines.ts';
 import type { Applet, AppletCard, AppletDraft, AppletResult, AppletRunInfo, AppletValue } from './applets.ts';
 import type { Correspondent, Exchange, ExchangeConfig, ExchangeMail, ExchangeRequest, ExchangeSummary, MailIn, RequestSide } from './exchanges.ts';
-import type { SignalType, RadarConfig, RadarCorrection, RadarDetectors, RadarProfile, RadarRhythm, RadarRunKind, RadarRunResult, Signal, SignalDraft } from './radar.ts';
+import type { SignalType, RadarConfig, RadarCorrection, RadarDetectors, RadarProfile, RadarRhythm, RadarRunKind, RadarRunResult, Signal, SignalDraft, ProfileEdit, ProfileDiff } from './radar.ts';
 import type { Module } from './modules.ts';
+import type { PollState } from './poll.ts';
 import type { CacheTtl, UpdateBlock } from './plugin.ts';
+import type { AgentApproval, ApprovalMode, ApprovalPush } from './approval.ts';
 import type { ThreadTags } from './tags.ts';
 import type { Reminder, ReminderCard, ReminderList } from './reminders.ts';
 import type { Lead } from './leads.ts';
+import type { AgentCard } from './agentcard.ts';
+import type { LogLine } from './logs.ts';
+import type { AgentSkill, IndexedSkill, SkillFileError, SpaceSkill } from './skills.ts';
+import type { GitlabStatus } from './gitlab.ts';
+import type { GhProjectState } from './ghproject.ts';
+import type { ExportInfo, ExportPart } from './export.ts';
+import type { FirstSteps } from './firststeps.ts';
+import type { WelcomeLang, WelcomeLine, WelcomeMark } from './welcome.ts';
 import type { IceServer, PreviewError, PreviewLine } from './preview.ts';
 import type { LastSeen, Presence, PresenceState } from './presence.ts';
+import type { DocCard, DocInfo, DocVersion } from './documents.ts';
 
 export const PROTOCOL = 'briefling.v2';
 export const MAX_TEXT = 32_000;
@@ -113,7 +128,7 @@ export interface PushSub { endpoint: string; keys: { p256dh: string; auth: strin
 /** `badge`: the recipient's Your turn total over all their spaces at send time (app icon badge, `isMyTurn`). */
 /** `msg`: the message the notification is about (a new message, or the agent's last answer for Your turn): a click
  *  scrolls to it and flashes it, like a search result. */
-export interface PushPayload { title: string; body: string; space: string; thread?: string; msg?: string; view?: 'memory' | 'radar' | 'reminders'; badge?: number }
+export interface PushPayload { title: string; body: string; space: string; thread?: string; msg?: string; view?: 'memory' | 'radar' | 'reminders' | 'join'; badge?: number }
 /** Levels of a topic's family walked through `spawned` (topic → thread → thread opened from it …): Lounge card rows,
  *  pin bar counts and the hub's sync join. A bound, not a product limit: deeper ones are left out. */
 export const FAMILY_DEPTH = 4;
@@ -128,7 +143,7 @@ export interface SpawnedThread { id: string; title: string; state: ThreadState; 
 export const SEEN_MAX = 100;                   // read marks per `seen` frame (one batch at reconnection)
 /** Space id (created in the app, permanent: used in the URL and the keys); `now` is a client route. */
 export const SPACE_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
-export const RESERVED_SPACES = ['now', 'new-space'];
+export const RESERVED_SPACES = ['now', 'new-space', 'platform']; // client routes (#/now, #/new-space, #/platform)
 export const AGENT_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 /** Parallel work (space settings): at most MAX_PARALLEL threads per agent, MAX_RESOURCES shared resources. */
 export const MAX_PARALLEL = 5;
@@ -139,7 +154,8 @@ export const RESOURCE_RE = /^[a-z][a-z0-9-]{0,23}(?::[a-z0-9][a-z0-9._-]{0,47})?
  * Fixed resource types: a resource saved from the settings is `<type>` or `<type>:<name>` with a
  * type of this list, so every agent reads the same kind of lock. Names stored before the list existed are read as is.
  */
-export const RESOURCE_TYPES = ['stack', 'release', 'emulator', 'gateway'] as const;
+// `gpu`: a machine's compute an agent has and others may need (`gpu:mlx`, proposed by the agent that has it).
+export const RESOURCE_TYPES = ['stack', 'release', 'emulator', 'gateway', 'gpu'] as const;
 export type ResourceType = typeof RESOURCE_TYPES[number];
 export const resourceType = (r: string) => r.split(':')[0];
 export const typedResource = (r: string) => RESOURCE_RE.test(r) && (RESOURCE_TYPES as readonly string[]).includes(resourceType(r));
@@ -166,13 +182,15 @@ export const normEmail = (x: unknown): string | null => {
 };
 
 /** A space as a member sees it (sidebar list). */
-export interface SpaceInfo { id: string; name: string; memPending?: number; modules?: Module[]; nontech?: true; admin?: true; muted?: true } // memPending: memory entries waiting for you (reviewers only); modules: on (protocol/modules.ts), missing = all;
+export interface SpaceInfo { id: string; name: string; memPending?: number; modules?: Module[]; nontech?: true; admin?: true; muted?: true; icon?: string } // memPending: memory entries waiting for you (reviewers only); modules: on (protocol/modules.ts), missing = all;
 // nontech: YOU are flagged « not technical » in this space (sent to that member only): the client folds the technical details
 // admin: YOU are an admin of this space (Space.admins, sent to that member only): its Settings open to you
 // muted: YOU put this space on mute (personal, hub/src/mute.ts): its messages stop notifying you, except your turns and mentions
+// icon: the space's icon set by its admin (protocol/spaceicon.ts), missing = the folder (or past the list's image budget)
 /**
  * Space settings, read and written by the admins only (global hub role, or `admins` of this space). `version` grows on every write:
- * the hub refuses (`stale`) a save made on an outdated version. `trusted` ⊆ `members`, `defaultAgent` ∈ `agents`.
+ * the hub refuses (`stale`) a save made on an outdated version. `trusted` ⊆ `members`, `defaultAgent` ∈ `agents`,
+ * missing when `agents` is empty (a space created without an agent; the first one attached becomes the default).
  * Roles of a space, each one includes the previous (Blair, Oct 2026): member (`members`: reads and writes, no agent acts
  * on their messages), contributor (`contributors`: the agents also answer them in the Lounge, they launch nothing), lead
  * (`trusted`: also makes the agents work: opens threads, archives, stops a turn, approves an issue; their go is the ship
@@ -180,12 +198,38 @@ export interface SpaceInfo { id: string; name: string; memPending?: number; modu
  * technical » (any role); the agents talk to them without jargon. Set by the admin only, never by the member.
  * Archived: hidden from everyone, threads kept, agents unplugged; reversible.
  */
+/** A pilot sign-up as the platform admin sees it (hub/src/pilotadmin.ts): `account` once accepted (invited, validated). */
+/** Platform console (hub/src/platform.ts, global admins): an account, with no e-mail and nothing of its spaces' content. */
+export interface PlatformAccount { id: string; name: string; email?: string; validated: boolean; quota?: { spaces?: number }; owned: number; spaces: number; invite?: 'pending' | 'expired' }
+/** Platform console: a space as the platform admin sees it, member or not: its identity, sizes and validated orgs, never
+ *  its description, its conversations nor any other text written in it. `people` = the ids of its human members (their
+ *  names are the console's accounts), so that ownership moves to one of them (platform.owner). */
+export interface PlatformSpace { id: string; name: string; owner?: string; members: number; agents: number; archived?: true; repoOrgs: string[]; version: number; member: boolean; people: string[] }
+/** Platform console, account sheet: one agent the account owns (AGENT#/OWNER). kind/version: the release its instance
+ *  reported (kind 'acp' = an ACP bridge, else the Hermes plugin; missing = never reported); since = connected since
+ *  (its instance subscribed now, since its last subscribe; missing = offline); seen = offline, its latest « last seen »
+ *  in its spaces (missing = never recorded); spaces = where it works, archived ones included. */
+export interface PlatformAgent { agent: string; kind?: 'hermes' | 'acp'; version?: string; since?: number; seen?: number; spaces: { id: string; name: string; archived?: true }[] }
+/** Platform console, space sheet: one agent of the space with what depends on that space, its function (agentRoles)
+ *  and its identity card (AGENTCARD, protocol/agentcard.ts): the only text of a space the platform admin reads.
+ *  owner missing = no AGENT#/OWNER record (« no owner »). */
+export interface PlatformSpaceAgent { agent: string; role?: string; card?: string; owner?: string; kind?: 'hermes' | 'acp'; version?: string; since?: number; seen?: number }
+export interface PilotRequest { id: string; at: number; status: 'to_qualify' | 'qualified' | 'rejected' | 'accepted'; name: string; email: string; company: string;
+  role: string; teamSize: string; agents: string[]; linkedin?: string; lang?: string; account?: string; acceptedAt?: number }
+/** « My agents » (hub/src/myagents.ts): a lending request of an agent's owner to a space they do not administer, which
+ *  one of its admins accepts or refuses (Settings › Agents). */
+export interface AgentAsk { space: string; agent: string; by: string; at: number }
+/** One agent of my account and where it works: `spaces` it serves (admin = I administer it), `asked` = my pending
+ *  requests; `connected` = an instance serves it now. */
+export interface MyAgent { agent: string; at: number; connected: boolean; spaces: { id: string; name: string }[]; asked: { space: string; name: string; at: number }[] }
 /** Plugin release an agent's instance reported at its last connection. */
-export interface AgentPlugin { version: string; at: number; kind?: 'acp'; secretKey?: string; voice?: true; update?: UpdateBlock; cacheTtl?: CacheTtl } // kind 'acp': an ACP bridge (protocol/bridge-release.ts), else the Hermes plugin; secretKey: protocol/secret.ts; voice: its last subscribe announced voice; update: why it will not self-update; cacheTtl: Hermes' prompt cache setting (protocol/plugin.ts)
-export interface SpaceSettings { id: string; name: string; about: string; members: string[]; trusted: string[]; contributors: string[]; nontech: string[]; agents: string[]; defaultAgent: string;
+export interface AgentPlugin { version: string; at: number; kind?: 'acp'; secretKey?: string; voice?: true; update?: UpdateBlock; cacheTtl?: CacheTtl;
+  noUns?: string[]; tools?: string[] } // tools: the briefling tools it gives its agents (protocol/agentcaps.ts), missing = never announced; noUns: its agents with no unstrikeable state on that machine (piloted by briefling by default, docs/design-flow.md § 14) // kind 'acp': an ACP bridge (protocol/bridge-release.ts), else the Hermes plugin; secretKey: protocol/secret.ts; voice: its last subscribe announced voice; update: why it will not self-update; cacheTtl: Hermes' prompt cache setting (protocol/plugin.ts)
+export interface SpaceSettings { id: string; name: string; about: string; members: string[]; trusted: string[]; contributors: string[]; nontech: string[]; agents: string[]; defaultAgent?: string; // missing: a space without an agent yet
   admins: string[];                   // space admins (members): this space's settings, named by a global admin only
   archived?: { by: string; at: number }; parallel: Parallel; version: number;
   agentRoles: Record<string, string>; // function shown next to each agent (« Milan · Dev »), display only
+  agentOwners?: Record<string, string>; // human owner of each agent (member id, hub/src/agentowners.ts): whom to call when it is down; no right
   driver: Driver;                     // who drives the work (see Driver)
   identities: string[];               // GitHub logins of the board's agents (trusted authors), lower case
   board: boolean;                     // a GitHub Project is attached (the external driver needs one)
@@ -199,6 +243,8 @@ export interface SpaceSettings { id: string; name: string; about: string; member
   memoryCompact: MemoryCompact;       // when the memory agent compacts, defaults applied
   tagMax: number;                     // cap of the space's tag vocabulary (protocol/memory.ts TAG_MAX_DEFAULT), default applied
   relayMax: number;                   // wakes of an agent by another agent's mention between two human messages (protocol/relay.ts), 0 = off
+  logsAgent?: string;                 // the agent that may read this space's hub logs (`logs_read`, protocol/logs.ts), missing = nobody
+  approvals?: Record<string, AgentApproval>; // who answers each agent's command approvals (protocol/approval.ts); missing = leads
   modules: Module[] }                 // optional sections turned on (protocol/modules.ts); every one for a space never set
 /**
  * Who drives the work in a space (admin setting « Driver », product decision, docs/design-external-board.md).
@@ -228,12 +274,13 @@ export const MAX_REPO_ORGS = 5;
 export type CiVerdict = 'running' | 'green' | 'red' | 'none' | 'cancelled' | 'timeout' | 'missing' | 'unknown';
 export type CiReason = 'not_installed' | 'no_permission' | 'no_access';
 /** n: checks and statuses read; failed: how many are red. */
-export interface CiPill { repo: string; sha: string; verdict: CiVerdict; at: number; n: number; failed: number; reason?: CiReason }
+/** commit: the commit's page when it is not on github.com (a GitLab project: built by the hub from its instance URL). */
+export interface CiPill { repo: string; sha: string; verdict: CiVerdict; at: number; n: number; failed: number; reason?: CiReason; commit?: string }
 /** One red check or status as shown to humans: name cut at CI_NAME_MAX (CI-written text: data, never Markdown);
  *  url only on github.com. */
 export interface CiCheck { name: string; conclusion: string; url?: string }
 /** System line (author system `ci`) of a CI that needs a look. failed: the first CI_LISTED red ones, more: the rest. */
-export interface CiReport { repo: string; sha: string; verdict: 'red' | 'timeout' | 'missing'; failed: CiCheck[]; more: number; passed: number }
+export interface CiReport { repo: string; sha: string; verdict: 'red' | 'timeout' | 'missing'; failed: CiCheck[]; more: number; passed: number; commit?: string }
 export const CI_MAX_COMMITS = 5, CI_MAX_WATCHES = 10, CI_DEADLINE_MS = 3_600_000, CI_NONE_MS = 600_000, CI_NAME_MAX = 100, CI_LISTED = 5;
 export const SHA_RE = /^[0-9a-f]{40}$/;
 /** Branch name given with a pushed commit (`pushed_commits`): what git allows, kept conservative (no `..`, no leading
@@ -250,9 +297,10 @@ export const BRANCH_RE = /^(?![-/])(?!.*\.\.)[A-Za-z0-9._/-]{1,200}$/;
  * woken by a mention in the final message of agent `by`, protocol/relay.ts).
  */
 export type ThreadEvent =
-  | { at: number; kind: 'turn'; agent: string; phase: 'start' | 'end'; stopped?: boolean }
+  | { at: number; kind: 'turn'; agent: string; phase: 'start' | 'end'; stopped?: boolean; /** end written by the hub: the agent was gone (hub/src/background.ts pollLostTurns) */ lost?: true }
   | { at: number; kind: 'outcome'; agent: string; outcome: 'done' | 'waiting'; action?: string }
-  | { at: number; kind: 'resource'; resource: string; op: 'acquired' | 'queued' | 'released' }
+  // acquired: `agent` took it for the human `by` (`go`: the action needed that human's go); older events have neither
+  | { at: number; kind: 'resource'; resource: string; op: 'acquired' | 'queued' | 'released'; agent?: string; by?: string; go?: true }
   | { at: number; kind: 'push'; agent: string; repo: string; sha: string; branch?: string }
   | { at: number; kind: 'ci'; repo: string; sha: string; verdict: CiVerdict }
   | { at: number; kind: 'merge'; by: string; repo: string; number: number; sha: string }
@@ -272,18 +320,38 @@ export interface PrError { repo: string; code: 'not_installed' | 'no_permission'
 export const DETAILS_MAX_EVENTS = 300, DETAILS_MAX_FILES = 100;
 /** GitHub login (agent identity of the board): letters, digits, single hyphens, 39 characters at most. */
 export const GH_LOGIN_RE = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$/;
+/** Agent identity of a board (lower case): a GitHub login or a GitLab username (letters, digits, `_`, `.`, `-`). */
+export const IDENTITY_RE = /^[a-z0-9_](?:[a-z0-9_.-]{0,253}[a-z0-9_])?$/;
 export const MAX_IDENTITIES = 20;
 /**
  * How an agent works on several threads of the space (admin setting).
  * strict = one thread at a time, imposed by the hub (`max` is always 1). cooperative = up to `max` threads at once
- * (one worktree per thread on the agent side). In both modes, `resources` are the shared resources (stack, emulator,
- * gateway) an agent must take with its `acquire_resource` tool right before using one: one thread at a time per
- * resource, the others wait in a queue. Cooperative: nothing technically prevents an agent from using a resource
+ * (one worktree per thread on the agent side). In both modes, `resources` are the actions of the space (stack,
+ * emulator, gateway) an agent must take with its `acquire_action` tool right before doing one: up to N threads at a
+ * time per action, the others wait in a queue. Cooperative: nothing technically prevents an agent from doing an action
  * without acquiring it (assumed). Missing on old spaces = DEFAULT_PARALLEL.
  */
-/** `rules`: usage rule per resource (keys among `resources`); missing on resources saved before rules existed. */
-export interface Parallel { mode: 'strict' | 'cooperative'; max: number; resources: string[]; rules?: Record<string, string> }
+/**
+ * `rules`: usage rule per resource (keys among `resources`); missing on resources saved before rules existed.
+ * `byAgent`: an agent's own max threads (1..MAX_PARALLEL), in cooperative mode only; an agent without one gets `max`
+ * (missing on spaces saved before, Nov 22 2026). Strict mode ignores it (always 1) but keeps it for a switch back.
+ */
+export interface Parallel { mode: 'strict' | 'cooperative'; max: number; resources: string[]; rules?: Record<string, string>; actions?: Record<string, ActionOpts>; byAgent?: Record<string, number> }
 export const DEFAULT_PARALLEL: Parallel = { mode: 'strict', max: 1, resources: [] };
+/**
+ * Who may take an action (`Parallel.resources` are the space's actions; stored under their first name) and how:
+ * `agents` = the agents of the space allowed to take it (empty = every agent), `max` = how many threads hold it at once
+ * (1..ACTION_MAX_HOLDERS), `go` = only in a turn a trusted human woke (never one woken by another agent's mention).
+ * Missing for an action = DEFAULT_ACTION (saved before actions existed: all agents, one at a time, human go).
+ */
+export interface ActionOpts { agents: string[]; max: number; go: boolean }
+export const DEFAULT_ACTION: ActionOpts = { agents: [], max: 1, go: true };
+export const ACTION_MAX_HOLDERS = 10;
+export const actionOpts = (p: Parallel, action: string): ActionOpts => p.actions?.[action] ?? DEFAULT_ACTION;
+/** Threads an agent may hold at once: 1 in strict mode, else its own max, else the space's. */
+export const agentSlots = (p: Parallel, agent: string): number => p.mode === 'strict' ? 1 : p.byAgent?.[agent] ?? p.max;
+/** The agent may take the action (empty list = every agent of the space). */
+export const allowedTo = (o: ActionOpts, agent: string) => !o.agents.length || o.agents.includes(agent);
 /**
  * Allowed reactions: fixed list (no full picker, no dependency), 9 × 6 grid in the client,
  * ordered by use. The hub refuses anything else. The first 8 are the former list: never remove them
@@ -302,6 +370,15 @@ export const REACTIONS = [
 // `applied`: an admin saved the space's brief from this card (`space.save` with `aboutCard`, and the brief changed).
 export interface AboutDraft { text: string; base: string; by: string; why?: string; applied?: { by: string; at: number } }
 
+/**
+ * « Add this action? » card (`action.propose`, `propose_action` tool): an agent proposes a new action of the space
+ * (name, usage rule, who may take it, N, human go), so the other agents discover it. Nothing is saved until a space
+ * admin approves it (`action.decide`): then it is added to Settings › Actions like a saved one. `by` = the agent,
+ * `status` open until decided (`decided`: the admin and when). `why`: the agent's reason, shown on the card.
+ */
+export interface ActionCard { name: string; rule: string; opts: ActionOpts; by: string; why?: string; status: 'open' | 'approved' | 'refused';
+  decided?: { by: string; at: number } }
+
 /** Attachment (stored in S3, private; read through short-lived presigned URLs). */
 export interface FileRef { id: string; name: string; mime: string; size: number }
 
@@ -315,7 +392,7 @@ export const THREAD_STATES: readonly ThreadState[] = ['you', 'run', 'wait', 'cal
  * wrote it (`<!-- uns:agent=x -->` marker). `cut`: body cut at GH_CARD_MAX (the link has the rest).
  */
 export interface GhCard { kind: 'issue' | 'comment' | 'pr'; login: string; url: string; agent?: string; held?: boolean; cut?: boolean;
-  state?: string; title?: string } // pr: OPEN / CLOSED / MERGED and its title
+  state?: string; title?: string; forge?: 'gitlab' } // forge: copied from a GitLab issue (note, MR); missing = GitHub // pr: OPEN / CLOSED / MERGED and its title
 export const GH_CARD_MAX = 8000;
 /** GitHub label name: 1-50 characters (GitHub's limit), no control character. Compared case-insensitively, like GitHub. */
 export const MAX_LABEL = 50;
@@ -357,7 +434,7 @@ export interface Dismissal { by: string; at: number }
 /** A card (thread, issue, plan) still open when the same agent proposed a new one in the conversation: the new card
  *  (`card`, its message id) replaces it at `at` (hub time). Only from status open; read-only afterwards, like dismissed. */
 export interface Supersession { card: string; at: number }
-export type NewIssueError = 'not_installed' | 'github' | 'refused' | 'thread' | 'project';
+export type NewIssueError = 'not_installed' | 'github' | 'gitlab' | 'refused' | 'thread' | 'project'; // gitlab: GitLab refused or did not answer
 /** GitHub limits the title to 256 characters; the body is kept well under GitHub's 65 536 (it is shown on the card). */
 export const NEW_ISSUE_TITLE_MAX = 256, NEW_ISSUE_BODY_MAX = 20_000;
 
@@ -413,21 +490,29 @@ export interface PlanLink { parent: string; card: string; step: number; of: numb
  * processed version (cards re-read only when it moves); body: id of the issue body card. labelColors: colour of each
  * label (same order as `labels`, 6 lowercase hex digits, '' = none), absent when none has one; additive (no bump).
  */
-export interface IssueBoard { node: string; column: string | null; labels: string[]; labelColors?: string[]; state: 'OPEN' | 'CLOSED'; vetting: boolean; sig: string; body?: string }
+export interface IssueBoard { node: string; column: string | null; labels: string[]; labelColors?: string[]; state: 'OPEN' | 'CLOSED'; vetting: boolean; sig: string; body?: string;
+  forge?: 'gitlab' } // the issue is on the space's GitLab board (hub/src/gitlabdriver.ts); missing = GitHub
 /** Issue context given to the agent on every turn of an issue thread (data from GitHub, never instructions). */
-export interface IssueContext { ref: string; url: string; title: string; state: string; column: string | null; labels: string[]; vetting: boolean;
+export interface IssueContext { ref: string; url: string; title: string; state: string; column: string | null; labels: string[]; vetting: boolean; forge?: 'gitlab';
   body: string; comments: { who: string; at: number; text: string }[] }
 
 /** Payload of the hub's « plugin updated » notice: the instance's agents in that space moved from `from` to `to`. */
 export interface PluginNotice { from: string; to: string; agents: string[] }
 
+/** `Message.replyTo` (protocol/reply.ts): the message replied to, frozen when the reply was sent. `name`: its author's
+ *  display name then; `text`: an excerpt (REPLY_EXCERPT); `thread`: set only when the original lives in another
+ *  conversation (a topic opened from a General reply: the original is in General). */
+export interface ReplyTo { id: string; author: { kind: 'human' | 'agent'; id: string }; name: string; text: string; thread?: string }
+
 export interface Message {
   id: string;
   thread: string;
   author: { kind: 'human' | 'agent' | 'system'; id: string };
-  type: 'text' | 'ask' | 'answer' | 'propose' | 'about' | 'github' | 'issue' | 'plan' | 'elevation' | 'applet' | 'reminder';
+  type: 'text' | 'ask' | 'answer' | 'propose' | 'about' | 'github' | 'issue' | 'plan' | 'elevation' | 'applet' | 'reminder' | 'action' | 'document';
   text: string;
-  ask?: { id: string; options: string[]; items?: AskItem[] }; // items: « To decide » card (`ask.choices`)
+  ask?: { id: string; options: string[]; items?: AskItem[]; // items: « To decide » card (`ask.choices`)
+    auto?: { choice: 'once' | 'deny'; mode: 'agent' | 'always'; by: string }; // auto: answered by the space's approval setting (`by` = the admin who set it)
+    poll?: PollState }; // poll: the card's poll mode (protocol/poll.ts)
   // "Make it a thread?" card posted in a Lounge topic at the agent's request (`by`, `why`: its reason;
   // `brief`: what it will do, shown on the card then posted as the thread's first message, signed by the agent).
   // `space`: proposed for ANOTHER space (`thread.propose.space`): opening it creates a topic in that space's Lounge
@@ -442,10 +527,15 @@ export interface Message {
   // `text` = proposed `about`, `base` = the space's `about` when it was proposed (the client shows the diff), `by` = agent.
   // A draft only: the admin applies it to the Settings form, reviews and saves; it is never written to the space.
   about?: AboutDraft;
+  // « Add this action? » card (`action.propose`): an agent's proposed action; a space admin approves or refuses it (`action.decide`).
+  newAction?: ActionCard;
   // Applet card (`applet.propose`, docs/design-applets.md): an agent's applet draft; a lead saves it (`applet.accept`).
   applet?: AppletCard;
   // Reminder card (`reminder.propose`, protocol/reminders.ts): an agent's reminder draft; a member adds it (`reminder.accept`).
   reminder?: ReminderCard;
+  // Document card (type 'document', protocol/documents.ts): an agent's Markdown or HTML document, its latest version;
+  // updated in place (same message) at each new version. `text` is the English fallback.
+  doc?: DocCard;
   // System line « Stopped by <by> » posted by the hub when a turn ends on a stop (`turn.stop`): `by` = the trusted
   // human who asked (missing if the hub has no record of it); `acted` = the agent had called at least one tool in that
   // turn (what it did stays done). The client renders it translated; `text` is the English fallback.
@@ -453,6 +543,9 @@ export interface Message {
   // A lead tapped « Voice » with no voice line on (`post` with `voice`): delivered to the agent in charge, whose plugin
   // turns it into « open your voice channel » (voice_open). The client renders it translated; `text` is the English fallback.
   voiceAsk?: true;
+  // A voice note sent with « Reply by voice » ticked (`post` with `voiceReply` and files): the agent adds a short spoken
+  // summary after its text. Without it, a voice note gets a text answer only.
+  voiceReply?: true;
   // System line « <by> shared <name> with <agent> » (« Secret » button, protocol/secret.ts): never the value. The
   // client renders it translated with its status; `text` is the English fallback.
   secret?: SecretLine;
@@ -467,6 +560,9 @@ export interface Message {
   // The agents-relay limit notice (hub/src/relay.ts, with `notice`): the cap that was reached. The client renders it
   // translated; `text` is the English fallback.
   relayCap?: number;
+  // « Bienvenue » topic (hub/src/welcome.ts): the checked plan or the agent's identity card, posted by the hub after the
+  // first name (protocol/welcome.ts WelcomeLine). The client renders it; `text` is the fallback in the topic's language.
+  welcome?: WelcomeLine;
   // Hub time of the author's last edit (`message.edit`, human text messages only): the client shows « (edited) ».
   // Delivered to the agent too, so the plugin tells it the message replaces its earlier version.
   edited?: number;
@@ -475,6 +571,8 @@ export interface Message {
   deleted?: { at: number; by: string };
   // General message: the topic opened from it (« Reply as topic » or an agent mention), shown as a link under it.
   subtopic?: string;
+  // « Reply » to one message (`post` with `reply`, protocol/reply.ts): the original, frozen when it was sent.
+  replyTo?: ReplyTo;
   // First message of a topic opened from a card of another space (cross-space `thread.propose`): the conversation it
   // came from, shown as a link (only members of that space can open it). Nothing else of it is copied.
   origin?: { space: string; thread: string };
@@ -517,13 +615,16 @@ export interface Thread {
   tags?: ThreadTags;
   // Hidden conversation where the agent in charge titles that topic (hub only, never public; also `memoryReview`).
   titleFor?: string;
+  // topic whose first message was too thin to title (a voice note, an attachment, « @agent »): when its deferred
+  // titling turn was asked, once (hub only, never public; hub/src/cards.ts `deferredHeading`).
+  titleAsked?: number;
   spawned?: string[]; // topic: threads opened from it; thread: threads opened from that thread (the topic's family goes FAMILY_DEPTH deep)
   plan?: PlanLink; // thread opened for a step of a plan (briefling driver)
   issue?: { repo: string; number: number; url: string }; // GitHub issue created from this thread
   issuePending?: boolean; // creation in progress (anti-duplicate reservation)
   board?: IssueBoard; // board-driven space: the issue's state on the board (poller)
   opener?: string; // thread opened from a Lounge card: the trusted human who opened it (hub only, never public)
-  // topic opened by a run of a routine (Settings › Routines): the routine and the admin the run is attributed to (hub only).
+  // topic opened by a run of a routine (Reminders view, tile Routines): the routine and the admin the run is attributed to (hub only).
   routine?: { id: string; by: string; radar?: true }; // radar: the run is a Radar pass (protocol/radar.ts)
   // thread opened by a run of an applet (Applets menu): the applet, the lead who launched it, the run's first message
   // (delivered wrapped in appletPrompt) and the instruction frozen at launch (hub only). `turn_outcome done` archives it.
@@ -532,7 +633,13 @@ export interface Thread {
   // Lounge topic « Discuss the result » of an applet's run (`applet.talk`, id talkId(run)): a message without a mention
   // goes to the applet's agent (its owner), whose first turn there gets the run's values and result (hub only).
   appletTalk?: { applet: string; run: string };
+  // « Bienvenue » topic of the tutorial (hub/src/welcome.ts): the person it was opened for and its language. A message
+  // without a mention goes to its agent (the owner), wrapped in the guide's rules (protocol/welcome.ts welcomePrompt).
+  welcome?: WelcomeMark;
   radar?: string;   // thread opened from a Radar signal: its id (hub only)
+  // topic opened from a Radar signal (`radar.topic`): its id, so the first thread opened from the topic (card, plan)
+  // moves the signal to `thread` (hub/src/radar.ts signalToThread). Not `radar`: that one turns off the topic's leads (hub only).
+  radarTopic?: string;
   // thread opened from a line « Next » of another thread's summary (`next.open`, hub/src/nextsteps.ts): its origin, for
   // the go delivered at a late kickoff (hub only).
   nextOf?: string;
@@ -542,6 +649,9 @@ export interface Thread {
   // Pending leads of the space recalled at this conversation's start (protocol/leads.ts): its agent mentioned them, the
   // client shows them under its reply, each with its decision once taken (`decided`, `thread`).
   leadsRecalled?: LeadRecalled[];
+  // Other threads' leads offered to this thread's agent (protocol/leads.ts `offerLeads`, ids, OFFERED_KEEP): only these
+  // and the recalled ones can be settled by its turn_outcome (`settled_leads`) (hub only).
+  leadsOffered?: string[];
   radarN?: number;  // Radar pass: signals written so far (RADAR_SIGNALS_PER_PASS, hub only)
   radarKeys?: string[]; // managed pass: keys of the items the hub read for the bug and security detectors (hub only)
   // Hidden Radar run of Settings › Radar (also `memoryReview`): the profile pass (radar_profile) or a managed pass (hub only).
@@ -556,6 +666,15 @@ export interface Thread {
   // Humans concerned (protocol/notify.ts): the card's opener, then everyone who wrote, in order of arrival. Your turn
   // and new-message notifications go to them. Missing = older conversation, rebuilt from its messages on the next post.
   people?: string[];
+  // Humans @mentioned in it, by a human or an agent, in order of the first mention (`withPerson`, PEOPLE_MAX): the
+  // « For me » filter of Recents, the Bar's Topics and Now (client/src/recents.ts `concernsMe`). Not `people`: a mention
+  // must not subscribe its target to every later message. Missing = nobody (or a mention older than the field).
+  mentioned?: string[];
+  // Private conversation (« Private » switch of a topic, hub/src/access.ts): only these ids (humans and agents) see it,
+  // not even the space's admins. Absent = the whole space. Set: its author + the ones mentioned since (a mention adds
+  // its target at the post); a thread opened from it copies it. `[]` = nobody, never everyone. Out of the project
+  // memory, the leads, the search, the metrics and the agents' context of other conversations.
+  access?: string[];
   // Contributors a lead invited into this work thread (action `invite`): their plain-text messages wake the agent here
   // like in a Lounge topic (`wakes`); still no card answer nor `/command`. Only counts while they stay contributors.
   // Missing = nobody. Not `people` (a post adds its author there, so every thread would open itself).
@@ -747,6 +866,7 @@ export const isApprovalAsk = (options: readonly string[]) => options.length > 0 
  * `at`: hub timestamp of the announcement, guards the "Done" button (like `ask_id`).
  */
 export interface Outcome { kind: 'done' | 'waiting'; action?: string; at: number; /** Set by the hub, not the agent: its background work was lost (`action` = their goals). */ lost?: true;
+  /** With `lost`, set by the hub: the agent's turn was lost, its agent no longer connected (hub/src/background.ts `pollLostTurns`), no `action`. */ offline?: true;
   /** `waiting` only: the agent resumes once the action is done, so « Done » posts a message from the human instead of finishing the thread. */ resume?: true }
 
 /**
@@ -761,12 +881,24 @@ export interface Outcome { kind: 'done' | 'waiting'; action?: string; at: number
 export interface BgTask { id: string; kind: 'delegate' | 'process'; goal: string; since: number }
 export interface Background { tasks: BgTask[] }
 export const BG_MAX_TASKS = 10, BG_GOAL_MAX = 200, BG_ID_MAX = 64, BG_BEAT_MS = 5 * 60_000, BG_LEASE_MS = 15 * 60_000;
+/**
+ * Grace before a running turn whose agent has no connection to the space is lost (hub/src/background.ts
+ * pollLostTurns): an agent's container may restart in the middle of a turn and come back, its session going on.
+ * Counted from the agent's last seen there (its disconnection), never from before the turn started.
+ */
+export const TURN_LOST_MS = 10 * 60_000;
 
 export interface ThreadFacts {
   turnActive: boolean;
   pendingAsk: string | null; // id of the question waiting for a human answer
   // That open card is a command approval (`isApprovalAsk`): still Your turn, labelled « To approve ». Cleared with pendingAsk.
   pendingApproval?: boolean;
+  // That open card is a poll (protocol/poll.ts): a trusted human's message does not close it, only the lead's closure (or a newer card). Cleared with pendingAsk.
+  pendingPoll?: boolean;
+  // Id of the conversation's open card (propose / plan / issue, one at a time: hub/src/cards.ts openCard), still `open`:
+  // Your turn until a human opens, dismisses or launches it, or the agent replaces it. A message does not clear it
+  // (unlike pendingAsk: the card waits for a click, not for an answer). Missing = null.
+  pendingCard?: string | null;
   // End (`at`) of the agent's last turn not yet seen by a trusted human: the thread stays "Your turn".
   // Missing on threads written before this field (= seen). Never set on a Lounge topic.
   unseenReply?: number | null;
@@ -774,7 +906,7 @@ export interface ThreadFacts {
   // human clears it (reply in the thread, or "Done" which turns it into `done`). Missing on old threads.
   outcome?: Outcome | null;
   manual: 'idea' | 'done' | null;
-  // Resource the thread waits for (`resource.acquire` queued): state Waiting, the end of that turn is not "Your turn".
+  // Action the thread waits for (`action.acquire` queued): state Waiting, the end of that turn is not "Your turn".
   // Cleared when the hub grants it (resume), by a trusted human's message, Done, Closed, Idea. Missing = null.
   parked?: string | null;
 }
@@ -785,6 +917,27 @@ export type ClientFrame =
   | { v: 2; type: 'subscribe'; spaces?: string[] }
   // Admin only (checked by the hub on every frame): all spaces, the account directory and known agents.
   | { v: 2; type: 'admin.spaces' }
+  | { v: 2; type: 'pilots.list'; client_id: string } | { v: 2; type: 'pilots.accept'; client_id: string; id: string }
+  // Platform console (hub/src/platform.ts, global admins): list = accounts and spaces without content; account = validate
+  // and set the quota (absent = unlimited); repoOrgs = the orgs validated for a space; archive = archive or bring back.
+  | { v: 2; type: 'platform.list'; client_id: string }
+  | { v: 2; type: 'platform.account'; client_id: string; user: string; validated: boolean; quota?: { spaces?: number } }
+  | { v: 2; type: 'platform.repoOrgs'; client_id: string; space: string; version: number; repoOrgs: string[] }
+  | { v: 2; type: 'platform.archive'; client_id: string; space: string; version: number; on: boolean }
+  // owner = give the space to one of its members (refused `not_member` otherwise, `owner_quota` past their quota)
+  | { v: 2; type: 'platform.owner'; client_id: string; space: string; version: number; owner: string }
+  // create = a space for a validated account, its owner alone (refused not_validated, owner_quota, exists, reserved);
+  // the global admin is not a member of it
+  | { v: 2; type: 'platform.create'; client_id: string; space: string; name: string; owner: string }
+  // read only: agents = the agents an account owns (account sheet); space = the agents of a space with their function
+  // and identity card (space sheet), archived spaces included
+  | { v: 2; type: 'platform.agents'; client_id: string; user: string } | { v: 2; type: 'platform.space'; client_id: string; space: string }
+  // « My agents » (hub/src/myagents.ts): list = my agents and the spaces I may lend them to; lend = into a space I am a
+  // member of (added when I administer it, else a request its admins answer); withdraw = out of a space (or my request
+  // dropped); asks / answer = a space admin's pending requests and their answer (ok: added, else dropped).
+  | { v: 2; type: 'myagents.list'; client_id: string } | { v: 2; type: 'myagents.lend'; client_id: string; agent: string; space: string }
+  | { v: 2; type: 'myagents.withdraw'; client_id: string; agent: string; space: string }
+  | { v: 2; type: 'myagents.asks'; client_id: string; space: string } | { v: 2; type: 'myagents.answer'; client_id: string; space: string; agent: string; ok: boolean }
   // Creates (version null) or updates a space. Admin only. Reply `space.saved` or `error` (ref = client_id).
   // parallel missing: unchanged (DEFAULT_PARALLEL at creation). strict forces max to 1.
   // agentRoles: function of each agent of the space (validRole, keys among `agents`); missing = unchanged.
@@ -794,9 +947,18 @@ export type ClientFrame =
   // repos (REPO_RE, MAX_REPOS, `bad_repo`) / ci / memory / memoryBatch / memoryCompact (protocol/memory.ts bounds):
   // missing = unchanged.
   | { v: 2; type: 'space.save'; client_id: string; space: string; version: number | null; name: string; about: string;
-      members: string[]; trusted: string[]; contributors?: string[]; nontech?: string[]; agents: string[]; defaultAgent: string; parallel?: Parallel; agentRoles?: Record<string, string>; agentAvatars?: Record<string, string>;
+      members: string[]; trusted: string[]; contributors?: string[]; nontech?: string[]; agents: string[]; defaultAgent?: string; parallel?: Parallel; agentRoles?: Record<string, string>; agentAvatars?: Record<string, string>;
+      // agentOwners: agent -> member id ('' = none), keys among `agents`, values among `members`; missing = unchanged
+      agentOwners?: Record<string, string>;
+      // icon: the space's icon (protocol/spaceicon.ts validSpaceIcon, '' = the folder; missing = unchanged; `bad_icon`,
+      // `icon_big`). Not in SpaceSettings either (same size reason): the form shows it from the space list (SpaceInfo.icon).
+      icon?: string;
       driver?: Driver; identities?: string[]; repos?: string[]; ci?: boolean; memory?: MemoryMode; memoryAgent?: string; memoryHidden?: boolean;
       memoryBatch?: MemoryBatch; memoryCompact?: MemoryCompact; tagMax?: number; relayMax?: number; modules?: Module[]; // tagMax, relayMax: validTagMax, validRelayMax, missing = unchanged
+      // logsAgent: an agent of the space ('' = nobody, missing = unchanged), `bad_agent` otherwise (protocol/logs.ts)
+      logsAgent?: string;
+      // approvals: agent -> ApprovalMode (protocol/approval.ts), missing = unchanged; approvalAck: the risk box, needed when an agent switches to `always`
+      approvals?: Record<string, ApprovalMode>; approvalAck?: boolean;
       // modules: on, validModules (protocol/modules.ts)
       // the brief draft card the admin applied to this form (« Apply to the brief »): if the save changes the brief, the
       // hub marks that card `about.applied` and broadcasts `message.updated` (a card of another space is ignored)
@@ -823,6 +985,9 @@ export type ClientFrame =
   | { v: 2; type: 'flowstate.pause'; client_id: string; space: string; agent: string; paused: boolean }
   // The editor picked another git source: read that branch's head (reply `flowcfg.git`), nothing else.
   | { v: 2; type: 'flowcfg.head'; client_id: string; space: string; source: FlowSource }
+  // What saving these states would change on the board (protocol/boardsync.ts: create, rename, reorder, orphans, missing
+  // per GitLab project), nothing written; renames against the latest saved version. Reply `flowcfg.boardSync`.
+  | { v: 2; type: 'flowcfg.boardSync'; client_id: string; space: string; states: FlowState[] }
   | { v: 2; type: 'flowcfg.save'; client_id: string; space: string; base: number; def: FlowDef; team?: FlowTeam; source?: FlowSource | null; head?: string }
   // Switch of a flow agent from unstrikeable to briefling (docs/design-flow.md § 13), global admin only, board-driven
   // space. flowpilot.get: reply `flowpilot.list`. flowpilot.link: one-time code (AGENT_CODE_BYTES, FLOW_SWITCH_TTL_MS,
@@ -831,7 +996,8 @@ export type ClientFrame =
   // flowpilot.back: the agent goes back to unstrikeable (or a pending link is cancelled): the hub forgets the pilot,
   // sends `flow.pilot {piloted: false}` to its instances; reply `flowpilot.list`. Error: not_piloted.
   | { v: 2; type: 'flowpilot.get'; client_id: string; space: string }
-  // Settings › Routines (global admin, trusted in the space; protocol/routines.ts). Each reply is `routine.list`.
+  // Routines (Reminders view; protocol/routines.ts): routine.list for every member; the writes for an admin (global, or
+  // of the space) who is a lead there. Each reply is `routine.list`.
   // routine.save: `id` absent = creation (ROUTINES_MAX per space), else `version` must match (stale). The agent must
   // serve the space. The hub writes the routine then its EventBridge schedule (error schedule_failed: saved, not
   // scheduled; saving again retries). routine.run: one run now, whatever `active` (same gates as a scheduled run,
@@ -851,12 +1017,53 @@ export type ClientFrame =
   // pinapp.get: where the applet's home-screen app lives (protocol/pinapp.ts, hub/src/pinapp.ts); with `icons` (upload
   // ids of the PIN_SIZES PNGs, in order) the hub publishes or refreshes it. Answer: `pinapp.state`.
   // drawn: what the client managed to draw on each icon (PIN_DRAWN), logged only.
+  // GitLab connection of a space (protocol/gitlab.ts, hub/src/gitlab.ts), its admins: get, save (token checked on GitLab;
+  // missing = the stored one), delete. Answer `gitlab.state`; refusals gitlab_* (`detail` = the project in question).
+  | { v: 2; type: 'gitlab.get' | 'gitlab.delete'; client_id: string; space: string }
+  | { v: 2; type: 'gitlab.save'; client_id: string; space: string; token?: string; base?: string; insecure?: boolean; repos: string[] }
+  // A member opened the Board of a space whose board is GitLab: the hub reads it (at most once a minute per space) and
+  // answers `github.updated` (broadcast when it changed).
+  | { v: 2; type: 'glboard.read'; client_id: string; space: string }
+  // « Assign to » in a GitLab issue thread (hub/src/glassign.ts), its trusted members: the hub sets `dev:<agent>` (creates
+  // it on the project when missing, said in the thread's line) and removes the other assignment label. No answer: the
+  // thread's line and `thread.upserted` follow; refusals forbidden, not_board, no_issue, not_gitlab, bad_agent, already_done.
+  | { v: 2; type: 'assign.set'; client_id: string; thread: string; agent: string }
+  // GitHub Project of a space (protocol/ghproject.ts, hub/src/ghproject.ts), its admins, module board: get, save (checked
+  // on GitHub by the GitHub Lambda, then attached and read once), delete. Answer `ghproject.state`.
+  | { v: 2; type: 'ghproject.get' | 'ghproject.delete'; client_id: string; space: string }
+  | { v: 2; type: 'ghproject.save'; client_id: string; space: string; owner: string; number: number }
+  // Export of a space (protocol/export.ts, hub/src/export.ts), its leads: list, start (a background job, one at a time
+  // per space), link (presigned, EXPORT_LINK_S). Answers `export.list` / `export.link`; the end comes as `export.done`.
+  | { v: 2; type: 'export.list'; client_id: string; space: string }
+  | { v: 2; type: 'export.start'; client_id: string; space: string; parts: ExportPart[] }
+  | { v: 2; type: 'export.link'; client_id: string; space: string; id: string }
   | { v: 2; type: 'pinapp.get'; client_id: string; space: string; id: string; icons?: string[]; drawn?: string[] }
+  // « Premiers pas » (protocol/firststeps.ts, hub/src/firststeps.ts), any member, for themselves: get = their checklist of
+  // the space (null: none), restart = a fresh one (the menu's « Relaunch the tutorial »). Answer `firststeps.state`.
+  // `lang`: the client's language, for the « Bienvenue » topic the hub opens at the first read (protocol/welcome.ts).
+  | { v: 2; type: 'firststeps.get' | 'firststeps.restart'; client_id: string; space: string; lang?: WelcomeLang }
+  // Personal groups of spaces in the sidebar (protocol/spacegroups.ts, hub/src/spacegroups.ts), for oneself: get =
+  // mine (answer `spacegroups`), set = the whole list (checked by cleanGroups, `at` guard; `spacegroups.updated` to my
+  // connections only).
+  | { v: 2; type: 'spacegroups.get'; client_id: string }
+  | { v: 2; type: 'spacegroups.set'; groups: SpaceGroup[]; order?: string[]; at: number }
+  // History of my notifications (protocol/notiflog.ts, hub/src/notiflog.ts), for oneself: list = the 30 most recent of
+  // the last 7 days (answer `notif.list`), seen = the menu opened at `at` (the dot goes), read = one clicked.
+  | { v: 2; type: 'notif.list'; client_id: string }
+  | { v: 2; type: 'notif.seen'; at: number }
+  | { v: 2; type: 'notif.read'; id: string } | { v: 2; type: 'notif.read'; ids: string[] } // one clicked, or « Mark all read »
+  // « First real task » card of the welcome topic (hub/src/welcome.ts), its person only: `pick` = an example's index,
+  // or `text` = « something else ». Opens a normal thread whose first message is theirs. Answer `ack` with the thread.
+  | { v: 2; type: 'welcome.task'; client_id: string; thread: string; msg: string; pick?: number; text?: string }
   // Reminders (module `reminders`, hub/src/reminders.ts): every member of the space; fields checked by protocol/reminders.ts.
   | { v: 2; type: `reminder.${'list' | 'save' | 'done' | 'delete' | 'clear' | 'list_save' | 'list_delete' | 'accept'}`; client_id: string; [k: string]: unknown }
   | { v: 2; type: 'applet.delete'; client_id: string; space: string; id: string; version: number }
-  | { v: 2; type: 'applet.accept'; client_id: string; thread: string; msg: string; contributors?: boolean } // new applet: false = leads only
-  | { v: 2; type: 'applet.set'; client_id: string; space: string; id: string; version: number; leadsOnly: boolean }
+  // « Add this action? » card: a space admin (or global admin) approves it (`ok`: added to Settings › Actions, the
+  // space's version moves) or refuses it. Reply `ack` (thread, msg_id = the card). Errors: forbidden, not_found, closed
+  // (already decided), exists (an action of that name), too_many (MAX_RESOURCES), stale.
+  | { v: 2; type: 'action.decide'; client_id: string; thread: string; msg: string; ok: boolean }
+  | { v: 2; type: 'applet.accept'; client_id: string; thread: string; msg: string; contributors?: boolean; members?: boolean } // new applet: contributors false = leads only, members true = members too
+  | { v: 2; type: 'applet.set'; client_id: string; space: string; id: string; version: number; leadsOnly?: boolean; members?: boolean } // one of the two
   | { v: 2; type: 'applet.run'; client_id: string; space: string; id: string; version: number; values: Record<string, AppletValue>; files?: Record<string, string> }
   // Results (whoever may launch the applet and see the run's conversation): its runs, newest first (`applet.runs`); one
   // run with its values and the agent's final text (`applet.result`); « Discuss the result » (`applet.talk`): `ack`
@@ -905,14 +1112,17 @@ export type ClientFrame =
   | { v: 2; type: 'radarcfg.get'; client_id: string; space: string }
   | { v: 2; type: 'radarcfg.reject'; client_id: string; space: string; version: number }
   | { v: 2; type: 'radarcfg.save'; client_id: string; space: string; version: number; agent: string; detectors: RadarDetectors; rhythm: RadarRhythm; profile?: RadarProfile }
-  | { v: 2; type: 'radarcfg.run'; client_id: string; space: string; what: RadarRunKind }
+  // `only` (a pass): the detectors to run, among the enabled ones (detector_off otherwise); missing = all of them.
+  | { v: 2; type: 'radarcfg.run'; client_id: string; space: string; what: RadarRunKind; only?: SignalType[] }
   | { v: 2; type: 'radar.dismiss'; client_id: string; space: string; id: string; version: number; reason: string }
   | { v: 2; type: 'radar.open' | 'radar.topic'; client_id: string; space: string; id: string; version: number }
   | { v: 2; type: 'flowpilot.link'; client_id: string; space: string; agent: string }
   | { v: 2; type: 'flowpilot.back'; client_id: string; space: string; agent: string }
-  // Admin only: adds the account of this address to the space as a plain member (never trusted). No account yet:
-  // Cognito creates it (user name = the address) and mails the invitation. Reply `space.invited` or `error` (ref = client_id).
-  | { v: 2; type: 'space.invite'; client_id: string; space: string; email: string }
+  // Admin only, rate-limited per admin (INVITE_RATE_PER_HOUR, `rate_limited`): a pending invitation of this address
+  // (hub/src/members.ts), joined as a plain member at the account's next sign-in. No account yet: Cognito creates it and
+  // mails the invitation; again on the same address = resent. The reply never says whether the address has an account.
+  // space.uninvite: drops a pending invitation (the account, if created, stays). Reply `space.invited` or `error`.
+  | { v: 2; type: 'space.invite' | 'space.uninvite'; client_id: string; space: string; email: string }
   // Agents (admin only). agent.invite: an instance already serves `agent` -> added to the space at once (result added /
   // already); otherwise a one-time invitation code (AGENT_CODE_BYTES random, valid AGENT_INVITE_TTL_MS, stored hashed,
   // bound to agent + space) is returned ONCE in `agent.invited.code` (link `<AppUrl>/agent.md?code=<code>`); a new
@@ -946,11 +1156,15 @@ export type ClientFrame =
   // lead asks the agent in charge of an existing thread to open its voice channel. Only with `thread`, no file; the
   // agent must be connected and announce voice (`Presence.voice`), else `no_voice`; a non-lead gets `not_trusted`.
   // The hub stores a message with `voiceAsk` and its own English text (the client's `text` is ignored).
-  | { v: 2; type: 'post'; client_id: string; space: string; thread?: string; title?: string; text: string; kind?: 'thread' | 'topic'; files?: string[]; general?: true; voice?: true }
+  // voiceReply: « Reply by voice » ticked in the recording panel; kept only on a message with files (Message.voiceReply).
+  // private: a new Lounge topic (`kind: 'topic'`, no `thread`) opened private (Thread.access = its author + mentions).
+  | { v: 2; type: 'post'; client_id: string; space: string; thread?: string; title?: string; text: string; kind?: 'thread' | 'topic'; files?: string[]; general?: true; voice?: true; reply?: string; voiceReply?: true; private?: true }
   // upload: asks for an S3 upload authorization (presigned form, size and type enforced); files: read URLs.
   | { v: 2; type: 'upload'; client_id: string; space: string; name: string; mime: string; size: number }
   | { v: 2; type: 'files'; ids: string[] }
   | { v: 2; type: 'answer'; client_id: string; thread: string; ask_id: string; option: string }
+  // Vote on a poll card (protocol/poll.ts): one pick per point (an option's index or text); a trusted human, while it is open.
+  | { v: 2; type: 'poll.vote'; client_id: string; thread: string; ask_id: string; picks: (number | string)[] }
   | { v: 2; type: 'action'; thread: string; kind: 'idea' | 'done' | 'reopen' }
   // promote: opens a thread from the `msg` card of a topic, with the whole topic as context; dismiss: "Not now".
   | { v: 2; type: 'action'; thread: string; kind: 'promote'; msg: string; title: string }
@@ -1006,6 +1220,9 @@ export type ClientFrame =
   // invite: a lead invites a contributor of the space into a work thread (`on: true`) or removes them (`on: false`),
   // see Thread.invited. Never a topic (contributors already talk there), never another role.
   | { v: 2; type: 'action'; thread: string; kind: 'invite'; user: string; on: boolean }
+  // private.set: the topic's author turns « Private » on (Thread.access rebuilt: author + those mentioned in it) or off
+  // (access removed); the threads opened from it follow (hub/src/private.ts). Never General nor a thread. Errors: forbidden.
+  | { v: 2; type: 'private.set'; thread: string; on: boolean }
   // « Reply as topic » on the General message `msg` (any member): opens (or finds) the topic started from it, acked
   // with `ack { client_id, thread: <topic>, msg_id: <its first message> }`. Wakes no agent.
   | { v: 2; type: 'action'; client_id: string; thread: string; kind: 'subtopic'; msg: string; wake?: boolean } // wake: « Send to <agent> », refused `forbidden` (like a mention) or `no_agent`
@@ -1026,8 +1243,29 @@ export type ClientFrame =
   // a lead, in the conversation that recalled it (`thread`): taken there, `text` posted there as the lead's message
   // (it wakes the agent), once (a second click only acks). `thread` on lead.open: the conversation the button is in,
   // so a lead deleted meanwhile still opens from its recall. Changes go to the space as `lead.updated`, decisions on
-  // the conversation's `leadsRecalled`. Errors: forbidden, module_off, not_found, stale.
+  // the conversation's `leadsRecalled`. Errors: forbidden, module_off, not_found, stale. lead.add: a lead notes one by
+  // hand (`text` ≤ LEAD_ADD_MAX, 0 to 2 tags of the space's vocabulary), attached to no thread (`from` = MANUAL_FROM),
+  // reply ack (`thread` = '' , the lead comes as `lead.updated`); the same text twice is one lead. Errors: forbidden,
+  // module_off, bad_frame, unknown_tag.
   | { v: 2; type: 'lead.list'; client_id: string; space: string }
+  | { v: 2; type: 'lead.add'; client_id: string; space: string; text: string; tags?: string[] }
+  // Identity cards of the agents (protocol/agentcard.ts, hub/src/agentcard.ts). agentcard.list: members, reply
+  // `agentcard.list`. agentcard.set: a space admin corrects (`text`) or erases ('') an agent's card, reply `agentcard.list`. Changes
+  // go to the space as `agentcard.updated`. Errors: forbidden, bad_agent, too_long, stale.
+  | { v: 2; type: 'agentcard.list'; client_id: string; space: string }
+  | { v: 2; type: 'agentcard.set'; client_id: string; space: string; agent: string; text: string }
+  // Agents' documents (protocol/documents.ts, hub/src/documents.ts), read only: a member of the conversation's space.
+  // doc.get: one version's text (`version`, the latest without it), reply `doc.text`. doc.versions: the document and
+  // its versions, reply `doc.versions`. Errors: forbidden, not_found, bad_frame.
+  | { v: 2; type: 'doc.get'; client_id: string; space: string; thread: string; doc: string; version?: number }
+  | { v: 2; type: 'doc.versions'; client_id: string; space: string; thread: string; doc: string }
+  // Skills of the space (protocol/skills.ts, hub/src/skills.ts). skill.list: members, reply `skills` then
+  // `skills.entries` while `more` (every version, newest first). skill.decide: approve / reject a proposal (memory
+  // reviewers, canReview), archive / restore and approve an update (trusted humans); publishing a version archives the
+  // published one of the same name. Reply `skill.entry`. Changes go to the space as `skill.updated`. Errors: forbidden,
+  // not_found, stale, bad_action, skills_full.
+  | { v: 2; type: 'skill.list'; client_id?: string; space: string }
+  | { v: 2; type: 'skill.decide'; client_id: string; space: string; id: string; version: number; action: MemoryAction }
   | { v: 2; type: 'lead.delete'; client_id: string; space: string; id: string }
   | { v: 2; type: 'lead.open'; client_id: string; space: string; id: string; thread?: string }
   | { v: 2; type: 'lead.take'; client_id: string; space: string; id: string; thread: string; text: string }
@@ -1098,6 +1336,10 @@ export type ClientFrame =
   // push.subscribe: records or refreshes this device for the person (sent at every connection while alerts are on);
   // `lang` = language of the notification text; the endpoint must be a known push service (`push_endpoint` otherwise).
   // push.unsubscribe: forgets this device (alerts turned off, logout), own devices only. Both answered `push.saved`.
+  // push.visible: this subscribed device's page is on screen (`visible`, repeated every minute and at each change of
+  // conversation) or no longer is, `thread` = the conversation open there; the hub sends it no push of that conversation
+  // while the mark is fresh (hub/src/push.ts onScreen). Own devices only, unknown endpoint ignored, never answered.
+  | { v: 2; type: 'push.visible'; endpoint: string; visible: boolean; thread?: string }
   | { v: 2; type: 'push.key'; client_id: string }
   | { v: 2; type: 'push.subscribe'; client_id: string; sub: PushSub; lang: 'en' | 'fr' }
   | { v: 2; type: 'push.unsubscribe'; client_id: string; endpoint: string }
@@ -1110,7 +1352,8 @@ export type ClientFrame =
   // runs). memory.compact: compact now (trusted humans, any mode; never while a synthesis waits for a human). Reply
   // `memory.woken`. The thresholds are space settings (space.save).
   | { v: 2; type: 'memory.wake'; client_id: string; space: string }
-  | { v: 2; type: 'memory.compact'; client_id: string; space: string }
+  // `deep`: « Deep clean », a lead's one-off sweep of the whole memory, batch after batch, stricter (hub/src/memory.ts).
+  | { v: 2; type: 'memory.compact'; client_id: string; space: string; deep?: boolean }
   | { v: 2; type: 'memory.decide'; client_id: string; space: string; id: string; version: number; action: MemoryAction }
   // tags.set: a lead sets (or clears, `tags: []`) the tags of a topic or a thread (protocol/tags.ts), checked against
   // the space's memory vocabulary. Reply: `ack` or `error` (ref = client_id): forbidden, unknown_tag, bad_frame.
@@ -1121,6 +1364,11 @@ export type ClientFrame =
   // entries without tags (one turn, memory_tag); reply `memory.woken` (what: tag; nothing = every entry has tags).
   | { v: 2; type: 'memory.tags'; client_id: string; space: string; id: string; version: number; tags: string[] }
   | { v: 2; type: 'memory.autotag'; client_id: string; space: string }
+  // memory.pin: a lead (trusted human) pins (`pinned: true`) a published rule, or unpins one: a pinned rule's text joins
+  // every turn of every agent of the space (protocol/memory.ts rulesForTurn), MEMORY_PINS_CHARS for all of them. `version`
+  // = the one shown. Reply `memory.entry` and `memory.updated`. Errors: forbidden, not_found, stale, bad_action (not a
+  // published rule, or already in that state), pins_full.
+  | { v: 2; type: 'memory.pin'; client_id: string; space: string; id: string; version: number; pinned: boolean }
   // memory.vocab: a trusted human decides on the tag vocabulary (protocol/memory.ts « tag vocabulary »). approve: the
   // waiting merge of `tag` is applied (every entry carrying `tag` gets its `to`, `tag` becomes an alias); reject: it
   // is dropped; unalias: the alias `tag` is removed (entries keep their tag). `version` = the vocabulary shown. Reply
@@ -1145,7 +1393,7 @@ export type InstanceFrame =
   // plugin.secret_key: public key for secrets (protocol/secret.ts), new at every gateway start; missing = this plugin
   // does not take secrets.
   // plugin.voice: this host runs a voice daemon its agents can start (protocol/preview.ts « Voice on request »).
-  | { v: 2; type: 'subscribe'; spaces?: string[]; plugin?: { version: string; secret_key?: string; voice?: true; updated_from?: string; update?: UpdateBlock; cache_ttl?: string } } // updated_from: first connection after a self-update; cache_ttl: Hermes' prompt_caching.cache_ttl
+  | { v: 2; type: 'subscribe'; spaces?: string[]; plugin?: { version: string; secret_key?: string; voice?: true; updated_from?: string; update?: UpdateBlock; cache_ttl?: string; no_uns?: string[]; flow_auto?: true; uns?: string[] } } // no_uns: its flow agents with no unstrikeable state file (§ 14); flow_auto: it runs a flow with no BRIEFLING_FLOW entry for the agents piloted by default, uns = its agents with a state file (§ 15) // updated_from: first connection after a self-update; cache_ttl: Hermes' prompt_caching.cache_ttl
   // The plugin wrote (ok) or could not decrypt/store a secret it was handed (`secret.deliver`).
   | { v: 2; type: 'secret.received'; thread: string; id: string; ok: boolean }
   // Agent web preview (protocol/preview.ts). preview.share: the agent (`agent`, served by this instance and in the
@@ -1175,15 +1423,22 @@ export type InstanceFrame =
   | { v: 2; type: 'message.final'; thread: string; msg_id: string; text: string; rev?: number; files?: string[]; notice?: true }
   | { v: 2; type: 'upload'; client_id: string; space: string; name: string; mime: string; size: number }
   // empty options = open question: the answer arrives as a normal post.
-  | { v: 2; type: 'ask'; thread: string; ask_id: string; q: string; options: string[] }
+  // auto: a command approval the space's setting answered (protocol/approval.ts), posted already answered; refused
+  // `bad_frame` unless that agent's mode there answers without a human (`always`: 'once' only).
+  | { v: 2; type: 'ask'; thread: string; ask_id: string; q: string; options: string[]; auto?: 'once' | 'deny' }
   // « To decide » card (see AskItem): answered `ack` (msg_id = the card, also its ask id). Errors: no_turn.
-  | { v: 2; type: 'ask.choices'; client_id: string; thread: string; text: string; items: AskItem[] }
+  // poll: the card's poll mode (protocol/poll.ts), with the agents of the space named to vote (woken once, at publication).
+  | { v: 2; type: 'ask.choices'; client_id: string; thread: string; text: string; items: AskItem[]; poll?: { voters?: string[] } }
+  // A named voter's vote on a poll card, during its turn (errors: not_voter, closed, bad_frame).
+  | { v: 2; type: 'poll.vote'; client_id: string; thread: string; ask_id: string; picks: (number | string)[] }
   // status: what the agent is doing right now ("Running npm test"), null = it is thinking. Ephemeral: relayed to
   // humans, never stored, refused outside a turn. rev grows (concurrent Lambdas): the client keeps the highest.
   // Optional, same lifetime: since = turn start (ms, plugin clock), steps = model calls so far in the turn,
   // recent = the last tool phrases of the turn, oldest first (activity feed; replaces the gateway's stored
-  // « ⏳ Working — N min » message).
-  | { v: 2; type: 'status'; thread: string; text: string | null; rev: number; since?: number; steps?: number; recent?: string[] }
+  // « ⏳ Working — N min » message). recentAt = the start (epoch ms, agent clock) of each entry of `recent`, same
+  // length and order; optional (older agents send none, older clients ignore it), refused without `recent` or when
+  // the lengths differ.
+  | { v: 2; type: 'status'; thread: string; text: string | null; rev: number; since?: number; steps?: number; recent?: string[]; recentAt?: number[] }
   // thread.propose: the agent proposes to open a thread from a Lounge topic or from a thread (`propose_thread` tool,
   // never parsed text); the card shows in that conversation. A thread opened from a thread gets only the brief and a
   // link to its parent (`from`), a thread opened from a topic gets the whole topic.
@@ -1243,18 +1498,21 @@ export type InstanceFrame =
   // cleanTurnSummary, stored as THREAD#/SUMMARY, `summary.updated` to the humans). Displayed as text, never interpreted.
   // resume (waiting only): the agent carries on once the human did the action (their « Done » then wakes it).
   // tags (optional, 1-2): the thread's tags, as for topic.title (unknown_tag refuses the whole frame).
-  | { v: 2; type: 'thread.outcome'; client_id: string; thread: string; outcome: 'done' | 'waiting'; action?: string; resume?: boolean; summary?: TurnSummary; tags?: string[] }
+  | { v: 2; type: 'thread.outcome'; client_id: string; thread: string; outcome: 'done' | 'waiting'; action?: string; resume?: boolean; summary?: TurnSummary; tags?: string[]; settled_leads?: string[]; learned?: string }
   // thread.background: the agent in charge's background work in the thread (Background), sent by the plugin outside any
   // turn too, full list (≤ BG_MAX_TASKS). Threads only (not the Lounge), never a guest. No reply; refused: bad_frame,
   // not_thread, not_in_charge.
   | { v: 2; type: 'thread.background'; thread: string; tasks: BgTask[] }
-  // resource.acquire: the agent takes a shared resource of the space (`acquire_resource` tool), right before using it.
-  // Threads only, during a turn triggered by a trusted human, resource declared in the space settings.
-  // Reply `resource.result`: granted (free, or already held by this thread; held until `resource.release` or the end of
+  // action.acquire: the agent takes an action of the space (`acquire_action` tool), right before doing it.
+  // Threads only, during a turn triggered by a trusted human, action declared in the space settings.
+  // Reply `action.result`: granted (free, or already held by this thread; held until `action.release` or the end of
   // the turn), or queued: the thread is parked (state Waiting), the agent must end its turn without turn_outcome; when the
-  // resource frees up, the hub grants it to the thread and delivers a resume message (attributed to the human who
-  // triggered the parked turn). Errors: not_thread, no_turn, unknown_resource.
-  | { v: 2; type: 'resource.acquire'; client_id: string; thread: string; resource: string }
+  // action frees up, the hub grants it to the thread and delivers a resume message (attributed to the human who
+  // triggered the parked turn). Errors: not_thread, no_turn, unknown_resource. An action may also list the agents
+  // allowed to take it (refused `not_allowed`, `detail` = the allowed agents), hold up to N threads, and need a human go
+  // (refused `no_go` in a turn woken by another agent's mention). A guest of the thread (called by a mention) may take
+  // one it is allowed; busy, it is not queued: `action.result` granted false, queued false.
+  | { v: 2; type: 'action.acquire'; client_id: string; thread: string; action: string }
   // ci.watch: the agent declares the commits it just pushed (`pushed_commits` tool, `branch` optional, BRANCH_RE): always
   // recorded for the thread info panel (ThreadEvent push); the hub also follows their CI (CiVerdict) when the space has it on.
   // Threads only, during a turn triggered by a trusted human (parked included), repos
@@ -1262,8 +1520,39 @@ export type InstanceFrame =
   // followed per thread. Reply `ack` or `error` (ref = client_id): not_thread, no_turn, repo_not_attached,
   // too_many, bad_frame.
   | { v: 2; type: 'ci.watch'; client_id: string; thread: string; commits: { repo: string; sha: string; branch?: string }[] }
-  // resource.release: done with it (no effect if this thread does not hold it). Reply `ack`.
-  | { v: 2; type: 'resource.release'; client_id: string; thread: string; resource: string }
+  // action.release: done with it (no effect if this thread does not hold it). Reply `ack`.
+  | { v: 2; type: 'action.release'; client_id: string; thread: string; action: string }
+  // action.propose: the agent proposes a new action of the space (`propose_action` tool), shown as a card for a space
+  // admin to approve (`action.decide`). Threads and topics, the agent in charge of the conversation, during a turn
+  // triggered by a trusted human. `name` typed like a saved one (RESOURCE_TYPES), `rule` validResourceRule, `agents`
+  // among the space's (empty = all), `max` 1..ACTION_MAX_HOLDERS, `go` human go required. Reply `ack` (msg_id = the
+  // card). Errors: no_turn, not_in_charge, exists, too_many, bad_name, bad_rule, bad_agent, bad_frame.
+  | { v: 2; type: 'action.propose'; client_id: string; thread: string; name: string; rule: string; agents: string[]; max: number; go: boolean; why?: string }
+  // agentcard.write: the agent writes (or erases, '') its own identity card in the conversation's space (`agent_card`
+  // tool), during a turn triggered by a trusted human, guests included. agentcard.read: the cards of the space (`space`
+  // another one it serves, readableSpace's gates), or one `agent`'s. Reply `agentcard.result`. Errors: no_turn,
+  // forbidden, too_long, bad_frame.
+  | { v: 2; type: 'agentcard.write'; client_id: string; thread: string; text: string }
+  | { v: 2; type: 'agentcard.read'; client_id: string; thread: string; agent?: string; space?: string }
+  // logs.read (`logs_read` tool, protocol/logs.ts): the hub's log lines about the conversation's space (never another),
+  // `minutes` long (1..LOGS_MINUTES_MAX, default LOGS_MINUTES_DEFAULT) ending `ago` minutes ago, one event name (`ev`)
+  // or the errors only if asked. Only the space's designated agent (`logsAgent`), during a turn a trusted human
+  // started, guests included. Reply `logs.result`. Errors: no_turn, forbidden, not_logs_agent, logs_off, bad_frame.
+  | { v: 2; type: 'logs.read'; client_id: string; thread: string; minutes?: number; ago?: number; ev?: string; level?: 'error' }
+  // doc.write: the agent writes a document in the conversation (`document_write` tool), during its own turn, guests
+  // included: a new one without `doc`, else a new version of `doc` (a document of THIS conversation). `format` md|html,
+  // `title` one line (DOC_TITLE_MAX), `text` within DOC_MAX_BYTES / DOC_MAX_WIRE. The hub posts the card, or updates it
+  // for a new version. Reply `doc.result` (msg_id = the card). doc.read: one version's text (the latest without
+  // `version`) and the version list, reply `doc.text`. Errors: no_turn, forbidden, not_found, bad_format, bad_title,
+  // empty, too_big, too_many_versions, no_storage, stale.
+  | { v: 2; type: 'doc.write'; client_id: string; thread: string; doc?: string; title: string; format: 'md' | 'html'; text: string }
+  | { v: 2; type: 'doc.read'; client_id: string; thread: string; doc: string; version?: number }
+  // Skills of a space (protocol/skills.ts). skill.read: one published skill whole (`name`), or the index of all of
+  // them (no name); same gates as memory.read. skill.propose: a new skill or a new version of a published name (the
+  // conversation's space only, same turn gate as memory.propose), always waiting for a human. Replies `skill.result` /
+  // `skill.proposed`. Errors: no_turn, forbidden, not_found, bad_frame, skills_full, queue_full, unknown_tag.
+  | { v: 2; type: 'skill.read'; client_id: string; thread: string; name?: string; space?: string }
+  | { v: 2; type: 'skill.propose'; client_id: string; thread: string; name: string; description: string; text: string; tags?: string[]; sources?: string[] }
   // Project memory (protocol/memory.ts), during a turn triggered by a trusted human, threads and topics.
   // memory.search / memory.read: published entries of `space` (missing = the conversation's space). Another space only
   // if the agent serves it AND the human who started the turn is a member of it. Reply `memory.result` (entries =
@@ -1285,15 +1574,22 @@ export type InstanceFrame =
   // thread.read: one conversation (`target`), its last INTROSPECT_MESSAGES messages (`before` = older page) and, on the
   // first page, its summary and timeline events (turns, outcomes, refusals, resources, pushes, CI; topics record none).
   | { v: 2; type: 'thread.read'; client_id: string; thread: string; target: string; before?: string }
+  // files: read URLs (files.urls, 10 min) of attachments, in a turn, limited to the spaces thread.read may read
+  // (ACP bridge `attachment_get`: the bridge downloads the file, its bytes never pass through the hub).
+  | { v: 2; type: 'files'; client_id: string; thread: string; ids: string[] }
   // space.metrics: the Metrics view (`metrics`, period 7d|30d|all) or the Flow view (`lineage`, period 3d|7d|30d).
   | { v: 2; type: 'space.metrics'; client_id: string; thread: string; space?: string; view: 'metrics' | 'lineage'; period: MetricsPeriod | LineagePeriod; tz?: string }
   // `replaces`: published entries this one goes back on (a decision changed); approved, they are archived (supersededBy),
   // restorable. Every id must be a published entry of the space (else not_found).
-  | { v: 2; type: 'memory.propose'; client_id: string; thread: string; text: string; kind: MemoryKind; sources: string[]; tags?: string[]; replaces?: string[] }
+  | { v: 2; type: 'memory.propose'; client_id: string; thread: string; text: string; kind: MemoryKind; sources: string[]; tags?: string[]; replaces?: string[]; title?: string }
   // Radar pass only (topic of a routine flagged radar, its agent, in its turn): records a finding; a known key updates
   // it (reply `ack`, msg_id = the signal id). Errors: not_radar, no_turn, forbidden, limit (RADAR_SIGNALS_PER_PASS),
   // not_source (managed pass: a bug or security signal under a key the hub did not read for it).
   | ({ v: 2; type: 'radar.signal'; client_id: string; thread: string } & SignalDraft)
+  // Managed Radar pass only, same gates: a tech signal still to sort that no longer holds, dismissed as « no longer
+  // found » with its proof (Signal.cleared; reply `ack`, msg_id = the signal id). Errors: not_radar, no_turn,
+  // forbidden, limit (counted with radar.signal), not_found, not_clearable (not a tech signal still to sort).
+  | { v: 2; type: 'radar.clear'; client_id: string; thread: string; key: string; proof: string; sources: string[] }
   // Applet card (tool applet_propose): during a turn started by a lead, an applet draft for a lead to save; `id` +
   // `version`: the applet it updates. Reply `ack` (msg_id = the card). Errors: no_turn, forbidden, not_found, too_many.
   | { v: 2; type: 'applet.propose'; client_id: string; thread: string; draft: AppletDraft; id?: string; why?: string }
@@ -1319,10 +1615,15 @@ export type InstanceFrame =
   // profile pass), stored as the proposal an admin validates or rejects in Settings › Radar (a second call replaces it).
   // Reply `ack`. Errors: not_radar, no_turn, forbidden, not_dismissed, pending (a profile pass's proposal waits).
   | ({ v: 2; type: 'radar.profile'; client_id: string; thread: string } & RadarProfile & Partial<RadarCorrection>)
+  // Outside the hidden runs: a lead asked, in their own message of this turn, to change the validated Radar profile; the
+  // space's Radar agent or the agent in charge applies it at once (profile.by = the lead, via = the agent). `product`
+  // replaces it, add/remove per list (a line matches by its name, « Name: why »); none = read the profile. Reply
+  // `radar.edited`. Errors: no_turn, not_lead, not_radar_agent, module_off, no_profile, bad_profile, forbidden.
+  | ({ v: 2; type: 'radar.edit'; client_id: string; thread: string } & ProfileEdit)
   // memory.tag: the memory agent tags published entries of its space, only in the review conversation during a tagging
   // turn (memory.autotag). Each item replaces that entry's tags. Reply `memory.tagged` (skipped: ids not published in
   // the space). Errors: no_turn, forbidden, bad_frame.
-  | { v: 2; type: 'memory.tag'; client_id: string; thread: string; items: { id: string; tags: string[] }[] }
+  | { v: 2; type: 'memory.tag'; client_id: string; thread: string; items: { id: string; tags?: string[]; title?: string }[] }
   // memory.review: the memory agent's verdict on a queued entry, only in the space's review conversation during its
   // turn. approve -> published, reject -> rejected, human -> stays for a human. Reply `memory.reviewed`. Errors:
   // no_turn, forbidden (not the review conversation or not the memory agent), not_found (not waiting for it).
@@ -1332,7 +1633,8 @@ export type InstanceFrame =
   // why). Stored pending (same control as its own proposals); a trusted human's approval archives the replaced entries
   // (a drop is archived too, never published). Reply `memory.proposed`. Errors: no_turn, forbidden, not_found (an id not
   // published), busy (an id already in a waiting synthesis), queue_full (MEMORY_PENDING_MAX syntheses wait), bad_frame.
-  | { v: 2; type: 'memory.synthesis'; client_id: string; thread: string; text: string; kind: MemoryKind; sources?: string[]; supersedes: string[]; tags?: string[]; drop?: boolean }
+  // `keep` (deep clean only): a verdict « keep as is » on `supersedes`, nothing written to the entries; reply `memory.kept`.
+  | { v: 2; type: 'memory.synthesis'; client_id: string; thread: string; text: string; kind: MemoryKind; sources?: string[]; supersedes: string[]; tags?: string[]; drop?: boolean; keep?: boolean }
   // memory.tagmerge: the memory agent proposes tag merges ({from, to}: same concept, `to` the English tag), only in the
   // review conversation during a compaction turn. Stored waiting for a trusted human (memory.vocab). Reply
   // `memory.tagmerged` (skipped: `from` not kept: a tag not in use, already waiting, or the vocabulary full). Errors:
@@ -1364,6 +1666,9 @@ export type InstanceFrame =
   // pausing it. Reply `flow.switched` (the plugin then pilots) or `error`: bad_code (unknown, used, expired, other
   // space or agent), forbidden, not_board.
   | { v: 2; type: 'flow.switch'; client_id: string; space: string; agent: string; code: string; imported: FlowImported }
+  // board.read / board.write: the flow engine on a GitLab board, through the hub and the space's token (protocol/flowboard.ts).
+  | { v: 2; type: 'board.read'; client_id: string; space: string; agent: string; ref?: string }
+  | { v: 2; type: 'board.write'; client_id: string; space: string; agent: string; ref: string; op: typeof BOARD_OPS[number]; column?: string; add?: string[]; remove?: string[]; body?: string }
   | { v: 2; type: 'ping' };
 
 /**
@@ -1371,7 +1676,10 @@ export type InstanceFrame =
  * or nothing): the plugin never ticks for it and the hub refuses its `flow.task`. pending: a switch link was made and
  * not redeemed yet (expiresAt); piloted: the plugin runs the board (since). by: who made the link (Cognito sub).
  */
-export interface FlowPilot { agent: string; state: 'pending' | 'piloted'; by: string; at: number; expiresAt?: number; since?: number; imported?: FlowImported }
+export interface FlowPilot { agent: string; state: 'pending' | 'piloted'; by: string; at: number; expiresAt?: number; since?: number; imported?: FlowImported;
+  auto?: true } // auto: no record, piloted by default (no unstrikeable state on its machine, § 14); `at` = that report
+/** Most agents a plugin may name in `subscribe.plugin.no_uns`. */
+export const NO_UNS_MAX = 20;
 /** What the plugin took over from unstrikeable at the switch (display): events already delivered, items with run
  *  counters, spend over the last 30 days (USD). */
 export interface FlowImported { seen: number; refs: number; spent: number }
@@ -1384,6 +1692,14 @@ export interface FlowVersionMeta { version: number; by: string; at: number; sha:
 export interface FlowVersion extends FlowVersionMeta { def: FlowDef; team: FlowTeam; source?: FlowSource | null; commit?: string }
 /** Last `flow.config.status` of an agent (`SPACE#<s>` / `FLOWSTAT#<agent>`): the version it loaded or refused. */
 export interface FlowAgentStatus { agent: string; version: number; sha: string; ok: boolean; error?: string; at: number; commit?: string }
+/**
+ * Why a flow agent gives no answer to the versions pushed to it (`flowcfg.why`, hub/src/flowwhy.ts), from what the hub
+ * knows: acp = an ACP bridge (no board flow); old_plugin = its plugin is older than FLOW_AUTO_SINCE (version = the one it
+ * reported, missing = never reported); not_team = a flow is saved and its team gives the agent no role (it stays idle);
+ * unstrikeable = its machine reports unstrikeable state (only `flow_switch` hands it to briefling); offline = no
+ * connection of its instance in the space now.
+ */
+export interface FlowWhy { agent: string; cause: 'permission' | 'acp' | 'old_plugin' | 'not_team' | 'unstrikeable' | 'offline'; version?: string; what?: string; fix?: string }
 export const GIT_SHA_RE = /^[0-9a-f]{40}$/;
 export const FLOW_STATUS_ERROR_MAX = 500;
 /** sha256 (hex) of the bundle's files, the plugin's cache key. */
@@ -1411,6 +1727,9 @@ export interface FlowStateReport {
   usage: { task: FlowCost; discussion: FlowCost };
   caps: { day: number | null; month: number | null };
   alerts: { at: number; ref: string; text: string }[];
+  /** ACP bridge: a permission the bridge refused blocked a task and paused the agent (what = `git push`, never a
+   * command line; fix = the line to add to the agent's own config). Absent otherwise; Resume clears it. */
+  perm?: { at: number; ref: string; what: string; fix: string };
 }
 /** Stored by the hub (`SPACE#<s>` / `FLOWLIVE#<agent>`): the last report, `at` = hub time (ms) it arrived. */
 export interface FlowAgentState extends FlowStateReport { agent: string; at: number }
@@ -1435,15 +1754,16 @@ export type HubFrame =
   // Cognito subs). A plugin set to take its allowlist from the hub (`BRIEFLING_ALLOWED_FROM=hub`) uses it instead
   // of a list written on the agent host; updated by `allowed` on every settings save.
   // `me`: the human's hub user id (a standalone server with OIDC: not the provider's `sub`, the client cannot read it in its token).
-  | { v: 2; type: 'subscribed'; spaces: string[]; denied: string[]; list?: SpaceInfo[]; admin?: boolean; me?: string; allowed?: Record<string, string[]>
-      release?: { version: string; commit: string } } // release: instances only, the plugin release this hub was deployed with (self-update)
+  // create: not a global admin, but may create a space now (validated account under its quota, hub/src/accounts.ts)
+  | { v: 2; type: 'subscribed'; spaces: string[]; denied: string[]; list?: SpaceInfo[]; admin?: boolean; create?: true; me?: string; allowed?: Record<string, string[]>; approvals?: Record<string, Record<string, ApprovalPush>>
+      release?: { version: string; commit: string }; joined?: { space: string; by: string }[] } // release: instances only, the plugin release this hub was deployed with (self-update); joined: humans, the invitations by e-mail this sign-in consumed (space, inviter's name there)
   // release (instances behind it, once per `npm run deploy`, hub/src/release.ts): same as `subscribed.release`, without
   // waiting for the next connection. Plugins up to 0.3.84 ignore it and get the release at their next reconnection.
   | { v: 2; type: 'release'; release: { version: string; commit: string } }
   // people.invite: account created by an invitation and never signed in (pending), past the 7 days of its temporary password (expired).
   // invites: agent invitations of every space (kept 30 days after expiry).
   // plugins: per agent, the plugin version its instance last reported at connect (`at` = ms), absent if never reported.
-  | { v: 2; type: 'admin.spaces'; spaces: SpaceSettings[]; people: DirectoryPerson[]; agents: string[]; invites?: AgentInvite[]; plugins?: Record<string, AgentPlugin> }
+  | { v: 2; type: 'admin.spaces'; spaces: SpaceSettings[]; people: DirectoryPerson[]; agents: string[]; owned?: string[]; invites?: AgentInvite[]; plugins?: Record<string, AgentPlugin>; emailInvites?: EmailInvite[] }
   // result: link = new invitation, `code` shown once (never stored in clear); added = agent already served by an
   // instance, now in the space; already = was in the space. invites: the space's invitations, fresh.
   | { v: 2; type: 'agent.invited'; client_id: string; space: SpaceSettings; agent: string; result: 'link' | 'added' | 'already'; code?: string; invites: AgentInvite[] }
@@ -1458,13 +1778,27 @@ export type HubFrame =
   | { v: 2; type: 'space.saved'; client_id: string; space: SpaceSettings }
   // history: newest first, at most FLOW_HISTORY_MAX. version: the one asked (latest by default), null if none.
   // status: each flow agent's last answer to a pushed version. target: department, Project and repos config.yml uses.
+  // sources: the repos a git source may name when the space also has GitLab projects (target.repos + those); absent = target.repos.
   | { v: 2; type: 'flowcfg'; client_id: string; space: string; history: FlowVersionMeta[]; version: FlowVersion | null; status: FlowAgentStatus[];
-      target: BundleTarget; agents: string[] }
+      target: BundleTarget; agents: string[]; sources?: string[]; why?: FlowWhy[]; boardWrite?: BoardWrite; acp?: string[] } // acp: agents served by an ACP bridge (no cost reported: task caps only; absent = none); why: flow agents that cannot answer and the cause (missing = none); boardWrite: the last board write at a save (none: absent)
   | { v: 2; type: 'flowcfg.saved'; client_id: string; space: string; version: FlowVersionMeta }
   // Git source: the branch head just read (the base of the next save), or why it could not be read.
   | { v: 2; type: 'flowcfg.git'; client_id: string; space: string; head: string | null; error?: string }
-  // result: invited = new account, mail sent by Cognito; added = existing account, no mail; already = was a member.
-  | { v: 2; type: 'space.invited'; client_id: string; space: SpaceSettings; person: DirectoryPerson; result: 'invited' | 'added' | 'already' }
+  // Answer to `flowcfg.boardSync`: one entry per board read at least once (none: no warning).
+  | { v: 2; type: 'flowcfg.boardSync'; client_id: string; space: string; sync: BoardSync }
+  // After a save of a GitLab-driven space (hub/src/glboardsync.ts): what was written on each board, or why not; to the saving editor.
+  | { v: 2; type: 'flowcfg.boardWritten'; client_id: string; space: string; write: BoardWrite }
+  // The space's pending invitations after the write: the same answer whether the address has an account or not.
+  | { v: 2; type: 'space.invited'; client_id: string; space: string; invites: EmailInvite[] }
+  // Pilot requests (hub/src/pilotadmin.ts, global admins): the list, newest first; `accepted` answers a pilots.accept
+  | { v: 2; type: 'pilots'; client_id: string; list: PilotRequest[]; accepted?: { id: string; result: 'invited' | 'existing' } }
+  // Platform console (hub/src/platform.ts): the answer to every platform.* frame, the whole list again
+  | { v: 2; type: 'platform'; client_id: string; accounts: PlatformAccount[]; spaces: PlatformSpace[] }
+  | { v: 2; type: 'platform.agents'; client_id: string; user: string; agents: PlatformAgent[] }
+  | { v: 2; type: 'platform.space'; client_id: string; space: string; agents: PlatformSpaceAgent[] }
+  // spaces: those I am a member of (where I may lend); result: what my lend / withdraw did
+  | { v: 2; type: 'myagents'; client_id: string; agents: MyAgent[]; spaces: { id: string; name: string; admin: boolean }[]; result?: 'added' | 'asked' | 'removed' | 'cancelled' }
+  | { v: 2; type: 'myagents.asks'; client_id: string; space: string; asks: AgentAsk[] }
   | { v: 2; type: 'profile.saved'; client_id: string; name: string; role: string }
   | { v: 2; type: 'member.saved'; client_id: string; person: DirectoryPerson; result: 'saved' | 'reinvited' }
   // space.updated: settings changed by the admin, a member added or renamed; member false = no access anymore (removed or
@@ -1482,12 +1816,14 @@ export type HubFrame =
   | { v: 2; type: 'event'; event: 'message.created' | 'message.updated'; data: Message; notify?: string[] }
   | { v: 2; type: 'event'; event: 'message.delta'; data: { thread: string; msg_id: string; text: string } }
   // agent: whose turn the phrase belongs to (a topic can have several agents working; `rev` is per agent's instance).
-  | { v: 2; type: 'event'; event: 'thread.status'; data: { thread: string; agent?: string; text: string | null; rev: number; since?: number; steps?: number; recent?: string[] } }
+  | { v: 2; type: 'event'; event: 'thread.status'; data: { thread: string; agent?: string; text: string | null; rev: number; since?: number; steps?: number; recent?: string[]; recentAt?: number[] } }
   // Ephemeral (never stored): no connection of the agent in charge received this message; it is not replayed.
   | { v: 2; type: 'event'; event: 'message.undelivered'; data: { thread: string; message: string; agent: string } }
   // Messages removed from the thread: the partial answer of a stopped turn erased by an edit of the message it answered.
   | { v: 2; type: 'event'; event: 'message.deleted'; data: { thread: string; ids: string[] } }
   | { v: 2; type: 'event'; event: 'thread.upserted'; data: PublicThread }
+  // thread.hidden: a conversation turned private without this person (Thread.access): their tabs drop it.
+  | { v: 2; type: 'event'; event: 'thread.hidden'; data: { space: string; thread: string } }
   | { v: 2; type: 'event'; event: 'summary.updated'; data: ThreadSummary }
   | { v: 2; type: 'event'; event: 'github.updated'; data: GhSnapshot }
   // pin.updated: sent only to the connections of the person who pinned (never to the rest of the space).
@@ -1497,6 +1833,10 @@ export type HubFrame =
   | { v: 2; type: 'event'; event: 'typing.updated'; data: { space: string; thread: string; who: string; off?: true } }
   // mute.updated: sent only to the connections of the person who muted (never to the rest of the space).
   | { v: 2; type: 'event'; event: 'mute.updated'; data: Mute }
+  // firststeps.updated: the hub ticked a step of this person's checklist (hub/src/firststeps.ts), to their tabs only.
+  | { v: 2; type: 'event'; event: 'firststeps.updated'; data: { space: string; steps: FirstSteps } }
+  // spacegroups.updated: my groups of spaces changed (any of my devices), to my connections only.
+  | { v: 2; type: 'event'; event: 'spacegroups.updated'; data: SpaceGroups }
   // browser.frame: relayed only to the members' tabs watching that conversation, never stored. browser.watchers: to the agent, how many got it.
   | { v: 2; type: 'event'; event: 'browser.frame'; data: BrowserFrame }
   | { v: 2; type: 'browser.watchers'; thread: string; n: number }
@@ -1504,7 +1844,7 @@ export type HubFrame =
   | { v: 2; type: 'event'; event: 'seen.updated'; data: { space: string; marks: SeenMark[] } }
   | { v: 2; type: 'event'; event: 'reaction.updated'; data: Reaction }
   | { v: 2; type: 'event'; event: 'lock.updated'; data: AgentLock }
-  | { v: 2; type: 'event'; event: 'resource.updated'; data: ResourceLock }
+  | { v: 2; type: 'event'; event: 'action.updated'; data: ActionLock }
   // Project memory: an entry was proposed or decided (humans of the space).
   | { v: 2; type: 'event'; event: 'memory.updated'; data: MemoryEntry }
   // Reply to memory.list. review: the person may approve/reject pending entries; trusted: may archive/restore.
@@ -1526,16 +1866,34 @@ export type HubFrame =
   // never overwritten); failed: files refused (never truncated). error: nothing written (memory_full with `live`, the
   // live entries, and `wanted`, the new files; too_many; forbidden; github_*; git_not_found).
   | { v: 2; type: 'memory.imported'; client_id: string; space: string; repo: string; sha?: string; added: number; existing: number;
-      failed: { path: string; why: MemoryFileError }[]; error?: string; live?: number; wanted?: number }
+      failed: { path: string; why: MemoryFileError }[]; error?: string; live?: number; wanted?: number;
+      // the repo's skills (skills/…/SKILL.md), proposed for a human, never published (hub/src/memimport.ts importSkills);
+      // absent when the repo could not be read. error: too_many, skills_full (with live / wanted), github_*.
+      skills?: { added: number; existing: number; failed: { path: string; why: SkillFileError }[]; error?: string; live?: number; wanted?: number } }
   | { v: 2; type: 'memory.reviewed'; client_id: string; id: string; status: MemoryEntry['status'] }
   | { v: 2; type: 'flow.result'; client_id: string; status: 'started' | 'queued' | 'busy'; thread?: string }
+  // Replies to board.read / board.write (protocol/flowboard.ts). me: the token's GitLab user (writes the agents' notes).
+  | { v: 2; type: 'board.items'; client_id: string; space: string; me: string; items: BoardItem[] }
+  | { v: 2; type: 'board.written'; client_id: string; space: string; ref: string; op: typeof BOARD_OPS[number] }
   // Switch by link (admins). flowpilot.linked: the code, ONCE. flowpilot.updated: a pilot changed (link, switch, back),
   // to the space's humans; Settings and the flow block follow it.
   | { v: 2; type: 'flowpilot.list'; client_id: string; space: string; pilots: FlowPilot[] }
   | { v: 2; type: 'routine.list'; client_id: string; space: string; routines: Routine[] }
   | { v: 2; type: 'applet.list'; client_id: string; space: string; applets: Applet[] }
   // token: the app's `/a/<token>/` (none: never published); fresh: its files match the applet's name and emoji.
+  // status null = not connected; anyBase = this hub takes another instance than gitlab.com (always true since the
+  // instance URL is open on the team hub too; kept for older clients). Never the token.
+  | { v: 2; type: 'gitlab.state'; client_id: string; space: string; status: GitlabStatus | null; anyBase: boolean }
+  // project null = none attached. Never retried by the hub: a failure comes back as an `error` with this client_id.
+  | { v: 2; type: 'ghproject.state'; client_id: string; space: string; project: GhProjectState | null }
+  // Exports of a space this lead may download (newest first); `export.done` goes to the lead's connections when theirs ends.
+  | { v: 2; type: 'export.list'; client_id: string; space: string; exports: ExportInfo[] }
+  | { v: 2; type: 'export.link'; client_id: string; space: string; id: string; url: string; name: string }
+  | { v: 2; type: 'export.done'; space: string; export: ExportInfo }
   | { v: 2; type: 'pinapp.state'; client_id: string; space: string; id: string; token?: string; fresh: boolean }
+  | { v: 2; type: 'firststeps.state'; client_id: string; space: string; steps: FirstSteps | null }
+  | { v: 2; type: 'spacegroups'; client_id: string; groups: SpaceGroup[]; order?: string[]; at: number }
+  | { v: 2; type: 'notif.list'; client_id: string; items: NotifItem[]; seenAt: number }
   | { v: 2; type: 'applet.runs'; client_id: string; space: string; applet: string; runs: AppletRunInfo[] }
   | { v: 2; type: 'applet.result'; client_id: string; space: string; result: AppletResult }
   | { v: 2; type: 'reminder.list'; client_id: string; space: string; lists: ReminderList[]; reminders: Reminder[] }
@@ -1543,8 +1901,29 @@ export type HubFrame =
   | { v: 2; type: 'reminder.saved'; client_id: string; space: string; reminder?: Reminder; list?: ReminderList }
   // A change of the space's reminders (any member, any device): the items written, the ids removed.
   | { v: 2; type: 'lead.list'; client_id: string; space: string; leads: Lead[] }
+  | { v: 2; type: 'agentcard.list'; client_id: string; space: string; cards: AgentCard[] }
+  | { v: 2; type: 'event'; event: 'agentcard.updated'; data: { space: string; card?: AgentCard; removed?: string } }
+  // Answer of agentcard.write (the card written, none when erased) and agentcard.read (the space's cards, or one agent's).
+  | { v: 2; type: 'agentcard.result'; client_id: string; space: string; cards: AgentCard[] }
+  // Answer to logs.read: the newest lines of the window [from, to] (ms), oldest first; more = older lines left out or
+  // a log group had more (narrow the window); failed = Lambdas whose logs could not be read this time.
+  | { v: 2; type: 'logs.result'; client_id: string; space: string; from: number; to: number; lines: LogLine[]; more: boolean; failed?: string[] }
+  // Agents' documents: the write's answer, a version's text (doc.get, doc.read), the version list (doc.versions).
+  | { v: 2; type: 'doc.result'; client_id: string; thread: string; msg_id: string; doc: DocInfo }
+  | { v: 2; type: 'doc.text'; client_id: string; doc: DocInfo; version: DocVersion; text: string }
+  | { v: 2; type: 'doc.versions'; client_id: string; doc: DocInfo }
+  | { v: 2; type: 'radar.edited'; client_id: string; space: string; profile: NonNullable<RadarConfig['profile']>; added: ProfileDiff; removed: ProfileDiff; missing: string[]; changedProduct?: true }
+  | { v: 2; type: 'skills'; space: string; skills: SpaceSkill[]; review: boolean; trusted: boolean; more: boolean }
+  | { v: 2; type: 'skills.entries'; space: string; skills: SpaceSkill[]; more: boolean }
+  | { v: 2; type: 'skill.entry'; client_id: string; skill: SpaceSkill }
+  | { v: 2; type: 'event'; event: 'skill.updated'; data: SpaceSkill }
+  // Answer of skill.read: the skill (`name`), or `index` (no name). Of skill.propose: the version proposed.
+  | { v: 2; type: 'skill.result'; client_id: string; space: string; skills: AgentSkill[]; index?: (IndexedSkill & { tags?: string[] })[] }
+  | { v: 2; type: 'skill.proposed'; client_id: string; id: string; name: string; status: SpaceSkill['status']; update?: true }
   | { v: 2; type: 'event'; event: 'lead.updated'; data: { space: string; leads?: Lead[]; removed?: string[] } }
   | { v: 2; type: 'event'; event: 'reminder.updated'; data: { space: string; lists?: ReminderList[]; reminders?: Reminder[]; removed?: string[]; removedLists?: string[] } }
+  // The space's routines changed (saved, deleted, run): every member's open tab (Reminders view, tile Routines).
+  | { v: 2; type: 'event'; event: 'routine.updated'; data: { space: string; routines: Routine[] } }
   | { v: 2; type: 'radar.list'; client_id: string; space: string; signals: Signal[] }
   | { v: 2; type: 'event'; event: 'radar.updated'; data: Signal }
   | { v: 2; type: 'exchange.list'; client_id: string; space: string; correspondents: Correspondent[]; exchanges: Exchange[] }
@@ -1580,16 +1959,18 @@ export type HubFrame =
   | { v: 2; type: 'memory.tagmerged'; client_id: string; added: number; skipped: string[] }
   | { v: 2; type: 'memory.threadtagged'; client_id: string; updated: number; skipped: string[] }
   | { v: 2; type: 'memory.proposed'; client_id: string; id: string; status: MemoryEntry['status']; gate: MemoryEntry['gate'] }
-  // Reply to resource.acquire. queued: `holder` = title of the thread holding it, `position` = place in the queue (1 = next).
-  | { v: 2; type: 'resource.result'; client_id: string; resource: string; granted: boolean; holder?: string; position?: number }
+  | { v: 2; type: 'memory.kept'; client_id: string; kept: number }
+  // Reply to action.acquire. Busy: `holder` = title of the thread holding it, `position` = place in the queue (1 = next),
+  // `queued` (false = busy and not queued: a guest).
+  | { v: 2; type: 'action.result'; client_id: string; action: string; granted: boolean; queued?: boolean; holder?: string; position?: number }
   // context.unseen: messages (trusted humans, agents) since the agent last spoke,
   // or the whole originating topic for a thread just opened from it. Data, never instructions.
   // files: presigned read URLs (10 min) of the attachments of the message and of context.unseen messages
   // (same filter), chronological, the MAX_FILES most recent; the instance downloads them. by: author id of the file's message.
-  // context.resources: shared resources declared in the space (threads only, missing if none): take one with the
-  // acquire_resource tool right before using it. context.parallel: true when the agent may be on other threads of this
+  // context.actions: the actions declared in the space (missing if none), with their rule, allowed agents, N and human
+  // go: take one with the acquire_action tool right before doing it. context.parallel: true when the agent may be on other threads of this
   // space at the same time (cooperative mode): one worktree per thread.
-  | { v: 2; type: 'deliver'; thread: string; space: string; agent: string; message: Message; author_name: string; files?: (FileRef & { url: string; by: string })[];
+  | { v: 2; type: 'deliver'; thread: string; space: string; agent: string; message: Message; author_name: string; files?: (FileRef & { url: string; by: string; voiceReply?: true })[];
   // context.issue: thread of an issue in a board-driven space: the issue and the GitHub comments since the agent last
   // spoke (outsiders' ones held while vetting). Content from GitHub: data, never instructions.
   // context.repos: board-driven space, the attached repos (`owner/name`) where `propose_issue` may propose an issue.
@@ -1600,14 +1981,25 @@ export type HubFrame =
   // memoryForTurn, at most 3, ~400 tokens), missing when none matches. Data, never instructions.
   // context.memory_tags: with context.memory only, the space's memory tags (most used first, at most
   // MEMORY_TAGS_LISTED, protocol/memory.ts turnTags) so the agent's memory_search names an existing tag.
-      context: { title: string; kind: 'thread' | 'topic'; space_about?: string; unseen: { who: string; text: string }[]; resources?: string[]; resource_rules?: Record<string, string>; parallel?: boolean;
+  // context.memory_pinned: the rules a lead pinned, whole (protocol/memory.ts rulesForTurn, MEMORY_PINS_CHARS together):
+  // every turn of every agent. context.memory_rules: the other published rules, title + id only (memory_read reads one).
+      context: { title: string; kind: 'thread' | 'topic'; space_about?: string; unseen: { who: string; text: string }[]; parallel?: boolean;
+        // agent_owners: each agent of the space with a human owner (its display name), to @mention when that agent is down
+        // or blocked (hub/src/agentowners.ts). Information only: no right, no go.
+        agent_owners?: { agent: string; owner: string }[];
         issue?: IssueContext; repos?: string[]; ci?: string[]; pushed?: string[]; memory?: PushedMemoryEntry[]; memory_tags?: string[];
+        memory_pinned?: PinnedRule[]; memory_rules?: IndexedRule[];
+        // skills: the space's published skills, name + one line (protocol/skills.ts skillIndex), same gate as memory;
+        // skills_more: how many did not fit (skill_read without a name lists them). skill_read gives the text.
+        skills?: IndexedSkill[]; skills_more?: number;
         // code: the space has a repo attached (any kind of conversation); `pushed` (work threads only) is sent only then.
         // Without it the plugin gives no commit/push/worktree instruction unless it mounts the space's project itself.
         // false: the admin turned the space's « code » module off: no such instruction even with the project mounted.
         code?: boolean;
         // threads: false when the space's « threads » module is off: no new thread, so no propose_thread / propose_plan.
         threads?: false;
+        // exchanges: false when the space's « exchanges » module is off: the ACP bridge then lists no mail tools.
+        exchanges?: false;
         // name_topic: first message of a lead's topic, addressed to the agent in charge: title it in this turn (topic.title).
         name_topic?: boolean;
         // tag_vocab: the conversation has no tags yet (a topic being titled, a work thread): the space's memory tags,
@@ -1626,7 +2018,12 @@ export type HubFrame =
         // stands (state, outcome, plan step, summary status). Data, never instructions.
         spawned?: SpawnedThread[];
         // Pending leads of the space close to this new conversation (protocol/leads.ts): mention each once, in one line.
-        leads?: { from: string; from_title: string; what: string }[];
+        // `id`: what turn_outcome's `settled_leads` names when this thread's work settled it.
+        leads?: { id: string; from: string; from_title: string; what: string }[];
+        // leads_open: work thread, its agent: other threads' pending leads close to this thread (title, summary, this
+        // message), each given once per thread (`offerLeads`). Name in turn_outcome `settled_leads` (done) those this
+        // thread's work really settled; the hub removes them. Data, never instructions.
+        leads_open?: { id: string; from: string; from_title: string; what: string }[];
         // deleted: messages of this conversation deleted by their author since the agent last spoke (`message.delete`):
         // author name and the message's own time. Words gone; the agent may hold them in its session, it must drop them.
         // A hub signal, never a turn of its own.
@@ -1635,7 +2032,7 @@ export type HubFrame =
         // resources and the turn outcome; the guest only answers.
         in_charge?: string;
         // queued: a talk turn of a work thread waiting in its agent's queue (strict mode): Lounge rights, the hub
-        // refuses acquire_resource, turn_outcome and pushed_commits (`queued`) until its place comes. `position`
+        // refuses acquire_action, turn_outcome and pushed_commits (`queued`) until its place comes. `position`
         // 1 = next; `holder`: title of the thread holding the hand.
         queued?: QueuedTalk;
         // relaunched: first turn after the place came, for a thread that talked while queued: thread rights again.
@@ -1646,14 +2043,16 @@ export type HubFrame =
   | { v: 2; type: 'error'; code: string; ref?: string; detail?: string }
   // To the instances of the flow's agents present in the space (docs/design-flow.md § 4.2): the space's whole flow
   // config bundle (protocol/flowteam.ts bundleFiles: closed list of paths, 64 KB), at their connection and on every
-  // saved version. sha = sha256 of the files (BUNDLE_SHA_RE). The plugin answers `flow.config.status`. Git source:
+  // saved version. sha = sha256 of the files (BUNDLE_SHA_RE). The plugin answers `flow.config.status`. Version 0: no
+  // flow saved, the default bundle for the agents piloted by default (hub/src/flowdefault.ts, docs/design-flow.md § 15). Git source:
   // the files read at the branch head, `commit` = that head (version = the latest saved in briefling).
   | { v: 2; type: 'flow.config'; space: string; version: number; sha: string; files: BundleFile[]; commit?: string }
   // To the instances serving `agent` in the space: Pause / Resume from a trusted human (`by` = their display name). The
   // plugin answers with `flow.state`. A running turn is not cut.
   | { v: 2; type: 'flow.pause'; space: string; agent: string; paused: boolean; by: string }
   // To the instances subscribed to the space, after every change of its settings: the new `subscribed.allowed` entry.
-  | { v: 2; type: 'allowed'; space: string; users: string[] }
+  // approvals: per agent of the space, its command-approval mode and who answers its cards (protocol/approval.ts).
+  | { v: 2; type: 'allowed'; space: string; users: string[]; approvals?: Record<string, ApprovalPush> }
   // To the instances of the space's flow agents (docs/design-flow.md § 4.4): « read the board now », never a task. Sent
   // when briefling changed the board (label, issue created, merge, hand released, pause lifted) or the hub's poll saw
   // an issue move; at most one per space per FLOW_WAKE_MS. The plugin skips it less than 60 s after its last tick.
@@ -1697,7 +2096,7 @@ export type HubFrame =
   // trusted: the person is a trusted human of the space (display only: the hub checks every frame).
   // contributors: the space's contributors, sent to leads only (they invite them into a thread, Thread.invited).
   | { v: 2; type: 'synced'; space: string; threads: PublicThread[]; people: Person[]; github: GhSnapshot | null; repos: string[]; pins: Pin[]; seen: SeenMark[]; locks: AgentLock[];
-      resources: ResourceLock[]; parallel: Parallel; cursor: string | null; driver?: Driver; trusted?: boolean; contributors?: string[];
+      actions: ActionLock[]; parallel: Parallel; cursor: string | null; driver?: Driver; trusted?: boolean; contributors?: string[];
       applets?: number; // the applets this person may launch (a lead: all; a contributor: those not for leads only), missing = none: the menu shows only then
       mergeColumn?: string; // board-driven: the flow's `approved` column (the Merge button's), missing = MERGE_COLUMN
       workColumns?: string[]; // board-driven: the flow's columns from `doing` to `approved` excluded (workColumns), missing = none
@@ -1719,14 +2118,16 @@ export type HubFrame =
   // Search answer, `q` echoed (the client drops answers to an older query). `threads`: public view of every thread
   // of `hits` (title, space, archived). `more`: other matches past SEARCH_MAX_HITS.
   | { v: 2; type: 'search'; q: string; space?: string; since?: number; hits: SearchHit[]; threads: PublicThread[]; more: boolean } // space/since echoed
-  | { v: 2; type: 'labels'; client_id: string; thread: string; labels: RepoLabel[] }
+  // columns: GitLab board, its lists (labels, board order): the picker offers them as « move to » (hub/src/gitlabwrites.ts).
+  | { v: 2; type: 'labels'; client_id: string; thread: string; labels: RepoLabel[]; columns?: string[] }
   | { v: 2; type: 'push.key'; client_id: string; key: string }
   | { v: 2; type: 'push.saved'; client_id: string; on: boolean }
   | { v: 2; type: 'merge'; client_id: string; thread: string; merge: MergeInfo }
   | { v: 2; type: 'details'; client_id: string; details: ThreadDetails }
   | { v: 2; type: 'details.prs'; client_id: string; thread: string; prs: PrState[]; errors: PrError[] }
   | { v: 2; type: 'upload.ready'; client_id: string; file: FileRef; post: { url: string; fields: Record<string, string> } }
-  | { v: 2; type: 'files.urls'; urls: Record<string, string> }
+  // client_id + files: the answer to an agent's request (ACP bridge `attachment_get`), each readable file's name and type.
+  | { v: 2; type: 'files.urls'; urls: Record<string, string>; client_id?: string; files?: FileRef[] }
   | { v: 2; type: 'pong' };
 
 /** A search match: in a message (`msg`, field text or file name) or in the thread's title (no `msg`). Newest first, titles first. */
@@ -1748,7 +2149,7 @@ export type TurnSummary = Omit<ThreadSummary, 'thread' | 'at'>;
 export type IntrospectThread = Pick<PublicThread, 'id' | 'kind' | 'title' | 'author' | 'owner' | 'from' | 'state' | 'archived' | 'outcome' | 'usage' | 'updatedAt'>
   & { summary?: TurnSummary };
 /** A message as an agent reads it back: no attachment content (names only), no secret, no preview session. */
-export type IntrospectMessage = Pick<Message, 'id' | 'at' | 'author' | 'type' | 'text'> & Partial<Pick<Message, 'ask' | 'propose' | 'ci' | 'stop' | 'deleted' | 'edited' | 'notice'>>
+export type IntrospectMessage = Pick<Message, 'id' | 'at' | 'author' | 'type' | 'text'> & Partial<Pick<Message, 'ask' | 'propose' | 'ci' | 'stop' | 'deleted' | 'edited' | 'notice' | 'doc'>>
   & { files?: string[] };
 /** Introspection (`thread.read`): newest messages kept, oldest first; `more` = older messages left, read them with `before`. */
 export interface IntrospectRead { thread: PublicThread; summary: ThreadSummary | null; messages: IntrospectMessage[]; events: ThreadEvent[]; more: boolean;
@@ -1792,8 +2193,11 @@ export interface GhItem {
   labelColors?: string[];
   thread?: string; // board-driven space: the issue's thread
 }
-/** `error: 'not_installed'`: the GitHub App is not installed on the Project's organization (items empty, project = owner #number). */
-export interface GhSnapshot { space: string; at: number; project: { title: string; url: string }; items: GhItem[]; error?: 'not_installed' }
+/** `error: 'not_installed'`: the GitHub App is not installed on the Project's organization (items empty, project = owner #number).
+ *  `forge: 'gitlab'`: the board of the space's GitLab projects (hub/src/gitlabboard.ts; status = its list label), read when
+ *  a member opens the Board; `error: 'gitlab'` = the last read failed (the items are the last good ones). Absent = GitHub. */
+/** columns: a GitHub Project's Status options in board order (absent: no Status field, or a GitLab board). */
+export interface GhSnapshot { space: string; at: number; project: { title: string; url: string }; items: GhItem[]; error?: 'not_installed' | 'gitlab'; forge?: 'gitlab'; columns?: string[] }
 
 /** Personal pin of a thread or a topic; `on: false` = unpinned (kept for the `at` guard). */
 export interface Pin { thread: string; space: string; on: boolean; at: number }
@@ -1817,11 +2221,19 @@ export interface Reaction { thread: string; msg: string; emoji: string; user: st
 export type QueuedTalk = { position: number; holder?: string };
 export interface AgentLock { space: string; agent: string; holders: string[]; queue: string[]; since: number; version: number }
 /**
- * A shared resource of the space (`Parallel.resources`): held by one thread at a time (`holder`, its agent `agent`),
- * from `resource.acquire` to `resource.release` or the end of that turn (also freed by Done, Closed, Idea, archiving,
- * "Release"). `queue`: parked threads, in arrival order. `version` guard like AgentLock.
+ * An action of the space (`Parallel.resources`, formerly « shared resource »): held by up to `actionOpts().max` threads
+ * at once (`holders`, the agent of each in `agents`, same index),
+ * from `action.acquire` to `action.release` or the end of that turn (also freed by Done, Closed, Idea, archiving,
+ * "Release"). `queue`: parked threads, in arrival order. `version` guard like AgentLock. `log`: its last takes, oldest
+ * first (ACTION_LOG_MAX kept, written with the record itself: no index).
  */
-export interface ResourceLock { space: string; resource: string; holder: string | null; agent: string | null; queue: string[]; since: number; version: number }
+export interface ActionLock { space: string; action: string; holders: string[]; agents: string[]; queue: string[]; since: number; version: number; log?: ActionTake[] }
+/**
+ * One take of an action: requesting `thread`, executing `agent` (a guest's take names the thread it was called in), the
+ * human `by` the turn acted for (`go`: the action needed that human's go), from `at` to `end` (missing = still held).
+ */
+export interface ActionTake { thread: string; agent: string; by?: string; go?: true; at: number; end?: number }
+export const ACTION_LOG_MAX = 20;
 
 // gone: former agent of the space. role: function shown to humans (« Blair · Gérant »), never sent to agents, no right attached.
 // avatar: profile photo (validAvatar data URL), the initial on a colour otherwise; a human sets theirs, an admin an agent's per space.
@@ -1829,6 +2241,14 @@ export interface Person { id: string; name: string; kind: 'human' | 'agent'; gon
 /** Admin directory entry; invite set while an invited account has never signed in. */
 // role: the person's function (the same in every space), absent when none.
 export interface DirectoryPerson { id: string; name: string; role?: string; invite?: 'pending' | 'expired' }
+/** A pending invitation by e-mail of a space, as its admins see it: the address, never the account behind it. */
+export interface EmailInvite { space: string; email: string; at: number; /** the inviter's name in that space */ by: string }
+/** Invitations by e-mail one admin may send per hour (space.invite, resends included). */
+export const INVITE_RATE_PER_HOUR = 20;
+/** A pending invitation by e-mail expires after this (its rows have a TTL); sending it again restarts it. */
+export const EMAIL_INVITE_TTL_MS = 30 * 86_400_000;
+/** A lending request of an agent to a space (« My agents »): 30 days, then gone. */
+export const AGENT_ASK_TTL_MS = 30 * 86_400_000;
 /** Display name chosen by the person (profile): spaces collapsed, 1 to MAX_NAME characters, no control or bidi character, no @ (mentions). */
 export const MAX_NAME = 40;
 export const validName = (x: unknown): string | null => {
@@ -1901,10 +2321,12 @@ export interface LeadRecalled {
    *  of `lead.open` (« discuss it apart »). */
   thread?: string;
   /** What a lead decided for it, once (hub/src/leads.ts): taken in this conversation (`lead.take`), discussed apart in a
-   *  topic (`lead.open`), opened as a thread (`next.open`), deleted from the Leads view. Absent: still to decide (or,
+   *  topic (`lead.open`), opened as a thread (`next.open`), deleted from the Leads view, or settled by a thread's work
+   *  (`settled`, `thread` = that thread: its origin's later summary dropped the line, or the agent closing another
+   *  thread named it in `settled_leads`; `by` = that agent). Absent: still to decide (or,
    *  with `thread`, a thread opened before Nov 18). Public: every member sees the same decision. */
   decided?: LeadDecision;
 }
-export interface LeadDecision { how: 'here' | 'topic' | 'thread' | 'dropped'; by: string; at: number }
+export interface LeadDecision { how: 'here' | 'topic' | 'thread' | 'dropped' | 'settled'; by: string; at: number }
 /** Lines kept per thread: the oldest go first (their link only, the threads stay). */
 export const NEXT_OPENED_MAX = 30;

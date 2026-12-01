@@ -18,6 +18,8 @@ test('merge: the button is for a trusted human, on an OPEN issue in « To merge 
   // the flow config's approved column replaces « To merge »
   assert.equal(canMerge({ ...th, board: { ...th.board, column: 'ship IT' } }, true, true, 'Ship it'), true);
   assert.equal(canMerge(th, true, true, 'Ship it'), false);
+  // a GitLab issue too (the hub merges its closing MR with the space's token)
+  assert.equal(canMerge({ ...th, board: { ...th.board, forge: 'gitlab' as const } }, true, true), true);
 });
 
 test('merge: asked again when the board moved; shows nothing without exactly one PR, a reason when blocked, retry when it may change by itself', () => {

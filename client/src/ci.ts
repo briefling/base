@@ -15,7 +15,10 @@ export function ciWorst(pills: readonly CiPill[] | undefined): CiPill | null {
 export const ciRunning = (pills: readonly CiPill[] | undefined) => !!pills?.some(p => p.verdict === 'running');
 export const ciRef = (p: { repo: string; sha: string }) => `${p.repo.split('/')[1] ?? p.repo}@${p.sha.slice(0, 7)}`;
 /** Commit page on GitHub, built here from validated values (never a URL received from the CI). */
-export const commitUrl = (p: { repo: string; sha: string }) => REPO_RE.test(p.repo) && SHA_RE.test(p.sha) ? `https://github.com/${p.repo}/commit/${p.sha}` : null;
+export const commitUrl = (p: { repo: string; sha: string; commit?: string }) => p.commit !== undefined ? httpsUrl(p.commit)
+  : REPO_RE.test(p.repo) && SHA_RE.test(p.sha) ? `https://github.com/${p.repo}/commit/${p.sha}` : null;
+/** An https page (GitLab: the hub built it on the space's instance, gitlab.com or self-hosted). */
+const httpsUrl = (u: string) => { try { const x = new URL(u); return x.protocol === 'https:' && !x.username && !x.password ? x.href : null; } catch { return null; } };
 
 /** One tooltip line per repo: « CI passed · loom@58b07b1 · 14 checks ». */
 export function ciTipLine(p: CiPill): string {
@@ -36,5 +39,6 @@ export function ciLineParts(r: CiReport): { before: string; after: string } {
 export function ciLineTail(r: CiReport): string[] {
   return r.verdict !== 'red' ? [] : [...(r.more ? [t('ci_more', { n: r.more })] : []), tn('ci_passed', r.passed)];
 }
-/** A check link kept only on github.com (the hub already drops the others: defence in depth). */
-export const checkUrl = (u: string | undefined) => u && /^https:\/\/github\.com\//.test(u) ? u : null;
+/** A check link kept only on github.com (the hub already drops the others: defence in depth); a GitLab job page on
+ *  the instance the hub checked (`gitlab`: the line carries the GitLab commit page). */
+export const checkUrl = (u: string | undefined, gitlab = false) => !u ? null : gitlab ? httpsUrl(u) : /^https:\/\/github\.com\//.test(u) ? u : null;

@@ -1,5 +1,5 @@
 // Radar view: the space's signals, filtered by type and state (pure, tested). Rules in protocol/radar.ts.
-import { RADAR_SEVERITIES, RADAR_STATES, RADAR_TIME, RADAR_TYPES, SIGNAL_TODO_MAX, radarDays, type RadarConfig, type Signal, type SignalState, type SignalType } from '../../protocol/radar.ts';
+import { CLEARED_BY_HUB, RADAR_SEVERITIES, RADAR_STATES, RADAR_TIME, RADAR_TYPES, SIGNAL_TODO_MAX, radarDays, type RadarConfig, type Signal, type SignalState, type SignalType } from '../../protocol/radar.ts';
 import { ROUTINE_TZ } from '../../protocol/routines.ts';
 
 export type TypeFilter = SignalType | 'all';
@@ -16,6 +16,19 @@ const sev = (s: Signal) => RADAR_SEVERITIES.indexOf(s.severity);
 /** Shown order: to sort first, then the most severe, then the latest seen. */
 export const sortSignals = (list: readonly Signal[]) => [...list].sort((a, b) =>
   Number(b.state === 'new') - Number(a.state === 'new') || sev(b) - sev(a) || b.lastAt - a.lastAt || a.id.localeCompare(b.id));
+
+/**
+ * The proof of a signal the hub cleared, for the team's language (the stored `proof` is the hub's English line, for
+ * logs and agents): the issue no longer open, or the repo and commit whose lockfiles no longer match the advisories.
+ * null for an agent's clear (its proof is already written in the team's language) or a shape it does not know.
+ */
+export function hubProof(s: Pick<Signal, 'key' | 'cleared'>): { key: 'rd_proof_issue'; ref: string } | { key: 'rd_proof_lock'; repo: string; sha: string } | null {
+  if (s.cleared?.by !== CLEARED_BY_HUB) return null;
+  const issue = /^issue (\S+#\d+)$/.exec(s.key);
+  if (issue) return { key: 'rd_proof_issue', ref: issue[1] };
+  const adv = /^advisory (\S+) /.exec(s.key), sha = /\/tree\/([0-9a-f]{7,40})$/.exec(s.cleared.sources?.[0] ?? '');
+  return adv && sha ? { key: 'rd_proof_lock', repo: adv[1], sha: sha[1].slice(0, 7) } : null;
+}
 
 export const filterSignals = (list: readonly Signal[], type: TypeFilter, state: StateFilter) =>
   sortSignals(list.filter(s => (type === 'all' || s.kind === type) && (state === 'all' || s.state === state)));

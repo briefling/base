@@ -1,6 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { hasBoard, boardGroups, listGroups, boardModeKey, parseBoardMode, itemLabels, labelInk, boardWorking, LABEL_DARK, LABEL_LIGHT } from '../src/board.ts';
+import { hasBoard, boardGroups, listGroups, boardModeKey, parseBoardMode, itemLabels, labelInk, boardWorking, itemRef, gitlabReadDue, LABEL_DARK, LABEL_LIGHT } from '../src/board.ts';
+
+test('GitLab items: ref = last path segment, # for issues, ! for merge requests; read asked once per entry of a GitLab board', () => {
+  assert.equal(itemRef({ id: 'gl:acme/sub/app:#3', kind: 'issue', repo: 'acme/sub/app', number: 3 }), 'app#3');
+  assert.equal(itemRef({ id: 'gl:acme/sub/app:!1', kind: 'pr', repo: 'acme/sub/app', number: 1 }), 'app!1');
+  assert.equal(itemRef({ id: 'PVTI_x', kind: 'pr', repo: 'o/r', number: 7 }), 'r#7'); // GitHub keeps #
+  assert.equal(itemRef({ id: 'd', kind: 'draft' }), null);
+  assert.equal(itemRef({ id: 'PVTI_y', kind: 'issue', repo: 'acme-org/decision-bench', number: 44 }), 'decision-bench#44'); // GitHub: never cut
+  assert.equal(itemRef({ id: 'gl:L/briefling-board-sandbox:!12', kind: 'pr', repo: 'L/briefling-board-sandbox', number: 12 }), 'briefling-bo…!12'); // number kept, 16 chars
+  const snap = (forge?: 'gitlab') => ({ space: 's', at: 1, project: { title: 'P', url: 'u' }, items: [], ...(forge ? { forge } : {}) });
+  assert.equal(gitlabReadDue(snap('gitlab'), '', 's'), true);
+  assert.equal(gitlabReadDue(snap('gitlab'), 's', 's'), false);
+  assert.equal(gitlabReadDue(snap(), '', 's'), false); // GitHub: polled by the hub
+  assert.equal(gitlabReadDue(null, '', 's'), false);
+});
 import type { GhSnapshot, PublicThread } from '../../protocol/frames.ts';
 
 const item = (id: string, status: string | null, extra: Partial<GhSnapshot['items'][number]> = {}) =>

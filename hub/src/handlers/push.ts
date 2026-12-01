@@ -8,7 +8,7 @@ import { sendPushes, type PushJob, type PushSend } from '../push.ts';
 import { pushModule } from '../modules.ts';
 
 /** Log label of a job: ids only (an endpoint is a capability URL, a title is content). */
-const label = (job: any): string => 'memory' in job ? `memory:${job.memory}` : 'signal' in job ? `radar:${job.space}` : pushModule(job)?.push!.label(job) ?? job.thread;
+const label = (job: any): string => 'memory' in job ? `memory:${job.memory}` : 'signal' in job ? `radar:${job.space}` : 'invite' in job ? `invite:${job.invite}` : pushModule(job)?.push!.label(job) ?? job.thread;
 
 const ssm = new SSMClient({});
 // A pending push older than this is dropped by the push service (phone off for the night): Your turn shows in the app anyway.

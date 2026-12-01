@@ -2,6 +2,8 @@
 // Scheduled, All, For me, Completed) and the space's lists on the left, the selected one on the right with a round box
 // to check, a quick-add line that understands « tomorrow 6pm », and an inline editor per reminder (date, time, list,
 // who it is for). Phone: the tiles and lists, then the list on its own screen. Pure parts: client/src/reminders.ts.
+// The space's routines live here too (tile « Routines », client/src/routinesview.ts): a reminder, someone thinks of it
+// once; a routine, an agent takes care of it every time. With the module off, the view shows the routines only.
 import { INBOX, LIST_COLORS, REMINDER_LIST_NAME_MAX, REMINDER_NOTES_MAX, REMINDER_TITLE_MAX, SMART, byDay, dayOf, myTodayCount,
   type ListColor, type Reminder, type ReminderList, type Smart } from '../../protocol/reminders.ts';
 import type { HubFrame, Message, PublicThread } from '../../protocol/frames.ts';
@@ -9,6 +11,7 @@ import type { ClientModule, UiKit } from './modules.ts';
 import type { Key } from './i18n.ts';
 import { lang } from './i18n.ts';
 import { applyUpdate, counts, dueLabel, fromList, listSel, parseQuick, selList, shown, type RmSel, type SpaceReminders } from './reminders.ts';
+import { routinesPart } from './routinesview.ts';
 
 const SMART_ICON: Record<Smart, string> = { today: 'sun', scheduled: 'calendar', all: 'inbox', mine: 'you', done: 'check' };
 /** How long a checked reminder stays on screen before leaving its list (Apple: about a second). */
@@ -39,6 +42,8 @@ export function remindersModule(k: UiKit): ClientModule {
   const nameOf = (space: string, id: string) => id === k.me() ? t('you') : humans(space).find(p => p.id === id)?.name ?? k.people(space).find(p => p.id === id)?.name ?? t('a_member');
   const listsOf = (sp: SpaceReminders) => [{ id: INBOX, name: t('rm_inbox'), color: 'blue' as ListColor }, ...sp.lists];
   const listOf = (sp: SpaceReminders, id: string) => listsOf(sp).find(l => l.id === id) ?? listsOf(sp)[0];
+  const rt = routinesPart(k, (space, x) => { sel.set(space, x as RmSel); edit = null; listEdit = null; phoneMain = true; render(); });
+  const EMPTY: SpaceReminders = { lists: [], items: new Map() };
 
   async function load(space: string) {
     if (loading.has(space)) return;
@@ -152,9 +157,10 @@ export function remindersModule(k: UiKit): ClientModule {
   function side(space: string, sp: SpaceReminders, s: RmSel) {
     const n = counts(sp, k.me(), Date.now(), tz());
     const pick = (x: RmSel) => () => { sel.set(space, x); edit = null; listEdit = null; phoneMain = true; render(); };
+    const tile = (x: Smart | 'routines', ic: string, count: number) => h('button', { class: `rm-tile rm-s-${x}${s === x ? ' on' : ''}`, type: 'button', 'data-k': `rm-tile-${x}`, 'aria-pressed': String(s === x), onclick: pick(x) },
+      h('span', { class: 'rm-tic' }, icon(ic, 16) as unknown as Node), h('b', { class: 'rm-tn' }, String(count)), h('span', { class: 'rm-tl' }, t(`rm_s_${x}` as Key)));
     const tiles = h('div', { class: 'rm-tiles', role: 'group', 'aria-label': t('rm_smart') },
-      ...SMART.map(x => h('button', { class: `rm-tile rm-s-${x}${s === x ? ' on' : ''}`, type: 'button', 'data-k': `rm-tile-${x}`, 'aria-pressed': String(s === x), onclick: pick(x) },
-        h('span', { class: 'rm-tic' }, icon(SMART_ICON[x], 16) as unknown as Node), h('b', { class: 'rm-tn' }, String(n.smart[x])), h('span', { class: 'rm-tl' }, t(`rm_s_${x}` as Key)))));
+      ...SMART.map(x => tile(x, SMART_ICON[x], n.smart[x])), tile('routines', 'routine', rt.count(space)));
     const lrow = (l: { id: string; name: string; color: ListColor; version?: number }) => h('div', { class: `rm-li${s === listSel(l.id) ? ' on' : ''}`, 'data-k': `rm-li-${l.id}` },
       h('button', { class: 'rm-lb', type: 'button', onclick: pick(listSel(l.id)), 'aria-current': s === listSel(l.id) ? 'true' : undefined },
         h('span', { class: `rm-ldot rm-c-${l.color}` }, icon('list', 13) as unknown as Node), h('span', { class: 'rm-ln' }, l.name), h('b', { class: 'rm-lc' }, String(n.lists[l.id] ?? 0))),
@@ -193,6 +199,11 @@ export function remindersModule(k: UiKit): ClientModule {
 
   // ---------------------------------------------------------------- main: the selected list
   function main(space: string, sp: SpaceReminders, s: RmSel) {
+    if (s === 'routines') return h('div', { class: 'rm-main', 'data-k': 'rm-main' },
+      h('div', { class: 'rm-mhead rm-c-s-routines' },
+        k.modOn(space, 'reminders') ? h('button', { class: 'btn ic mob rm-back', type: 'button', 'data-k': 'rm-back', title: t('rm_back'), 'aria-label': t('rm_back'), onclick: () => { phoneMain = false; rt.leave(); render(); } }, icon('chevronLeft', 18) as unknown as Node) : null,
+        h('h3', { class: 'rm-mt' }, t('rm_s_routines')), h('b', { class: 'rm-mn' }, String(rt.count(space)))),
+      rt.section(space, 'routines', listsOf(sp)));
     const list = selList(s), l = list !== null ? listOf(sp, list) : null;
     const color = l ? l.color : `s-${s}`;
     const items = shown(sp, s, k.me(), Date.now(), tz(), showDone, keep);
@@ -207,11 +218,17 @@ export function remindersModule(k: UiKit): ClientModule {
           oninput: (ev: Event) => { draft = (ev.target as HTMLInputElement).value; render(); },
           onkeydown: (ev: KeyboardEvent) => { if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); quickAdd(space, s); } else if (ev.key === 'Escape') { draft = ''; render(); } } }),
         qDue && q?.title !== draft.trim() ? h('div', { class: 'rm-meta' }, h('span', { class: 'rm-due rm-qdue', 'data-k': 'rm-qdue' }, icon('calendar', 12) as unknown as Node, qDue.text)) : null));
+    // Routines: only their next run, greyed, in Today (today's) and Scheduled (by day, after that day's reminders).
+    const runs = s === 'today' ? rt.next(space).filter(x => x.date === today()) : s === 'scheduled' ? rt.next(space) : [];
+    const dayText = (day: string) => dueLabel({ due: { date: day, tz: tz(), at: 0 } }, Date.now(), tz(), lang(), { today: t('rm_today'), tomorrow: t('rm_tomorrow'), yesterday: t('rm_yesterday') })!.text;
+    const groups = byDay(items).map(g => ({ day: g.day, items: g.items, runs: runs.filter(x => x.date === g.day) }));
+    for (const x of runs) if (!groups.some(g => g.day === x.date)) groups.push({ day: x.date, items: [], runs: runs.filter(y => y.date === x.date) });
+    groups.sort((a, b) => a.day.localeCompare(b.day));
     const rows = s === 'scheduled'
-      ? byDay(items).flatMap(g => [h('div', { class: 'rm-day label', 'data-k': `rm-day-${g.day}` }, dueLabel({ due: { date: g.day, tz: tz(), at: 0 } }, Date.now(), tz(), lang(), { today: t('rm_today'), tomorrow: t('rm_tomorrow'), yesterday: t('rm_yesterday') })!.text),
-          ...g.items.map(r => row(space, sp, r, s))])
-      : items.map(r => row(space, sp, r, s));
-    const empty = !items.length ? h('div', { class: 'rm-empty', 'data-k': 'rm-empty' }, t(s === 'today' ? 'rm_empty_today' : s === 'done' ? 'rm_empty_done' : 'rm_empty')) : null;
+      ? groups.flatMap(g => [h('div', { class: 'rm-day label', 'data-k': `rm-day-${g.day}` }, dayText(g.day)),
+          ...g.items.map(r => row(space, sp, r, s)), ...g.runs.map(x => rt.nextRow(space, x.r, null))])
+      : [...items.map(r => row(space, sp, r, s)), ...runs.map(x => rt.nextRow(space, x.r, null))];
+    const empty = !items.length && !runs.length ? h('div', { class: 'rm-empty', 'data-k': 'rm-empty' }, t(s === 'today' ? 'rm_empty_today' : s === 'done' ? 'rm_empty_done' : 'rm_empty')) : null;
     return h('div', { class: 'rm-main', 'data-k': 'rm-main' },
       h('div', { class: `rm-mhead rm-c-${color}` },
         h('button', { class: 'btn ic mob rm-back', type: 'button', 'data-k': 'rm-back', title: t('rm_back'), 'aria-label': t('rm_back'), onclick: () => { phoneMain = false; edit = null; render(); } }, icon('chevronLeft', 18) as unknown as Node),
@@ -224,6 +241,7 @@ export function remindersModule(k: UiKit): ClientModule {
         showDone ? h('button', { class: 'linkbtn rm-lnk', type: 'button', 'data-k': 'rm-clear', onclick: () => void write(space, { type: 'reminder.clear', list }) }, t('rm_clear')) : null) : null,
       h('div', { class: 'rm-rows', role: 'list' }, ...rows, adder),
       empty,
+      list !== null ? rt.section(space, s, listsOf(sp)) : null,
       err ? h('div', { class: 'err', role: 'status', 'data-k': 'rm-err' }, err) : null);
   }
 
@@ -232,7 +250,8 @@ export function remindersModule(k: UiKit): ClientModule {
     const c = m.reminder!, space = th.space, sp = data.get(space);
     const pick = cardPick.get(m.id) ?? {};
     const due = c.date ? dueLabel({ due: { date: c.date, ...(c.time ? { time: c.time } : {}), tz: c.tz ?? tz(), at: 0 } }, Date.now(), tz(), lang(), { today: t('rm_today'), tomorrow: t('rm_tomorrow'), yesterday: t('rm_yesterday') }) : null;
-    const forId = pick.for ?? c.to ?? k.me(), listId = pick.list ?? INBOX;
+    // Default list: the card's (the routine whose run proposed it), unless deleted since.
+    const forId = pick.for ?? c.to ?? k.me(), listId = pick.list ?? (sp && c.list && listsOf(sp).some(l => l.id === c.list) ? c.list : INBOX);
     const add = async () => {
       busy = 'reminder.accept'; err = ''; render();
       const r = await k.request({ type: 'reminder.accept', thread: m.thread, msg: m.id, list: listId, for: forId, tz: c.tz ?? tz() }, 8000, true);
@@ -263,19 +282,27 @@ export function remindersModule(k: UiKit): ClientModule {
 
   return {
     view: 'reminders', module: 'reminders', icon: 'reminder', label: 'rm_nav',
-    badge: space => { const sp = data.get(space); return sp ? myTodayCount([...sp.items.values()], k.me(), Date.now(), tz()) || undefined : undefined; },
-    synced: space => void load(space),
-    leave: () => { edit = null; listEdit = null; listDelAsk = ''; err = ''; phoneMain = false; },
+    badge: space => { const sp = data.get(space); return sp && k.modOn(space, 'reminders') ? myTodayCount([...sp.items.values()], k.me(), Date.now(), tz()) || undefined : undefined; },
+    // Module off: the entry stays for a space with routines, and for who may create one (the routines live here only).
+    offShown: space => rt.any(space) || rt.canEdit(space),
+    offLabel: 'rm_s_routines',
+    synced: space => { if (k.modOn(space, 'reminders')) void load(space); void rt.load(space, true); },
+    leave: () => { edit = null; listEdit = null; listDelAsk = ''; err = ''; phoneMain = false; rt.leave(); },
     frame: (f: HubFrame) => {
       if (f.type === 'event' && f.event === 'reminder.updated') { const cur = data.get(f.data.space); if (cur) data.set(f.data.space, applyUpdate(cur, f.data)); return true; }
-      return false;
+      return rt.frame(f);
     },
     card: { type: 'reminder', el: card },
     el: space => {
-      const sp = data.get(space);
-      const head = h('header', { class: 'mx-head' }, k.menuBtn(), h('div', {}, h('h2', {}, h('span', { class: 'with-ic' }, icon('reminder', 18) as unknown as Node, t('rm_title', { space: k.spaceName(space) }))),
-        h('p', {}, sp ? t('rm_intro') : t('ex_loading'))));
+      const on = k.modOn(space, 'reminders');
+      if (!rt.loaded(space)) void rt.load(space);
+      const sp = on ? data.get(space) : EMPTY;
+      const head = h('header', { class: 'mx-head' }, k.menuBtn(), h('div', {}, h('h2', {}, h('span', { class: 'with-ic' }, icon(on ? 'reminder' : 'routine', 18) as unknown as Node,
+        t(on ? 'rm_title' : 'rt_view_title', { space: k.spaceName(space) }))),
+        h('p', {}, sp ? t(on ? 'rm_intro' : 'rt_intro') : t('ex_loading'))));
       if (!sp) { void load(space); return h('section', { class: 'overview reminders' }, head); }
+      // Module off: the routines alone, without tiles nor lists.
+      if (!on) return h('section', { class: 'overview reminders rt-only has-open' }, head, h('div', { class: 'scroll' }, h('div', { class: 'rm-lay' }, main(space, sp, 'routines'))));
       const s = sel.get(space) ?? 'today';
       return h('section', { class: `overview reminders${phoneMain ? ' has-open' : ''}` }, head,
         h('div', { class: 'scroll' }, h('div', { class: 'rm-lay' }, side(space, sp, s), main(space, sp, s))));

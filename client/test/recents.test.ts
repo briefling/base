@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { nowTree, rowClass, recentsTree, recentsFlat, recentsTags, recentsUnread, tagHue, TAG_HUES, tagTerms, toggleTag, type RecentsOpts, type RecentRow } from '../src/recents.ts';
+import { concernsMe, nowTree, parseFilter, rowClass, recentsTree, recentsFlat, recentsTags, recentsUnread, tagHue, TAG_HUES, tagTerms, toggleTag, type RecentsOpts, type RecentRow } from '../src/recents.ts';
 import type { PublicThread } from '../../protocol/frames.ts';
 
 const T = 1_790_000_000_000;
@@ -191,4 +191,42 @@ test('rowClass: grey title once read, except Your turn and in progress; archived
   assert.equal(rowClass(r({}, 0, true), { ...look, mark: 'run' }), 'rc-row d0 ctx rc-run');
   assert.equal(rowClass(r({ tags: { list: ['ui'], by: { kind: 'agent', id: 'x' }, at: 1 } }), { unread: true, mark: 'you', mine: true, sel: true }), 'rc-row d1 tagged unread you mine sel');
   assert.equal(rowClass(r({ tags: { list: ['ui'], by: { kind: 'agent', id: 'x' }, at: 1 } }, 0), look), 'rc-row d0', 'a rail row never gets « tagged »');
+});
+
+// Filters harmonised: « For me » in Recents, the Bar's Topics and Now; Now takes every filter.
+test('concernsMe: my turn, my topic, I wrote in it or was mentioned; not an agent\'s topic nor someone else\'s', () => {
+  const me = { id: 'u1', turn: (f: PublicThread) => f.id === 'turn' };
+  assert.equal(concernsMe(th('turn', 0), me), true);
+  assert.equal(concernsMe(topic('t', 0, { author: 'u1' }), me), true);
+  assert.equal(concernsMe(topic('t', 0, { author: 'u1', authorAgent: true }), me), false, 'authorAgent: the id is an agent\'s');
+  assert.equal(concernsMe(th('a', 0, { people: ['u2', 'u1'] }), me), true);
+  assert.equal(concernsMe(th('a', 0, { mentioned: ['u1'] }), me), true);
+  assert.equal(concernsMe(th('a', 0, { people: ['u2'], mentioned: ['u3'], author: 'u2' }), me), false);
+  assert.equal(concernsMe(th('a', 0, { people: ['u1'] }), { id: null, turn: () => false }), false, 'signed out: nothing');
+});
+
+test('« For me » filters the tree like the others, its ancestors as context', () => {
+  const rows = recentsTree(world(), 's', { ...ALL, filter: 'mine', mine: f => f.id === 'settings' || f.id === 'fresh' });
+  assert.deepEqual(shape(rows), ['refacto?', '  ex?', '    settings', 'fresh']);
+  assert.deepEqual(recentsTree(world(), 's', { ...ALL, filter: 'mine' }), [], 'no predicate: nothing passes');
+});
+
+test('parseFilter: a stored filter, anything else the default', () => {
+  assert.equal(parseFilter('mine', 'all'), 'mine');
+  assert.equal(parseFilter('bogus', 'active'), 'active');
+  assert.equal(parseFilter(null, 'all'), 'all');
+});
+
+test('now: « All » brings the past, my branches still first; « Unread » and « For me » filter, my turns always stay', () => {
+  const mine = mineOf(['ask']);
+  assert.deepEqual(shape(nowTree(nowWorld(), { ...NOW, filter: 'all' }, mine)),
+    ['plan', '  doc', '  ask', 'quiet', 'chat', '  build', 'theirs', 'loose'], 'quiet topic and done doc show; my branch first');
+  assert.deepEqual(shape(nowTree(nowWorld(), { ...NOW, filter: 'unread', unread: f => f.id === 'quiet' }, mine)), ['plan?', '  ask', 'quiet']);
+  assert.deepEqual(shape(nowTree(nowWorld(), { ...NOW, filter: 'mine', mine: f => f.id === 'build' }, mine)), ['plan?', '  ask', 'chat?', '  build']);
+  assert.deepEqual(shape(nowTree(nowWorld(), { ...NOW, filter: 'all', q: 'build' }, mine)), ['chat?', '  build'], 'typed words narrow my turns too');
+});
+
+test('now: « All » in a muted space still brings only my turns (mwg5kolrd49f446b33ad)', () => {
+  const rows = nowTree(nowWorld(), { ...NOW, filter: 'all' }, mineOf(['ask']), new Set(['b']));
+  assert.deepEqual(rows.filter(r => r.f.space === 'b').map(r => `${r.f.id}${r.ctx ? '?' : ''}`), ['plan?', 'ask']);
 });

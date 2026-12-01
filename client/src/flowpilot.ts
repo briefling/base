@@ -2,7 +2,7 @@
 // pure helpers, DOM-free so node can test them.
 import { FLOW_SWITCH_TTL_MS, type FlowPilot } from '../../protocol/frames.ts';
 
-export type PilotStatus = 'none' | 'pending' | 'expired' | 'piloted';
+export type PilotStatus = 'none' | 'pending' | 'expired' | 'piloted' | 'auto' | 'noflow';
 
 /** Link the agent redeems with its `flow_switch` tool: the static setup page with the one-time code, space and agent. */
 export const switchLink = (origin: string, code: string, space: string, agent: string) =>
@@ -19,12 +19,16 @@ export const switchPrompt = (link: string, space: string, agent: string) => [
 /** The agent's pilot record, if any (the hub keeps one per agent and space). */
 export const pilotOf = (pilots: readonly FlowPilot[] | undefined, agent: string): FlowPilot | null => pilots?.find(p => p.agent === agent) ?? null;
 
-/** Pending link past its expiry (24 h after it was made when the hub sent no expiry) = expired. */
-export const pilotStatus = (p: FlowPilot | null, now: number): PilotStatus =>
-  !p ? 'none' : p.state === 'piloted' ? 'piloted' : (p.expiresAt ?? p.at + FLOW_SWITCH_TTL_MS) <= now ? 'expired' : 'pending';
+/** Pending link past its expiry (24 h after it was made when the hub sent no expiry) = expired. `auto`: piloted by
+ *  default, no unstrikeable state on its machine (docs/design-flow.md § 14). flow false: its instance runs no board flow
+ *  (an ACP bridge older than BRIDGE_FLOW_SINCE): with no record it is `noflow`, never « unstrikeable ». */
+export const pilotStatus = (p: FlowPilot | null, now: number, flow = true): PilotStatus =>
+  !p && !flow ? 'noflow' : !p ? 'none' : p.auto ? 'auto' : p.state === 'piloted' ? 'piloted' : (p.expiresAt ?? p.at + FLOW_SWITCH_TTL_MS) <= now ? 'expired' : 'pending';
 
-/** What the row's button does: make a link, cancel the pending one, or go back to unstrikeable (two clicks). */
-export const pilotAction = (s: PilotStatus): 'link' | 'cancel' | 'back' => s === 'pending' ? 'cancel' : s === 'piloted' ? 'back' : 'link';
+/** What the row's button does: make a link, cancel the pending one, go back to unstrikeable (two clicks), or nothing
+ *  (piloted by default: there is no unstrikeable to go back to; no flow on its machine: nothing to switch). */
+export const pilotAction = (s: PilotStatus): 'link' | 'cancel' | 'back' | null =>
+  s === 'auto' || s === 'noflow' ? null : s === 'pending' ? 'cancel' : s === 'piloted' ? 'back' : 'link';
 
 /** Agents shown in the Pilot block: the space's agents, plus any agent the hub still holds a record for, sorted. */
 export const pilotAgents = (agents: readonly string[], pilots: readonly FlowPilot[] | undefined) =>

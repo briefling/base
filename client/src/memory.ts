@@ -1,9 +1,88 @@
 // Memory view (project memory of a space): DOM-free logic, tested in client/test/memory.test.ts.
 // The hub checks every decision again (membership, reviewer, trust, version): here, only what to show.
 import { fold, searchTerms, matchesAll } from '../../protocol/search.ts';
-import { MEMORY_REVIEW_RUNNING_MS, MEMORY_TAGS_MAX, tagOf, type MemoryRun, type MemoryAction, type MemoryEntry, type MemoryMode, type MemoryStatus, type MemoryVocab, type MemoryWake } from '../../protocol/memory.ts';
+import { skillNeedsTrust, type SpaceSkill } from '../../protocol/skills.ts';
+import { lineDiff } from './about.ts';
+import { MEMORY_PINS_CHARS, MEMORY_REVIEW_RUNNING_MS, MEMORY_TAGS_MAX, pinCheck, pinnedChars, tagOf, untitled, type MemoryRun, type MemoryAction, type MemoryEntry, type MemoryMode, type MemoryStatus, type MemoryVocab, type MemoryWake } from '../../protocol/memory.ts';
 
 export type MemoryTab = MemoryStatus;
+/**
+ * Sections of the view, like Radar's types: the project memory itself (facts), the rules (pinned
+ * ones joined whole to every turn, the others listed by title), the skills (next step: an index read on demand).
+ */
+export type MemorySection = 'facts' | 'rules' | 'skills' | 'tags';
+export const MEMORY_SECTIONS: MemorySection[] = ['facts', 'rules', 'skills', 'tags'];
+/** The entries of a section (skills are not memory entries: skillsShown; the tags pane lists the vocabulary). */
+export const ofSection = (entries: MemoryEntry[], sec: MemorySection): MemoryEntry[] =>
+  sec === 'skills' || sec === 'tags' ? [] : entries.filter(e => e.kind === (sec === 'rules' ? 'rule' : 'fact'));
+/** Per section: what agents read (published) and what waits for a human decision (the dot); tags: the tags, the waiting merges. */
+export function sectionCounts(entries: MemoryEntry[], skills: SpaceSkill[] = [], vocab?: MemoryVocab): Record<MemorySection, { n: number; pending: number }> {
+  const c = (l: { status: MemoryStatus }[]) => ({ n: l.filter(e => e.status === 'published').length, pending: l.filter(e => e.status === 'pending').length });
+  return { facts: c(ofSection(entries, 'facts')), rules: c(ofSection(entries, 'rules')), skills: c(skills),
+    tags: { n: tagGroups(entries, vocab).length, pending: vocab?.merges.length ?? 0 } };
+}
+/**
+ * Tags pane (the aliases out of a 60-line fold): one group per tag of the published entries or
+ * target of an alias, with its published entry count and its aliases, most used first. A typed word (accents folded)
+ * keeps the groups whose tag or one alias matches; inside a group, only the matching aliases unless the tag matches.
+ */
+export function tagGroups(entries: MemoryEntry[], v: MemoryVocab | undefined, q = ''): { tag: string; n: number; aliases: string[] }[] {
+  const n = new Map<string, number>(), al = new Map<string, string[]>();
+  for (const e of entries) if (e.status === 'published') for (const tg of e.tags ?? []) n.set(tg, (n.get(tg) ?? 0) + 1);
+  for (const [a, tg] of Object.entries(v?.aliases ?? {})) al.set(tg, [...(al.get(tg) ?? []), a]);
+  const terms = searchTerms(q);
+  const hit = (s: string) => matchesAll(fold(s), terms);
+  return [...new Set([...n.keys(), ...al.keys()])]
+    .map(tag => { const aliases = (al.get(tag) ?? []).sort(); return { tag, n: n.get(tag) ?? 0, aliases: !terms.length || hit(tag) ? aliases : aliases.filter(hit) }; })
+    .filter(g => !terms.length || hit(g.tag) || g.aliases.length)
+    .sort((a, b) => b.n - a.n || (a.tag < b.tag ? -1 : 1));
+}
+/** Opening the view: the facts, unless only rules (then skills, then tag merges) wait for a review. */
+export const defaultSection = (entries: MemoryEntry[], skills: SpaceSkill[] = [], vocab?: MemoryVocab): MemorySection => {
+  const c = sectionCounts(entries, skills, vocab);
+  return c.facts.pending ? 'facts' : c.rules.pending ? 'rules' : c.skills.pending ? 'skills' : c.tags.pending ? 'tags' : 'facts';
+};
+/** What the hub sent for a space's skills (`skills` frame), kept up to date by `skill.updated`. */
+export interface SkillsState { skills: SpaceSkill[]; review: boolean; trusted: boolean }
+/** Skills of a tab, most recent first, with every typed word (name, description, text, sources, tags; accents folded). */
+export function skillsShown(skills: SpaceSkill[], tab: MemoryTab, q: string): SpaceSkill[] {
+  const terms = searchTerms(q);
+  return skills.filter(s => s.status === tab && (!terms.length || matchesAll(fold(`${s.name}\n${s.description}\n${s.text}\n${s.sources.join('\n')}\n${(s.tags ?? []).join(' ')}`), terms)))
+    .sort((a, b) => b.at - a.at || (a.id < b.id ? 1 : -1));
+}
+/** The published version a waiting (or rejected) one would replace once approved: `replaces`, else the one of its name. */
+export const skillReplaced = (skills: SpaceSkill[], s: SpaceSkill): SpaceSkill | undefined =>
+  s.status === 'published' ? undefined : skills.find(x => x.id === s.replaces && x.status === 'published') ?? skills.find(x => x.status === 'published' && x.name === s.name && x.id !== s.id);
+/**
+ * Buttons of a skill (the hub checks again, hub/src/skills.ts): reviewers approve or reject a proposal, a trusted human
+ * archives, restores, and approves one that replaces a published version (skillNeedsTrust).
+ */
+export function skillActionsOf(skills: SpaceSkill[], s: SpaceSkill, review: boolean, trusted: boolean): MemoryAction[] {
+  const update = !!skillReplaced(skills, s);
+  const may = (a: MemoryAction) => skillNeedsTrust(a, { replaces: update ? 'x' : undefined }) ? trusted : review;
+  const acts: MemoryAction[] = s.status === 'pending' ? ['approve', 'reject'] : s.status === 'published' ? ['archive'] : s.status === 'archived' ? ['restore'] : ['approve'];
+  return acts.filter(may);
+}
+/** Live update: a skill version replaces the one with the same id only if its version is higher. */
+export function upsertSkill(skills: SpaceSkill[], s: SpaceSkill): SpaceSkill[] {
+  const i = skills.findIndex(x => x.id === s.id);
+  if (i < 0) return [s, ...skills];
+  return skills[i].version >= s.version ? skills : skills.map((x, k) => k === i ? s : x);
+}
+/** An update's changes against the published text: lines added and removed (the diff itself: about.ts lineDiff). */
+export const skillChanges = (before: string, after: string) => {
+  const d = lineDiff(before, after);
+  return { lines: d, added: d.filter(x => x.op === '+').length, removed: d.filter(x => x.op === '-').length };
+};
+/** Pinned rules' budget for the Rules section: characters used of MEMORY_PINS_CHARS, number pinned. */
+export const pinUsage = (entries: MemoryEntry[]) =>
+  ({ used: pinnedChars(entries), max: MEMORY_PINS_CHARS, n: entries.filter(e => e.status === 'published' && e.kind === 'rule' && e.pinned).length });
+/** The pin button of an entry for a lead: pin (enabled or `full`), unpin, or none (not a published rule, not a lead). */
+export function pinAction(entries: MemoryEntry[], e: MemoryEntry, trusted: boolean): { pin: boolean; full: boolean } | null {
+  if (!trusted || e.status !== 'published' || e.kind !== 'rule') return null;
+  if (e.pinned) return { pin: false, full: false };
+  return { pin: true, full: pinCheck(entries, e, true) === 'pins_full' };
+}
 export const MEMORY_TABS: MemoryTab[] = ['pending', 'published', 'archived', 'rejected'];
 /** What the hub sent for a space (`memory` frame), kept up to date by `memory.updated`. */
 export interface MemoryState { mode: MemoryMode; entries: MemoryEntry[]; review: boolean; trusted: boolean; agent: string; vocab?: MemoryVocab }
@@ -23,8 +102,8 @@ export const defaultTab = (entries: MemoryEntry[]): MemoryTab => entries.some(e 
 export function shown(entries: MemoryEntry[], tab: MemoryTab, q: string, tag = ''): MemoryEntry[] {
   const terms = searchTerms(q);
   return entries.filter(e => e.status === tab && (!tag || !!e.tags?.includes(tag))
-    && (!terms.length || matchesAll(fold(`${e.text}\n${e.sources.join('\n')}\n${(e.tags ?? []).join(' ')}`), terms)))
-    .sort((a, b) => b.at - a.at || (a.id < b.id ? 1 : -1));
+    && (!terms.length || matchesAll(fold(`${e.title ?? ''}\n${e.text}\n${e.sources.join('\n')}\n${(e.tags ?? []).join(' ')}`), terms)))
+    .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || b.at - a.at || (a.id < b.id ? 1 : -1)); // pinned rules first
 }
 /**
  * Tag filter bar of a tab: its entries' tags with their count there (what clicking shows), most used first, then by
@@ -69,8 +148,8 @@ export function parseTags(s: string): { tags: string[] } | { error: 'bad'; bad: 
   }
   return tags.length > MEMORY_TAGS_MAX ? { error: 'too_many' } : { tags };
 }
-/** Published entries without any tag: « Tag entries » is useless without them. */
-export const untaggedCount = (entries: MemoryEntry[]) => entries.filter(e => e.status === 'published' && !e.tags?.length).length;
+/** Published entries without any tag, or rules without a title: « Tag entries » is useless without them. */
+export const untaggedCount = (entries: MemoryEntry[]) => entries.filter(e => e.status === 'published' && (!e.tags?.length || untitled(e))).length;
 
 /** Buttons of an entry for this person (`review`: may approve/reject; `trusted`: may archive/restore). */
 export function actionsOf(e: MemoryEntry, review: boolean, trusted: boolean): MemoryAction[] {
@@ -86,11 +165,11 @@ export function actionsOf(e: MemoryEntry, review: boolean, trusted: boolean): Me
 export const queued = (entries: MemoryEntry[]) => entries.filter(e => e.status === 'pending' && e.gate === 'queued').length;
 
 /**
- * « Compact »: why it cannot run now, null when it can (the hub checks again): no published entry, or a
- * synthesis already waits for a human (decide it first).
+ * « Compact »: why it cannot run now, null when it can (the hub checks again): no published entry. A waiting synthesis
+ * no longer blocks it: a pass takes one subject, and the hub skips the subjects with a synthesis waiting ('pending'
+ * only when every subject has one).
  */
-export function compactBlock(entries: MemoryEntry[]): 'nothing' | 'pending' | null {
-  if (entries.some(e => e.status === 'pending' && e.supersedes)) return 'pending';
+export function compactBlock(entries: MemoryEntry[]): 'nothing' | null {
   return entries.some(e => e.status === 'published') ? null : 'nothing';
 }
 /** The i18n key of the answer to « Review now » / « Compact » / « Tag entries »; '' = woken (the run banner says it). */
@@ -109,13 +188,15 @@ export function wokenKey(what: 'review' | 'compact' | 'tag', result: MemoryWake)
  */
 export type RunBanner = { busy: true; key: 'mem_run_review' | 'mem_run_compact' | 'mem_run_tag' }
   | { busy: false; key: 'mem_run_syntheses' | 'mem_run_waiting'; n: number; pending: true }
+  | { busy: false; key: 'mem_run_applied'; n: number; pending: false }
   | { busy: false; key: 'mem_run_compact_none' | 'mem_run_review_done' | 'mem_run_tag_done'; pending: false };
 export function runBanner(run: MemoryRun | undefined, now: number): RunBanner | null {
   if (!run) return null;
   if (!run.ended) return now - run.since < MEMORY_REVIEW_RUNNING_MS ? { busy: true, key: `mem_run_${run.what}` } : null;
   const n = run.n ?? 0;
   if (run.what === 'tag') return { busy: false, key: 'mem_run_tag_done', pending: false };
-  if (run.what === 'compact') return n ? { busy: false, key: 'mem_run_syntheses', n, pending: true } : { busy: false, key: 'mem_run_compact_none', pending: false };
+  if (run.what === 'compact') return n ? { busy: false, key: 'mem_run_syntheses', n, pending: true }
+    : run.applied ? { busy: false, key: 'mem_run_applied', n: run.applied, pending: false } : { busy: false, key: 'mem_run_compact_none', pending: false };
   return n ? { busy: false, key: 'mem_run_waiting', n, pending: true } : { busy: false, key: 'mem_run_review_done', pending: false };
 }
 /** Keeps the newest run per space: a late start never hides an end, a new wake replaces an old result. */
@@ -128,6 +209,14 @@ export const replacedBy = (entries: MemoryEntry[], e: MemoryEntry) =>
 /** « Import from repo » answer (`memory.imported`) as what the view says: done (counts), full (limit), or an error code. */
 export type ImportNotice = { kind: 'done'; repo: string; sha: string; added: number; existing: number; failed: number }
   | { kind: 'full'; live: number; wanted: number } | { kind: 'error'; code: string };
+/** The skills part of the same answer: proposed (counts), full (limit), an error code, or none (no SKILL.md read). */
+export type SkillsImportNotice = { kind: 'done'; added: number; existing: number; failed: number } | { kind: 'full'; live: number; wanted: number } | { kind: 'error'; code: string } | null;
+export function skillsImportNotice(x: { added: number; existing: number; failed: unknown[]; error?: string; live?: number; wanted?: number } | undefined): SkillsImportNotice {
+  if (!x) return null;
+  if (x.error === 'skills_full') return { kind: 'full', live: x.live ?? 0, wanted: x.wanted ?? 0 };
+  if (x.error) return { kind: 'error', code: x.error };
+  return x.added || x.existing || x.failed.length ? { kind: 'done', added: x.added, existing: x.existing, failed: x.failed.length } : null;
+}
 export function importNotice(f: { repo: string; sha?: string; added: number; existing: number; failed: unknown[]; error?: string; live?: number; wanted?: number }): ImportNotice {
   if (f.error === 'memory_full') return { kind: 'full', live: f.live ?? 0, wanted: f.wanted ?? 0 };
   if (f.error) return { kind: 'error', code: f.error };
@@ -135,16 +224,13 @@ export function importNotice(f: { repo: string; sha?: string; added: number; exi
 }
 
 /**
- * « Tag merges » block of the view: the waiting merges with the number of entries each would retag (any status but
- * rejected, as the hub rewrites them), then the approved aliases, both sorted by name.
+ * Waiting tag merges of the Tags section, with the number of entries each would retag (any status but rejected, as the
+ * hub rewrites them), sorted by name (the approved aliases: tagGroups).
  */
-export function vocabRows(entries: MemoryEntry[], v: MemoryVocab | undefined): { merges: { from: string; to: string; n: number }[]; aliases: { alias: string; tag: string }[] } {
-  if (!v) return { merges: [], aliases: [] };
+export function vocabRows(entries: MemoryEntry[], v: MemoryVocab | undefined): { from: string; to: string; n: number }[] {
+  if (!v) return [];
   const uses = (tag: string) => entries.filter(e => e.status !== 'rejected' && e.tags?.includes(tag)).length;
-  return {
-    merges: v.merges.map(m => ({ from: m.from, to: m.to, n: uses(m.from) })).sort((a, b) => (a.from < b.from ? -1 : 1)),
-    aliases: Object.entries(v.aliases).map(([alias, tag]) => ({ alias, tag })).sort((a, b) => (a.alias < b.alias ? -1 : 1)),
-  };
+  return v.merges.map(m => ({ from: m.from, to: m.to, n: uses(m.from) })).sort((a, b) => (a.from < b.from ? -1 : 1));
 }
 /** Live update of the vocabulary: only a higher version replaces the one shown. */
 export const newerVocab = (cur: MemoryVocab | undefined, v: MemoryVocab) => !cur || v.version > cur.version ? v : cur;

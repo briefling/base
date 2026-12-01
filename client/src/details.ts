@@ -35,7 +35,7 @@ export function codeBlocks(d: ThreadDetails, pills: readonly CiPill[] | undefine
 
 export type Tone = 'calm' | 'run' | 'wait' | 'you' | 'done' | 'red';
 /** A timeline line: translated by the caller (`key` + `vars`); `who` = a person id the caller turns into a name. */
-export interface TimelineRow { at: number; tone: Tone; key: Key; vars: Record<string, string>; who?: string; end?: number }
+export interface TimelineRow { at: number; tone: Tone; key: Key; vars: Record<string, string>; who?: string; by?: string; end?: number }
 
 const short = (repo: string) => repo.split('/')[1] ?? repo;
 const ref = (repo: string, sha: string) => `${short(repo)}@${sha.slice(0, 7)}`;
@@ -50,23 +50,35 @@ export function timelineRows(d: ThreadDetails): TimelineRow[] {
   if (d.opened) rows.push(d.opened.from ? { at: d.opened.at, tone: 'calm', key: 'det_opened_from', vars: { title: d.opened.from.title } }
     : { at: d.opened.at, tone: 'calm', key: 'det_opened', vars: {} });
   const open = new Map<string, TimelineRow>(); // agent -> its turn line still without an end
+  const takes = new Map<string, TimelineRow>(); // `${action}|${agent}` -> its take line still without a release
   for (const e of d.events.slice().sort((a, b) => a.at - b.at)) {
     switch (e.kind) {
       case 'turn': {
         if (e.phase === 'start') { const r: TimelineRow = { at: e.at, tone: 'run', key: 'det_turn_running', vars: {}, who: e.agent }; open.set(e.agent, r); rows.push(r); break; }
         const r = open.get(e.agent);
         open.delete(e.agent);
-        if (r) Object.assign(r, { tone: 'calm', key: e.stopped ? 'det_turn_stopped' : 'det_turn', end: e.at });
-        else rows.push({ at: e.at, tone: 'calm', key: e.stopped ? 'det_turn_end_stopped' : 'det_turn_end', vars: {}, who: e.agent }); // start before the feature
+        if (r) Object.assign(r, { tone: 'calm', key: e.lost ? 'det_turn_lost' : e.stopped ? 'det_turn_stopped' : 'det_turn', end: e.at });
+        else rows.push({ at: e.at, tone: 'calm', key: e.lost ? 'det_turn_end_lost' : e.stopped ? 'det_turn_end_stopped' : 'det_turn_end', vars: {}, who: e.agent }); // start before the feature
         break;
       }
       case 'outcome':
         rows.push(e.outcome === 'waiting' ? { at: e.at, tone: 'you', key: 'det_waiting', vars: { action: e.action ?? '' }, who: e.agent }
           : { at: e.at, tone: 'done', key: 'det_done', vars: {}, who: e.agent });
         break;
-      case 'resource':
+      case 'resource': {
+        // A take that names its agent is one line « Marcel took X · go Nadia », closed by its release (end + length)
+        const k = `${e.resource}|${e.agent ?? ''}`;
+        if (e.op === 'acquired' && e.agent) {
+          const r: TimelineRow = { at: e.at, tone: 'run', key: e.go ? 'det_res_took_go' : e.by ? 'det_res_took_for' : 'det_res_took', vars: { resource: e.resource }, who: e.agent, ...(e.by ? { by: e.by } : {}) };
+          takes.set(k, r); rows.push(r); break;
+        }
+        // a release without an agent (Done, archiving) frees every agent's take of it in this thread
+        const ended = e.op !== 'released' ? [] : [...takes.keys()].filter(x => e.agent ? x === k : x.startsWith(`${e.resource}|`));
+        for (const x of ended) { Object.assign(takes.get(x)!, { tone: 'calm', end: e.at }); takes.delete(x); }
+        if (ended.length) break;
         rows.push({ at: e.at, tone: e.op === 'queued' ? 'wait' : 'calm', key: e.op === 'acquired' ? 'det_res_acquired' : e.op === 'queued' ? 'det_res_queued' : 'det_res_released', vars: { resource: e.resource } });
         break;
+      }
       case 'push':
         rows.push({ at: e.at, tone: 'calm', key: e.branch ? 'det_push_branch' : 'det_push', vars: { ref: ref(e.repo, e.sha), branch: e.branch ?? '' }, who: e.agent });
         break;

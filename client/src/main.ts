@@ -5,33 +5,41 @@ import { keepFrame, shownFrame, BROWSER_STALE_MS, BROWSER_STILL_MS } from '../..
 import type { BrowserFrame } from '../../protocol/browser.ts';
 import { ciWorst, ciTip, ciTone, ciRef, ciRunning, commitUrl, ciLineParts, ciLineTail, checkUrl } from './ci.ts';
 import { renderMarkdown } from './markdown.ts';
-import type { HubFrame, Message, PublicThread, ThreadState, Person, ThreadSummary, GhSnapshot, FileRef, Pin, Mute, Reaction, AgentLock, ResourceLock, Parallel, SpaceInfo, SearchHit, Driver, RepoLabel, SeenMark, CiReport } from '../../protocol/frames.ts';
+import { voiceEcho } from './voiceecho.ts';
+import type { HubFrame, Message, PublicThread, ThreadState, Person, ThreadSummary, GhSnapshot, FileRef, Pin, Mute, Reaction, AgentLock, ActionLock, Parallel, SpaceInfo, SearchHit, Driver, RepoLabel, SeenMark, CiReport } from '../../protocol/frames.ts';
 import { settingsModule, type AdminData, type SettingsModule } from './settingsview.ts';
-import { canEditLabels, fixedLabel, pickable, sameLabel } from './labels.ts';
+import { canEditLabels, fixedLabel, movable, pickable, sameLabel } from './labels.ts';
 import { canMerge, mergeStale, mergeView, type MergeEntry } from './merge.ts';
 import { codeBlocks, duration, timelineRows, type Prs, type TimelineRow } from './details.ts';
 import type { ThreadDetails } from '../../protocol/frames.ts';
 import type { SearchPeriod } from '../../protocol/search.ts';
 import { jumpTarget } from './search.ts';
-import { msgRoute, splitMsg, linkUrl } from './link.ts';
+import type { GoSel } from './goto.ts';
+import { msgRoute, splitMsg, linkUrl, internalRoute } from './link.ts';
 import { REACTIONS, PROTOCOL, DEFAULT_PARALLEL } from '../../protocol/frames.ts';
 import { shrinkAvatar } from './avatar.ts';
-import { upsertVersioned, lockKey, resourceKey, normalizeLock, posIn, parkedOn, heldWithQueue, keepsPlace, placeOf, waitOrder } from './locks.ts';
+import { spaceGlyph, withSpaceIcon, type IconKit } from './spaceiconview.ts';
+import { upsertVersioned, lockKey, actionKey, posIn, parkedOn, heldWithQueue, keepsPlace, placeOf, waitOrder } from './locks.ts';
 import { alertKind, becameYours, lastAnswer, tabTitle } from './notify.ts';
 import { isMyTurn, yourTurnFor } from '../../protocol/notify.ts';
-import { NOTIF_CACHE, NOTIF_CHANNEL, NOTIF_KEY, b64urlToBytes, notifMsg, pendingTarget, pushApp, pushPlan, sameKey, setBadge, showAskBanner, type BadgeNav } from './push.ts';
-import { spaceGroups } from './spacegroups.ts';
+import { SW_REV, pushInfo, trace } from './notiftrace.ts';
+import { notifTraceView } from './notiftraceview.ts';
+import { NOTIF_CACHE, NOTIF_CHANNEL, NOTIF_KEY, NOTIF_TTL, b64urlToBytes, notifMsg, pendingTarget, pushApp, pushPlan, sameKey, setBadge, showAskBanner, VISIBLE_PING_MS, MISSED_RECENT_MS, NOTIF_SHOWN_PREFIX, missedTap, openConvOf, askLaterActive, bellCut, type BadgeNav, type ShownNotif } from './push.ts';
+import { notifMenuModule, alertsSwitch, type AlertsState, type NotifMenuModule } from './notifmenu.ts';
+import { accountModule } from './accountview.ts';
+import { myGroupsModule, type MyGroupsModule } from './mygroupsview.ts';
 import { applyMute, mutedSet, mutesOf, type Mutes } from './mute.ts';
 import { noteTyping, TYPING_TTL_MS, type Typing } from './typing.ts';
 import { turnOf, myTurn, turnLabel, summaryTone, summaryWaits } from './turnof.ts';
-import { askDone, type AskPick } from './ask.ts';
-import { busyCounts, workingAgents, statusKey, pruneStatus, progressOf } from './busy.ts';
-import { hasBoard, boardGroups, listGroups, boardModeKey, parseBoardMode, itemLabels, labelInk, boardWorking, type BoardMode } from './board.ts';
+import { askDone, answerWhen, type AskPick } from './ask.ts';
+import { busyCounts, turnOn, workingAgents, offAgents, statusKey, pruneStatus, progressOf } from './busy.ts';
+import { hasBoard, boardGroups, listGroups, boardModeKey, parseBoardMode, itemLabels, labelInk, boardWorking, itemRef, gitlabReadDue, type BoardMode } from './board.ts';
 import { topicName, isGeneral, loungeTopics, generalOf, generalStub, subtopicLink, topicOrigin, topicCardWhen, subtopicOpens, type SubtopicOrigin } from './lounge.ts';
 import { DELETED_TITLE, generalId, isGeneralId } from '../../protocol/frames.ts';
 import { deletable } from '../../protocol/edit.ts';
-import { dotOf, localState, stuckAgents, stuckKey, presLine, roster, withAgents, type Dot, type LastSeen, type Presence, type PresenceState } from '../../protocol/presence.ts';
-import { familyIds, rowMark, spawnedCounts, topicFamily } from './spawned.ts';
+import { capsOf, dotOf, localState, stuckAgents, stuckKey, presLine, roster, withAgents, type Dot, type LastSeen, type Presence, type PresenceState } from '../../protocol/presence.ts';
+import { NEEDS, lacking } from '../../protocol/agentcaps.ts';
+import { familyIds, finishedMark, rowMark, spawnedCounts, topicFamily } from './spawned.ts';
 import { ownWrites } from './own.ts';
 import { syncMarks, mergeMarks, markRead } from './seen.ts';
 import { convOrder } from './order.ts';
@@ -45,18 +53,33 @@ import { buildFeed, feedGrouped, namesPlus, pluginRunInfo, pluginRuns } from './
 import { unreadMark, type UnreadMark } from './unread.ts';
 import { unreadFab, fabDir, type FabTopic } from './unreadfab.ts';
 import { GAP_LOUNGE, GAP_THREAD, groupPrev, groupsUnder } from './grouping.ts';
+import { imageRuns } from './imagestrip.ts';
 import { dueExchanges } from './exchanges.ts';
 import { toSort } from './radar.ts';
 import { moduleOn, type Module } from '../../protocol/modules.ts';
-import { isModuleView, type ClientModule, type ModuleView, type UiKit } from './modules.ts';
+import { isModuleView, type ClientModule, type ConvPaneModule, type ModuleView, type UiKit } from './modules.ts';
 import { remindersModule } from './remindersview.ts';
+import { documentsModule } from './documentsview.ts';
 import { nextStepsView } from './nextstepsview.ts';
 import { leadsModule } from './leadsview.ts';
+import { replyModule } from './replyview.ts';
+import { firstStepsModule, type FirstStepsModule } from './firststepsview.ts';
+import { fsRestartSpace } from './firststeps.ts';
+import { helloEl, welcomeLineEl } from './welcomeview.ts';
+import { callAgentsEl } from './callagentview.ts';
+import { gitlabModule } from './gitlabview.ts';
+import { ghprojectModule } from './ghprojectview.ts';
+import { exportModule } from './exportview.ts';
 import { memoryModule, type MemoryModule } from './memoryview.ts';
 import { workflowEditor, type WorkflowEditor } from './workflowview.ts';
 import { metricsModule, type MetricsModule } from './metricsview.ts';
 import { lineageModule, type LineageModule } from './lineageview.ts';
 import { recentsModule, type RecentsModule } from './recentsview.ts';
+import { personCardModule, type PersonCardModule } from './personcardview.ts';
+import { agentCardsModule, type AgentCardsModule } from './agentcardsview.ts';
+import { assignModule, type AssignModule } from './assign.ts';
+import { concernsMe } from './recents.ts';
+import { BAR_VIEWS, barViewKey, barViewOf, type BarView } from './barview.ts';
 import { exchangesModule, type ExchangesModule } from './exchangesview.ts';
 import { radarModule, type RadarModule } from './radarview.ts';
 import { cardsModule, type Cards } from './cards.ts';
@@ -64,23 +87,27 @@ import { appletsModule, type Applets } from './appletsview.ts';
 import { installSummaryFold } from './sumfold.ts';
 import { installRoute, phoneOs, pinHead } from './pinapp.ts';
 import { previewModule } from './previewview.ts';
+import { voiceModeModule } from './voicemodeview.ts';
 import { viewerModule } from './viewerview.ts';
 import { attachmentsModule, composerModule } from './composerview.ts';
 import { loginModule } from './loginview.ts';
 import { paletteModule } from './paletteview.ts';
 import { shortcutsModule } from './shortcutsview.ts';
-import { feedOf, foldRuns, techRow } from './tech.ts';
+import { feedClock, feedOf, feedRows, foldRuns, techRow } from './tech.ts';
 import { steadyActivity } from './activity.ts';
 import { viewOn, VIEW_MODULE, SP_TABS, isSpTab } from './spaces.ts';
 import { parseRoute as parseRouteOf, routeOf, type View } from './route.ts';
 import { t, tn, ordinal, quote, lang, setLang, hasKey, type Key } from './i18n.ts';
 import { on, cur, patch, type Change } from './patch.ts';
 import { insertedKind, litKind, capBursts, vtDir, play, reduced, type Kind, type Screen } from './motion.ts';
+import { segMotion } from './segmotion.ts';
 import { fmtDur, peaksOf, playedBars, FLAT_PEAKS } from './audio.ts';
 import { atBottom, convPlan, keyboardUp, newAbove, NEAR, pagePanned, viewportStuck, WAKE_MS } from './scroll.ts';
 import { onHistory, nextOlder, claimOlder, hasOlder, olderFailed, type Older } from './older.ts';
 import { newTopWatch, watchTop, pinScroll } from './topsentinel.ts';
 import { isNewBuild } from './version.ts';
+import { newsModule } from './newsview.ts';
+import type { AppInfo, NewsRelease } from './news.ts';
 import { costLabel, costTitle, usdLabel, splitRows, reasoningShare, type SplitRow } from './cost.ts';
 import { capGauge, chipOf, durationLabel, flowStatus, spent } from './flowstate.ts';
 import type { CostBucket, FlowAgentState, FlowTaskRow, Usage } from '../../protocol/frames.ts';
@@ -97,11 +124,15 @@ import { refresh, revoke, type Idp, type Tokens } from './login.ts';
 import { saveTokens as storeTokens, readTokens as loadTokens, clearTokens } from './tokens.ts';
 import { takeLocalToken, localToken, forgetLocalToken } from './localauth.ts';
 import { machineModule } from './machineview.ts';
+import { pilotsModule } from './pilotsview.ts';
+import { platformModule } from './platformview.ts';
+import { myAgentsModule } from './myagentsview.ts';
 import { serverUpdateModule } from './serverupdate.ts';
 import { oidcClient, type OidcCfg } from './oidc.ts';
 import { noteUndelivered, agentActive, noticeAfter, type UndeliveredMap } from './undelivered.ts';
 import { pencilOn, type Editing } from './edit.ts';
 import { growAll } from './autogrow.ts';
+import { privateHead, privateSwitch } from './privateview.ts';
 
 // No space list in the config: the hub gives each user their own at `subscribe`.
 // `authDomain`: Managed Login (fallback sign-in page); `idpUrl`: Cognito's API endpoint of the region (in-app sign-in).
@@ -207,7 +238,7 @@ async function logout() {
 // Sign-in screen and profile dialog: client/src/loginview.ts, built on first use (the boot state below must exist).
 let LG: ReturnType<typeof loginModule> | undefined;
 const lg = () => LG ??= loginModule(kitOf(), S, { idp, rand, hostedLogin, saveTokens, B, stopBoot: () => window.clearTimeout(bootTimer), themeSwitch, langBtn,
-  iconBtn, withRole, personRole, avatarField, pickAvatar, oidc: !!oidc });
+  personRole, avatarField, pickAvatar, oidc: !!oidc, onMineClosed: () => acct().close() });
 const login = () => lg().login();
 // OIDC: the hub's user id is not the provider's `sub` (an invitation exists before the first sign-in): `subscribed` says it.
 const mySub = (tok: string) => cfg.local ? cfg.local.user : oidc ? S.me : JSON.parse(atob(tok.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).sub as string;
@@ -218,6 +249,7 @@ const S = {
   view: { kind: 'now' } as View,
   spaces: null as SpaceInfo[] | null, // the user's spaces, given by the hub (null before the answer)
   admin: false,                        // global admin role: create and configure spaces (the hub checks again on every frame)
+  create: false,                       // not a global admin, but may create a space (validated account under its quota)
   adm: null as AdminData | null,        // Settings data (client/src/settingsview.ts)
   // "Draft with the agent" panel of the settings (space id, typed repos and notes), and the draft card the admin
   // applied, waiting for the settings form of its space to be built (then put into the brief field, never saved).
@@ -251,11 +283,11 @@ const S = {
   mySpaces: null as Set<string> | null, // spaces we are a member of (null until the hub answers)
   summaries: new Map<string, ThreadSummary>(),
   browser: new Map<string, { f: BrowserFrame; got: number; prev?: string }>(), // statusKey -> last capture of the agent's browser (protocol/browser.ts) + the one before (crossfade), ephemeral
-  status: new Map<string, { text: string | null; rev: number; since?: number; steps?: number; recent?: string[] }>(), // what the agent is doing (ephemeral, during a turn)
+  status: new Map<string, { text: string | null; rev: number; since?: number; steps?: number; recent?: string[]; recentAt?: number[] }>(), // what the agent is doing (ephemeral, during a turn)
   feedOpen: new Set<string>(), // statusKey of the activity feeds unfolded under a working line (this tab only)
   undelivered: new Map() as UndeliveredMap, // thread -> message no connection of the agent received (ephemeral)
   locks: new Map<string, AgentLock>(), // `${space}|${agent}` -> threads holding the hand and queue
-  resources: new Map<string, ResourceLock>(), // `${space}|${resource}` -> thread holding the shared resource and queue
+  actions: new Map<string, ActionLock>(), // `${space}|${action}` -> threads holding the action and queue
   parallel: new Map<string, Parallel>(),      // parallel work settings per space (from synced)
   driver: new Map<string, Driver>(),          // who drives the work per space (synced, space.updated); missing = briefling
   mergeCol: new Map<string, string>(),        // board-driven space: the flow's approved column (synced.mergeColumn)
@@ -263,7 +295,7 @@ const S = {
   trusted: new Set<string>(),                 // spaces where I am a trusted human (synced; display only, the hub checks)
   contributors: new Map<string, string[]>(),  // leads only: the space's contributors, to invite into a thread (synced)
   wakeAgent: new Map<string, string>(),  // space → agent « Send to <agent> » wakes from a Bar message, when I may (synced)
-  labelPick: null as { thread: string; cid: string; labels: RepoLabel[] | null; err: string } | null, // open label picker
+  labelPick: null as { thread: string; cid: string; labels: RepoLabel[] | null; columns?: string[]; err: string } | null, // open label picker (columns: GitLab board lists)
   labelBusy: new Set<string>(),               // `${thread}|${label}` sent, waiting for the GitHub Lambda's line
   // Thread info panel: open or not (kept per browser), and its data per thread (asked again when the thread moves).
   info: localStorage.getItem('briefling.info') === '1',
@@ -276,7 +308,7 @@ const S = {
   err: '',
   // Narrow screens: sidebar drawer open; touch long-press menu (bottom sheet) of a list card or a message.
   drawer: false,
-  menu: null as { kind: 'card' | 'space'; id: string } | { kind: 'msg' | 'select' | 'next'; thread: string; id: string } | null, // select = « Select text » page
+  menu: null as { kind: 'card'; id: string } | { kind: 'msg' | 'select' | 'next'; thread: string; id: string } | null, // select = « Select text » page
   // Search result being opened: older history pages are asked until `msg` is loaded, then it is scrolled to and
   // flashed (`flash`, cleared after the animation).
   jump: null as { thread: string; msg: string; asked?: string } | null,
@@ -289,9 +321,10 @@ const S = {
 };
 // Search palette (⌘K): query typed, answer of the hub for that query, keyboard selection.
 // all/period: scope of the palette (reset on each opening); asked: scope of the last frame sent, matched against the answer.
-// rs: selection in the recents list shown while nothing is typed.
-const P = { open: false, q: '', hits: [] as SearchHit[], threads: new Map<string, PublicThread>(), more: false, wait: false, sel: 0, rs: 0,
-  all: false, period: 'all' as SearchPeriod, asked: { scope: '', space: undefined as string | undefined, since: undefined as number | undefined } };
+// mode: ⌘K « Go to » (local: gq, go, goSp, goIds) or ⌘⇧K the messages (the rest), client/src/paletteview.ts.
+const P = { open: false, q: '', hits: [] as SearchHit[], threads: new Map<string, PublicThread>(), more: false, wait: false, sel: 0,
+  all: false, period: '30d' as SearchPeriod, asked: { scope: '', space: undefined as string | undefined, since: undefined as number | undefined },
+  mode: 'go' as 'go' | 'msg', gq: '', go: { zone: 'space', chip: 0, row: 0 } as GoSel, goSp: [] as string[], goIds: [] as string[] };
 const label = (st: ThreadState) => t(`state_${st}`);
 /** A thread's state label: « To approve » for Your turn on a command approval (hub `pendingApproval`), else its state. */
 const rowStateLabel = (f: PublicThread, st: ThreadState) => st === 'you' && f.pendingApproval ? t('state_approve') : label(st);
@@ -308,6 +341,11 @@ const techFold = (space: string, el: HTMLElement | null, label: string = t('tech
 /** Markdown options of a message or a card of `space`: code blocks (diffs, tool output, logs) folded for a non-technical reader. */
 const mdOpts = (space: string) => nontech(space) ? { fold: t('tech_details') } : undefined;
 const spaceName = (id: string) => S.spaces?.find(s => s.id === id)?.name ?? S.adm?.spaces.find(s => s.id === id)?.name ?? id;
+/** Icon its admin gave the space (client/src/spaceiconview.ts), undefined = the folder. */
+const spaceIcon = (id: string) => S.spaces?.find(s => s.id === id)?.icon;
+const IK: IconKit = { h, icon, t };
+/** Lounge title: after the space's icon once its admin set one, after the Lounge's bubbles otherwise. */
+const loungeHead = (space: string, text: string) => spaceIcon(space) ? withSpaceIcon(IK, spaceIcon(space), text) : withIcon('messagesSquare', text, 18);
 const personName = (id: string) => { for (const ps of S.people.values()) { const p = ps.find(x => x.id === id); if (p) return p.name; } return null; };
 /** A human's function is the same in every space; an agent's is set per space (Settings), hence `space`. */
 const personRole = (id: string, space?: string) => {
@@ -363,7 +401,7 @@ function markSeen() {
     seenSent.set(f.id, f.unseen); ws.send(JSON.stringify({ v: 2, type: 'thread.seen', thread: f.id, at: f.unseen }));
   }
 }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { render(); checkVersion(); } });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { render(); checkVersion(); if (S.conn === 'on') nh().soon(); } });
 const unread = (f: PublicThread) => S.sel !== f.id && f.updatedAt > (seen[f.id] ?? 0);
 // « New messages » marker (rules: unread.ts), Bar feed and topics only: each one on screen keeps the read mark it had
 // when it came on screen, since markSeen moves it at once; dropped when it leaves the screen. `pillOff`: its
@@ -407,7 +445,7 @@ function themeSwitch() {
     onclick: () => { theme = th; localStorage.setItem('briefling.theme', th); applyTheme(th); render(); } }, text);
   return h('div', { class: 'theme', role: 'group', 'aria-label': t('theme') }, b('auto', t('theme_auto')), b('light', t('theme_light')), b('dark', t('theme_dark')));
 }
-/** EN/FR next to the bell: one toggle (pressed = French), saved in localStorage, re-renders without a reload. */
+/** EN/FR at the foot of the sidebar: one toggle (pressed = French), saved in localStorage, re-renders without a reload. */
 function langBtn() {
   const fr = lang() === 'fr';
   return h('button', { class: 'btn ic lang', type: 'button', title: t('lang_switch'), 'aria-label': t('lang_switch'), 'aria-pressed': String(fr),
@@ -454,6 +492,7 @@ function alertMessage(m: Message, notify: string[] | undefined) {
 }
 /** `msg`: the message the alert is about; a click on the notification jumps to it (goMessage). */
 function alertThread(thread: string, title: string, body: string, msg: string | null) {
+  nh().soon(); // it rang for me: the bell's list gets it once the Push Lambda wrote it
   if (!alerts.on) return;
   const kind = alertKind(document.visibilityState !== 'visible' || !document.hasFocus(), S.sel === thread);
   if (kind === 'none') return;
@@ -484,17 +523,26 @@ function upsertThreadAlert(f: PublicThread) {
   const after = S.threads.get(f.id)!;
   if (becameYours(before, after)) alertYours(after);
 }
-/** Bell at the bottom of the sidebar: a click turns alerts on (and asks for the permission the first time) or off. */
-function bellBtn() {
+/** This device's alerts, for the switch of the bell's menu (client/src/notifmenu.ts) and the bell's « off » look. */
+function alertsState(): AlertsState {
   const perm = notifPerm();
-  const text = !alerts.on ? t('bell_off') : perm === 'default' ? t('bell_allow') : perm !== 'granted' ? t('bell_sound_only') : pushOn ? t('bell_on_push') : t('bell_on');
-  return iconBtn(alerts.on ? 'bell' : 'bellOff', text, async () => {
-    if (alerts.on && perm === 'default') { unlockAudio(); await Notification.requestPermission(); render(); syncPush(); return; }
-    alerts.on = !alerts.on; saveAlerts();
-    if (alerts.on) { unlockAudio(); pop(); if (perm === 'default') await Notification.requestPermission(); }
-    render(); syncPush();
-  }, { class: `btn ic bell ${alerts.on ? 'on' : ''}`, 'aria-pressed': String(alerts.on) });
+  const status = !alerts.on ? t('nh_st_off') : perm === 'default' ? t('nh_st_allow') : perm !== 'granted' ? t('nh_st_blocked') : pushOn ? t('nh_st_on') : t('nh_st_open');
+  return { on: alerts.on, cut: bellCut(alerts.on, perm, pushApp(location.pathname) && pushSupported(), pushSynced, pushOn), status };
 }
+/** The switch: turns alerts on (and asks for the permission the first time: a click is the gesture iOS needs) or off.
+ *  On with the permission never asked: the click asks it instead of turning alerts off. */
+async function bellToggle() {
+  const perm = notifPerm();
+  if (alerts.on && perm === 'default') { unlockAudio(); await Notification.requestPermission(); render(); syncPush(); return; }
+  alerts.on = !alerts.on; saveAlerts();
+  if (alerts.on) { unlockAudio(); pop(); if (perm === 'default') await Notification.requestPermission(); }
+  render(); syncPush();
+}
+let NH: NotifMenuModule | null = null;
+const nh = () => NH ??= notifMenuModule(kitOf(), { alerts: alertsState, toggle: bellToggle, narrow,
+  open: target => { S.drawer = false; routeNotif(target); render(); },
+  avatar: (by, agent, space) => h('span', { class: `avatar ${agent ? '' : 'av-round'} ${avatarClass({ kind: agent ? 'agent' : 'human', id: by })}`, 'aria-hidden': 'true' },
+    face(personAvatar(by, agent ? 'agent' : 'human', space), agent ? by : personName(by) ?? by)) });
 
 // ---------------------------------------------------------------- PWA + Web Push (this device)
 // Service worker (client/src/sw.ts): app shell + Web Push. Push follows the bell: on with the permission granted = this
@@ -510,17 +558,36 @@ const PUSH_OWNER = 'briefling.pushOwner';
 const ASK_LATER = 'briefling.askLater';
 const installed = () => matchMedia('(display-mode: standalone)').matches || (navigator as Navigator & { standalone?: boolean }).standalone === true;
 /** Installed app whose permission was never asked (iOS resets it at reinstall): one tap asks it (gesture required). */
+let askShown = false; // the banner's last state, so the trace notes each time it appears (not every render)
 function askBanner() {
-  if (!pushApp(location.pathname) || !showAskBanner(installed(), pushSupported(), notifPerm(), alerts.on, localStorage.getItem(ASK_LATER) === '1')) return null;
+  if (!pushApp(location.pathname) || !showAskBanner(installed(), pushSupported(), notifPerm(), alerts.on, askLaterActive(localStorage.getItem(ASK_LATER), Date.now()))) { askShown = false; return null; }
+  if (!askShown) { askShown = true; void notifState('ask banner shown'); }
   return h('div', { class: 'askperm', role: 'status', 'data-k': 'askperm' }, icon('bell', 14) as unknown as Node, h('span', {}, t('ask_notif')),
     h('button', { class: 'btn pri', type: 'button', onclick: async () => { unlockAudio(); await Notification.requestPermission(); render(); syncPush(); } }, t('ask_notif_on')),
-    h('button', { class: 'linkbtn', type: 'button', onclick: () => { localStorage.setItem(ASK_LATER, '1'); render(); } }, t('ask_notif_later')));
+    h('button', { class: 'linkbtn', type: 'button', onclick: () => { localStorage.setItem(ASK_LATER, String(Date.now())); render(); } }, t('ask_notif_later')));
 } // who this browser's subscription was made for (another account drops it)
 const swReady: Promise<ServiceWorkerRegistration | null> = 'serviceWorker' in navigator
   ? navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' }).then(() => navigator.serviceWorker.ready).catch(() => null)
   : Promise.resolve(null);
 const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
 let pushOn = false; // this device is subscribed hub-side (bell tooltip; the page then leaves the notification to the worker)
+let pushSynced = false; // a sync reached its end once (trace: before it, the hub side is unknown)
+/** Notes this device's push state in the trace (start, foreground, banner): permission, subscription, hub, worker
+ *  revision. Bounded waits: the worker or its registration may be the broken part. Never throws. */
+async function notifState(ev: string) {
+  try {
+    const within = <T,>(p: Promise<T>, ms: number, dflt: T) => Promise.race([p, new Promise<T>(r => window.setTimeout(() => r(dflt), ms))]);
+    const reg = await within(swReady, 1000, null);
+    const sub = reg && 'pushManager' in reg ? await within(reg.pushManager.getSubscription().then(x => !!x, () => false), 1000, false) : false;
+    const ctl = navigator.serviceWorker?.controller;
+    const sw = !ctl ? 'none' : await within(new Promise<string>(res => {
+      const ch = new MessageChannel(); ch.port1.onmessage = e => res(String(e.data)); ctl.postMessage({ type: 'rev' }, [ch.port2]);
+    }), 1000, 'no answer');
+    await trace('page', ev, pushInfo({ perm: notifPerm(), sub, owner: localStorage.getItem(PUSH_OWNER), me: S.me, hub: pushSynced ? (pushOn ? 'on' : 'off') : 'unsynced', bell: alerts.on, app: installed(), rev: SW_REV, sw }));
+  } catch { /* the trace is best effort */ }
+}
+// The permission changing under the app (iOS reset, browser auto-revoke): noted when the browser tells it.
+void navigator.permissions?.query({ name: 'notifications' as PermissionName }).then(p => { p.onchange = () => void trace('page', 'permission changed', `${p.state} perm=${notifPerm()}`); }, () => {});
 const pending = new Map<string, (f: HubFrame | null) => void>();
 /** One request/answer on the socket (client_id = ref): the answer, or null on refusal, closed socket or after `ms`. */
 function request(f: { type: string; [k: string]: unknown }, ms = 5000, raw = false): Promise<HubFrame | null> {
@@ -535,7 +602,7 @@ function request(f: { type: string; [k: string]: unknown }, ms = 5000, raw = fal
 }
 /** Answer to a `request` (push.key, push.saved, or an error with its ref): consumed, never shown as an error banner. */
 function answered(f: HubFrame): boolean {
-  const ref = f.type === 'push.key' || f.type === 'push.saved' || f.type === 'secret.key' || f.type === 'ack' || f.type === 'preview.visitor' || f.type === 'exchange.list' || f.type === 'exchange.get' || f.type === 'exchange.body' || f.type === 'correspondent.list' || f.type === 'applet.list' || f.type === 'pinapp.state' || f.type === 'upload.ready' || f.type === 'applet.runs' || f.type === 'applet.result' || f.type === 'reminder.list' || f.type === 'reminder.saved' || f.type === 'lead.list' ? f.client_id : f.type === 'error' ? f.ref : undefined;
+  const ref = f.type === 'push.key' || f.type === 'push.saved' || f.type === 'secret.key' || f.type === 'ack' || f.type === 'preview.visitor' || f.type === 'exchange.list' || f.type === 'exchange.get' || f.type === 'exchange.body' || f.type === 'correspondent.list' || f.type === 'applet.list' || f.type === 'pinapp.state' || f.type === 'upload.ready' || f.type === 'applet.runs' || f.type === 'applet.result' || f.type === 'reminder.list' || f.type === 'reminder.saved' || f.type === 'routine.list' || f.type === 'lead.list' || f.type === 'agentcard.list' || f.type === 'gitlab.state' || f.type === 'ghproject.state' || f.type === 'firststeps.state' || f.type === 'export.list' || f.type === 'export.link' || f.type === 'radarcfg' || f.type === 'doc.text' || f.type === 'spacegroups' || f.type === 'pilots' || f.type === 'platform' || f.type === 'platform.agents' || f.type === 'platform.space' || f.type === 'myagents' || f.type === 'myagents.asks' || f.type === 'notif.list' ? f.client_id : f.type === 'error' ? f.ref : undefined;
   const done = ref ? pending.get(ref) : undefined;
   if (!done) return false;
   done(f);
@@ -543,31 +610,86 @@ function answered(f: HubFrame): boolean {
 }
 let pushBusy: Promise<void> = Promise.resolve();
 /** Aligns this device with the bell; serialised (a click during a connection waits for it). Never throws. */
-function syncPush() { pushBusy = pushBusy.then(doSyncPush).catch(() => {}).then(() => render()); }
-async function doSyncPush() {
+function syncPush() {
+  pushBusy = pushBusy.then(doSyncPush).then(r => { pushSynced = true; void trace('page', 'push sync', `${r} hub=${pushOn ? 'on' : 'off'} perm=${notifPerm()}`); },
+    (e: unknown) => { void trace('page', 'push sync failed', String((e as Error)?.message ?? e).slice(0, 200)); }).then(() => render());
+}
+/** The branch it took, for the trace (« push sync » line). */
+async function doSyncPush(): Promise<string> {
   const reg = await swReady;
-  if (!reg || !pushSupported() || S.conn !== 'on') return;
+  if (!reg || !pushSupported() || S.conn !== 'on') return !reg ? 'no worker' : !pushSupported() ? 'unsupported' : 'not connected';
   let sub = await reg.pushManager.getSubscription();
   // a pinned applet's own app never notifies (briefling's app does): one it subscribed before is dropped
-  if (!pushApp(location.pathname)) { if (sub) await dropPush(sub); pushOn = false; return; }
+  if (!pushApp(location.pathname)) { if (sub) await dropPush(sub); pushOn = false; return 'pinned app'; }
   const plan = pushPlan(alerts.on, true, notifPerm(), !!sub, localStorage.getItem(PUSH_OWNER), S.me);
-  if (plan === 'off') { pushOn = false; return; }
-  if (plan === 'unsubscribe') { await dropPush(sub!); sub = null; if (!alerts.on || notifPerm() !== 'granted') return; }
+  if (plan === 'off') { pushOn = false; return `off sub=${sub ? 1 : 0}`; }
+  if (plan === 'unsubscribe') { await dropPush(sub!); sub = null; if (!alerts.on || notifPerm() !== 'granted') return 'unsubscribed'; }
   const k = await request({ type: 'push.key' });
-  if (k?.type !== 'push.key') { pushOn = false; return; } // no key on this hub: open-tab alerts only
+  if (k?.type !== 'push.key') { pushOn = false; return 'no key'; } // no key on this hub: open-tab alerts only
   if (sub && !sameKey(sub.options.applicationServerKey, k.key)) { await sub.unsubscribe(); sub = null; } // key rotated
   sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64urlToBytes(k.key) });
   localStorage.setItem(PUSH_OWNER, S.me);
   const j = sub.toJSON();
   const r = await request({ type: 'push.subscribe', sub: { endpoint: j.endpoint, keys: j.keys }, lang: lang() });
   pushOn = r?.type === 'push.saved' && r.on;
+  pushEndpoint = pushOn ? j.endpoint ?? null : null;
+  tellVisible(); // the reconnection's mark (the visibilitychange one went out before the socket was up)
+  return `subscribed ${r?.type ?? 'no answer'}`;
 }
 /** Forgets this device: hub first (while the socket is up), then the browser (its endpoint then answers 410 anyway). */
 async function dropPush(sub: PushSubscription) {
   await request({ type: 'push.unsubscribe', endpoint: sub.endpoint }, 1500);
   await sub.unsubscribe().catch(() => false);
-  localStorage.removeItem(PUSH_OWNER); pushOn = false;
+  localStorage.removeItem(PUSH_OWNER); pushOn = false; pushEndpoint = null;
 }
+let pushEndpoint: string | null = null; // this device's subscription as the hub knows it (sync, so a hide still gets out)
+/** Tells the hub whether this subscribed device shows the app: no push while it does (the open app rings and badges
+ *  itself; on iPhone the worker sees no window, so only the hub can hold it back). Raw socket, no answer, no banner. */
+function tellVisible(e?: Event) {
+  if (!pushOn || !pushEndpoint || ws?.readyState !== WebSocket.OPEN) return;
+  const visible = document.visibilityState === 'visible', thread = openConv();
+  convSent = visible ? thread : null;
+  ws.send(JSON.stringify({ v: 2, type: 'push.visible', endpoint: pushEndpoint, visible, ...(visible && thread ? { thread } : {}) }));
+  if (e) void trace('page', 'push visible', `${visible}${visible && thread ? ` ${thread}` : ''}`);
+}
+/** The conversation on screen (thread, topic, Lounge feed): the hub holds back only its pushes (hub/src/push.ts onScreen). */
+const openConv = () => openConvOf(routeOf(S.view, S.sel));
+let convSent: string | null = null;
+/** Another conversation opened: told at once, so its pushes stop and the one left starts pushing again. */
+const convChanged = () => { if (document.visibilityState === 'visible' && openConv() !== convSent) tellVisible(); };
+
+// ---- Tap that iOS did not pass on (WebKit bug 268797: no notificationclick when the app was opened from its icon):
+// back on screen with no tap received, the only notification the worker showed while the app was away and that left
+// the centre is opened (push.ts missedTap; no banner).
+let awayAt = Date.now() - MISSED_RECENT_MS; // set when hidden (notifWake); start: whatever was shown in the last 2 min
+async function readCentre(): Promise<ShownNotif[] | null> {
+  const reg = await swReady;
+  if (!reg || typeof reg.getNotifications !== 'function') return null;
+  try {
+    return (await reg.getNotifications()).map(n => { const d = (n.data ?? {}) as { thread?: unknown; space?: unknown; msg?: unknown; view?: unknown };
+      return { tag: n.tag, title: n.title, space: typeof d.space === 'string' ? d.space : '', thread: typeof d.thread === 'string' ? d.thread : '',
+        ...(typeof d.msg === 'string' ? { msg: d.msg } : {}), ...(typeof d.view === 'string' ? { view: d.view } : {}) }; });
+  } catch { return null; }
+}
+async function workerShown(): Promise<ShownNotif[]> {
+  if (typeof caches === 'undefined') return [];
+  try {
+    const c = await caches.open(NOTIF_CACHE), keys = (await c.keys()).filter(r => r.url.includes(NOTIF_SHOWN_PREFIX));
+    const all = await Promise.all(keys.map(async r => (await c.match(r))?.json().catch(() => null) as Promise<unknown>));
+    return all.filter((s): s is ShownNotif => !!s && typeof (s as ShownNotif).tag === 'string' && typeof (s as ShownNotif).at === 'number');
+  } catch { return []; }
+}
+// Only the iPhone app loses taps: elsewhere the tap opens the conversation itself.
+const iosApp = () => document.documentElement.classList.contains('ios-app');
+async function checkMissed(tapped: boolean, by: string) {
+  if (document.visibilityState !== 'visible') return;
+  const since = awayAt, [now, shown] = await Promise.all([readCentre(), workerShown()]);
+  const r = tapped || !iosApp() ? null : missedTap(shown, since, now, Date.now(), openConv()), m = r?.offer ?? null;
+  void trace('page', 'notifs', `${by} noted=${shown.length} away=${r ? r.shown : '-'} now=${now ? now.length : 'unreadable'} open=${m ? m.thread || m.view || '-' : 'none'}`);
+  if (m && routeNotif({ type: 'open', space: m.space, thread: m.thread, msg: m.msg, view: m.view })) render();
+}
+document.addEventListener('visibilitychange', tellVisible);
+window.setInterval(() => { if (document.visibilityState === 'visible') tellVisible(); }, VISIBLE_PING_MS);
 /** Logout: bounded wait, the redirect to Cognito follows anyway. */
 async function pushLogout() {
   const reg = await Promise.race([swReady, new Promise<null>(r => window.setTimeout(() => r(null), 1000))]);
@@ -575,14 +697,39 @@ async function pushLogout() {
   if (sub) await dropPush(sub);
 }
 // Notification click while a tab is open: the service worker focuses it and asks it to open the thread.
-navigator.serviceWorker?.addEventListener('message', (e: MessageEvent) => { if (openNotif(e.data)) render(); });
+// A hidden page leaves it: it may be a window iOS still lists but never shows again; the worker also stored the
+// target, which the visible page reads (takeNotifTarget). The page that routes deletes it, so it opens once.
+navigator.serviceWorker?.addEventListener('message', (e: MessageEvent) => {
+  if ((e.data as { type?: unknown } | null)?.type !== 'open') return;
+  if (document.visibilityState !== 'visible') { void trace('page', 'open by message', `left (hidden) ${here()}`); return; }
+  if (!openNotif(e.data, 'message')) return;
+  render();
+  if (typeof caches !== 'undefined') void caches.open(NOTIF_CACHE).then(c => c.delete(NOTIF_KEY)).catch(() => {});
+});
+let lastTap = 0; // `at` of the last tap routed: the same tap by message and by stored target opens once
 /** A tapped notification's target (the worker's `open` message, or the one stored for a cold start): routes to it,
  *  false when it is not one. */
-function openNotif(x: unknown): boolean {
+function openNotif(x: unknown, by: string): boolean {
   const d = x as { type?: string; space?: unknown; thread?: unknown; msg?: unknown; view?: unknown } | null;
+  if (d?.type !== 'open') return false;
+  const at = (d as { at?: unknown }).at;
+  if (typeof at === 'number' && at === lastTap) { void trace('page', `open by ${by}`, `same tap, already routed ${here()}`); return false; }
+  if (typeof at === 'number') lastTap = at;
+  const before = here();
+  const ok = routeNotif(d);
+  void trace('page', `open by ${by}`, `${ok ? 'routed' : 'not a target'} thread=${String(d.thread ?? '')} msg=${String(d.msg ?? '')} view=${String(d.view ?? '')} known=${typeof d.thread === 'string' && S.threads.has(d.thread) ? 1 : 0} before=${before} after=${here()} vis=${document.visibilityState}`);
+  // Where the app is a moment later: a route undone by something after the tap shows here.
+  if (ok) for (const ms of [1000, 3000]) window.setTimeout(() => void trace('page', `+${ms / 1000}s`, here()), ms);
+  return ok;
+}
+/** The current view and conversation, and the URL's hash when it differs (trace lines). */
+const here = () => { const r = routeOf(S.view, S.sel); return location.hash === r ? r : `${r} (url ${location.hash || '-'})`; };
+function routeNotif(d: { type?: string; space?: unknown; thread?: unknown; msg?: unknown; view?: unknown }): boolean {
   // Memory reminder: the space's Memory view (the hub re-checks membership on memory.list).
   if (d?.type === 'open' && d.view === 'memory' && typeof d.space === 'string') { applyRoute(routeOf({ kind: 'memory', id: d.space }, null)); return true; }
   if (d?.type === 'open' && d.view === 'radar' && typeof d.space === 'string') { applyRoute(routeOf({ kind: 'radar', id: d.space }, null)); return true; }
+  // Invitation to a space (hub/src/push.ts invitePushPayload): a new subscribe joins it (hub/src/members.ts), then it opens.
+  if (d?.type === 'open' && d.view === 'join' && typeof d.space === 'string') { if (S.conn === 'on') send({ type: 'subscribe' }); applyRoute(routeOf({ kind: 'space', id: d.space }, null)); return true; }
   if (d?.type === 'open' && isModuleView(d.view) && typeof d.space === 'string') { applyRoute(routeOf({ kind: d.view, id: d.space }, null)); return true; }
   if (d?.type !== 'open' || typeof d.thread !== 'string' || !d.thread || typeof d.space !== 'string') return false;
   const msg = notifMsg(d.msg), route = routeOf({ kind: 'space', id: d.space }, d.thread);
@@ -590,24 +737,35 @@ function openNotif(x: unknown): boolean {
   else applyRoute(msg ? msgRoute(route, msg) : route); // the message link: same jump once the thread loads
   return true;
 }
-/** Notification tapped while the worker listed no window: the target it stored before openWindow() (iOS drops the URL's hash on a cold start, and may list no window for an app in the background,
+/** Notification tapped: the target the worker always stores (iOS drops the URL's hash on a cold start, and may list no window for an app in the background,
  *  then brings it back without reloading it; see NotifTarget). Read at start and back in the foreground, once (deleted);
  *  older than NOTIF_TTL = nothing to open. True when it routed. */
-async function takeNotifTarget(): Promise<boolean> {
+async function takeNotifTarget(by: string): Promise<boolean> {
   if (typeof caches === 'undefined') return false;
+  // Only a page on screen takes it: a hidden one may never come back (an extra window iOS keeps listing).
+  if (document.visibilityState !== 'visible') return false;
   try {
     const c = await caches.open(NOTIF_CACHE), res = await c.match(NOTIF_KEY);
     if (!res) return false;
     await c.delete(NOTIF_KEY);
-    const t = pendingTarget(await res.json().catch(() => null), Date.now());
-    return !!t && openNotif({ type: 'open', ...t });
+    const raw: unknown = await res.json().catch(() => null), t = pendingTarget(raw, Date.now());
+    if (!t) void trace('page', `stored target by ${by}`, `dropped (bad or older than ${NOTIF_TTL / 1000} s) at=${String((raw as { at?: unknown } | null)?.at)}`);
+    return !!t && openNotif({ type: 'open', ...t }, `stored target (${by})`);
   } catch { return false; /* no Cache API (private mode): the URL's route stands */ }
 }
-const notifWake = () => { if (document.visibilityState === 'visible') void takeNotifTarget().then(ok => { if (ok) render(); }); };
+// The steps noted on this device (notiftrace.ts), readable from the sidebar foot on every device.
+const NTR = notifTraceView({ h, t, render });
+const notifWake = (e: Event) => {
+  if (document.visibilityState !== 'visible') { if (e.type === 'visibilitychange') { awayAt = Date.now(); void trace('page', 'hidden', here()); } return; }
+  NTR.refresh();
+  void trace('page', e.type === 'focus' ? 'focus' : 'visible', here());
+  if (e.type === 'visibilitychange') void notifState('push state');
+  void takeNotifTarget(e.type).then(ok => { if (ok) render(); if (e.type === 'visibilitychange') void checkMissed(ok, 'visible'); });
+};
 document.addEventListener('visibilitychange', notifWake);
 window.addEventListener('focus', notifWake);
 // App on screen when the tap came (iOS listed no window): the worker pings this channel after storing the target.
-if (typeof BroadcastChannel !== 'undefined') new BroadcastChannel(NOTIF_CHANNEL).onmessage = () => void takeNotifTarget().then(ok => { if (ok) render(); });
+if (typeof BroadcastChannel !== 'undefined') new BroadcastChannel(NOTIF_CHANNEL).onmessage = () => { void trace('page', 'channel'); void takeNotifTarget('channel').then(ok => { if (ok) render(); }); };
 
 // ---------------------------------------------------------------- navigation (History API)
 // The URL reflects the view and the open conversation: a refresh or Back/Forward brings you back there.
@@ -621,6 +779,7 @@ function syncUrl() {
   // `prev`: the route this entry came from, so the narrow layout's Back button can pop instead of pushing (mobile.ts backBy).
   if (location.hash !== r) history[lastRoute ? 'pushState' : 'replaceState'](lastRoute ? { prev: lastRoute } : null, '', r);
   lastRoute = r;
+  convChanged();
 }
 function applyRoute(hash: string) {
   const { route, msg } = splitMsg(hash), { view, sel } = parseRoute(route);
@@ -628,12 +787,25 @@ function applyRoute(hash: string) {
   S.view = view; S.sel = sel; S.err = '';
   lastRoute = routeOf(view, sel);
   if (location.hash !== lastRoute) history.replaceState(null, '', lastRoute); // unknown or empty route, message link: URL normalized
+  convChanged();
   // Message link: same jump as a search result (history walked back to the message, scrolled to, flashed).
   S.jump = sel && sel !== 'new' && msg ? { thread: sel, msg } : null;
   if (sel && S.jump && S.loaded.has(sel)) walkBack(sel, [...(S.msgs.get(sel)?.keys() ?? [])].sort()[0]); // ids are time-sortable
   else if (sel) loadHistory(sel);
 }
-window.addEventListener('popstate', () => { S.drawer = false; S.menu = null; applyRoute(location.hash); render(); });
+window.addEventListener('popstate', () => { void trace('page', 'popstate', location.hash); S.drawer = false; S.menu = null; applyRoute(location.hash); render(); });
+// A link to this app in a message (no target, link.ts internalRoute): followed in place, a new history entry, no
+// reload. Through the hash so a query left in the URL never matters; the same route again re-applies it (message jump).
+// Modified clicks (new tab, new window) keep the browser's default.
+document.addEventListener('click', (e) => {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  const a = (e.target as Element).closest?.('a[href]:not([target])') as HTMLAnchorElement | null;
+  const route = a ? internalRoute(a.href, location) : null;
+  if (!route) return;
+  e.preventDefault();
+  if (location.hash !== route) { location.hash = route; return; } // popstate → applyRoute
+  S.drawer = false; S.menu = null; applyRoute(route); render();
+});
 // ---------------------------------------------------------------- socket
 let ws: WebSocket | null = null, ping: number | undefined, resub: number | undefined;
 // Retries (client/src/reconnect.ts): a failed connect() (token refresh thrown offline) is retried like a lost WebSocket.
@@ -670,12 +842,34 @@ window.addEventListener('offline', netChange);
 // 10 min. Never reloads by itself: a draft being typed would be lost. Click = fetch the new files past every cache, reload.
 declare const __BUILD__: string; // compiled in by scripts/build-client.ts
 declare const __VOICE_WORKLET__: string; // same: /voice-worklet.js?v=<hash>
+declare const __APP__: AppInfo; declare const __NEWS__: NewsRelease[]; // same: version, build date, commit, docs/news.md
 let updateReady = false;
+// « What's new » (client/src/newsview.ts): the update pill, its dialog and the version at the foot of the menu. Build
+// date and commit only on the team hub (a standalone server says its npm version, as its update dialog does).
+let NW: ReturnType<typeof newsModule> | null = null;
+// « My agents » (client/src/myagentsview.ts): dialog from the menu's foot, requests in Settings › Agents.
+let MA: ReturnType<typeof myAgentsModule> | null = null;
+const ma = () => MA ??= myAgentsModule(kitOf(), id => { acct().close(); goEntry({ kind: 'space', id }); });
+// « My account » (client/src/accountview.ts): the foot's row opens it; profile, my agents, preferences, log out.
+let ACC: ReturnType<typeof accountModule> | undefined;
+const mayInvite = () => S.admin || S.create || (S.spaces ?? []).some(s => spaceAdmin(s.id));
+const acct = () => ACC ??= accountModule(kitOf(), { me: () => S.me, role: () => personRole(S.me), agentsOk: mayInvite,
+  avatar: () => { const name = personName(S.me) ?? '?'; return h('span', { class: `avatar av-round ${avatarClass({ kind: 'human', id: S.me } as Message['author'])}`, 'aria-hidden': 'true' }, face(personAvatar(S.me, 'human'), name)); },
+  profile: { start: () => lg().startMine(), drop: () => lg().dropMine(), form: () => lg().profileForm() },
+  agents: { load: () => ma().show(), panel: () => ma().panel() },
+  themeSwitch, lang, setLang: l => { setLang(l); render(); syncPush(); }, // push text follows the language
+  alertsSwitch: () => alertsSwitch({ h, t, icon }, alertsState(), bellToggle), traceBtn: () => NTR.button(),
+  // « Relaunch the tutorial » (client/src/firststepsview.ts): a fresh « Premiers pas » in the space on screen (else Home).
+  canRestart: () => !!S.spaces?.length, restart: () => { const sp = fsRestartSpace('id' in S.view ? S.view.id : null, (S.spaces ?? []).map(s => s.id)); if (sp) void fs().restart(sp); },
+  logout: () => void logout(), closeDrawer: () => { S.drawer = false; } });
+const nw = () => NW ??= newsModule({ h, t, tn, icon, render }, typeof __APP__ === 'object' ? __APP__ : { version: '0.0.0' },
+  typeof __NEWS__ === 'object' ? __NEWS__ : [], { reload: () => void reloadApp(), details: !cfg.local && !cfg.oidc });
 async function checkVersion() {
   if (updateReady) return;
   try {
     const r = await fetch('/version.json', { cache: 'no-store' });
-    if (r.ok && isNewBuild(__BUILD__, await r.json())) { updateReady = true; render(); }
+    const body = r.ok ? await r.json() : null;
+    if (isNewBuild(__BUILD__, body)) { nw().served(body); updateReady = true; render(); }
   } catch { /* offline, or no file (local dev): the next check retries */ }
 }
 window.setInterval(checkVersion, 10 * 60_000);
@@ -683,16 +877,14 @@ async function reloadApp() {
   await Promise.allSettled(['/app.js', '/style.css'].map(u => fetch(u, { cache: 'reload' })));
   location.reload();
 }
-/** « New version available · Reload » pill, where the connection banner goes (that one wins while it is shown). */
+/** « 0.1.6 · 3 new · See » pill (newsview.ts), where the connection banner goes (that one wins while it is shown). */
 function updatebar() {
-  if (!updateReady || !B.out) return null;
-  return h('button', { class: 'netbar update', type: 'button', 'data-k': 'updatebar', onclick: reloadApp },
-    icon('refresh', 14) as unknown as Node, h('span', {}, t('update_ready'), ' · ', h('b', {}, t('update_reload'))));
+  return !updateReady || !B.out ? null : nw().pill();
 }
 /** Leads of the current space: its connected agents whose plugin is behind and will not update by itself (protocol/plugin.ts
  *  stuckOf), with why; the admin gets a link to Settings › Agents. Same place as the pill above (they win while shown). */
 function agentbar() {
-  const space = S.view.kind === 'now' || S.view.kind === 'newspace' ? null : S.view.id;
+  const space = !('id' in S.view) ? null : S.view.id;
   if (!B.out || !space || !S.trusted.has(space)) return null;
   const stuck = stuckAgents(S.presence.get(space));
   if (!stuck.length) return null;
@@ -753,6 +945,11 @@ async function connect() {
     conn.failed();
   };
 }
+/** A conversation I may no longer see (turned private without me): gone from the lists, closed if on screen. */
+function dropThread(id: string) {
+  S.threads.delete(id); S.msgs.delete(id); S.loaded.delete(id);
+  if (S.sel === id) S.sel = null;
+}
 function upsertThread(f: PublicThread) { if (f.memoryReview) return; if (f.title === DELETED_TITLE) f = { ...f, title: t('msg_deleted') }; const cur = S.threads.get(f.id); if (!cur || f.version > cur.version) S.threads.set(f.id, f); }
 function upsertMsg(m: Message) {
   if (!S.msgs.has(m.thread)) S.msgs.set(m.thread, new Map());
@@ -760,8 +957,8 @@ function upsertMsg(m: Message) {
   if (cur?.rev && m.rev && m.rev < cur.rev) return; // broadcast of an older edit arriving late
   S.msgs.get(m.thread)!.set(m.id, m);
 }
-function upsertLock(l: AgentLock) { const n = normalizeLock(l); upsertVersioned(S.locks, lockKey(n), n); }
-function upsertResource(r: ResourceLock) { upsertVersioned(S.resources, resourceKey(r), r); }
+function upsertLock(l: AgentLock) { upsertVersioned(S.locks, lockKey(l), l); }
+function upsertAction(r: ActionLock) { upsertVersioned(S.actions, actionKey(r), r); }
 function upsertPin(p: Pin) { const cur = S.pins.get(p.thread); if (!cur || cur.at < p.at) S.pins.set(p.thread, p); }
 // Personal pin: applied right away, confirmed by the hub (pin.updated to our own connections only).
 // Client clock for the `at` guards (pins, reactions): strictly increasing, even on a double click.
@@ -806,29 +1003,32 @@ function onFrame(f: HubFrame) {
     if (f.me) S.me = f.me;
     presSent = 'active'; presenceTick(); // a new subscription starts active hub-side: re-send away if we are
     watchSent = null; // a new subscription has no watched conversation hub-side: syncWatch sends it again at the render
-    S.mySpaces = new Set(f.spaces); S.spaces = f.list ?? f.spaces.map(id => ({ id, name: id })); S.admin = !!f.admin; S.mutes = mutesOf(f.list ?? []); if (S.admin) SU?.start();
+    S.mySpaces = new Set(f.spaces); S.spaces = f.list ?? f.spaces.map(id => ({ id, name: id })); S.admin = !!f.admin; S.create = !S.admin && f.create === true; S.mutes = mutesOf(f.list ?? []); if (S.admin) SU?.start();
+    void sg().load(); // my groups of spaces (client/src/mygroupsview.ts): another device may have changed them
+    void nh().refresh(); // the bell's dot: what rang while away
     mem().pendingFrom(f.list ?? []);
     // Route opened before the answer (refresh): space we are not a member of, or admin page without the role.
-    if (S.view.kind === 'newspace' ? !S.admin : S.view.kind !== 'now' && (!S.mySpaces.has(S.view.id) || ((S.view.kind === 'settings' || S.view.kind === 'workflow') && !spaceAdmin(S.view.id)))) { S.view = { kind: 'now' }; S.sel = null; S.jump = null; }
+    if (S.view.kind === 'platform' ? !S.admin : S.view.kind === 'newspace' ? !S.admin && !S.create : S.view.kind !== 'now' && (!S.mySpaces.has(S.view.id) || ((S.view.kind === 'settings' || S.view.kind === 'workflow') && !spaceAdmin(S.view.id)))) { S.view = { kind: 'now' }; S.sel = null; S.jump = null; }
     for (const sp of f.spaces) send({ type: 'sync', space: sp });
     syncPush(); // every connection: refreshes this device's subscription (or drops it if alerts are off)
   }
   else if (f.type === 'member.saved') { lg().profileSaved(f.client_id); st().memberSaved(f); } // the admin's edit of an invitee (Settings › Members)
+  else if (XP?.frame(f)) { /* Settings › Export: an export ended (client/src/exportview.ts) */ }
   else if (st().frame(f)) { /* Settings: admin data, saves, invitations, pilots, routines, Radar config (client/src/settingsview.ts) */ }
   else if (wf().frame(f)) { /* workflow editor: answers and errors (client/src/workflowview.ts) */ }
   else if (rd().frame(f)) { /* Radar view (client/src/radarview.ts) */ }
   else if (f.type === 'profile.saved') { lg().profileSaved(f.client_id); }
   else if (f.type === 'error' && f.ref && lg().profileRefused(f.ref, f.code)) { /* error shown in the dialog */ }
   else if (f.type === 'error' && f.ref && f.ref === S.editing?.cid) { const th = S.threads.get(S.editing.thread); S.editing = null; editHint(f.code, th ? cap(th.owner) : ''); }
-  else if (f.type === 'synced') { onSynced(B, f.space); for (const m of mods()) if (!m.module || modOn(f.space, m.module)) m.synced(f.space); ap().appletN.set(f.space, f.applets ?? 0); if (f.presence) S.presence.set(f.space, f.presence); if (f.lastSeen) S.lastSeen.set(f.space, f.lastSeen); f.threads.forEach(upsertThreadAlert); if (S.sel === generalId(f.space)) loadHistory(S.sel); syncSeen(f.space, f.threads, f.seen ?? []); S.people.set(f.space, f.people ?? []); S.github.set(f.space, f.github ?? null); S.repos.set(f.space, f.repos ?? []); (f.pins ?? []).forEach(upsertPin); (f.locks ?? []).forEach(upsertLock);
-    (f.resources ?? []).forEach(upsertResource); S.parallel.set(f.space, f.parallel ?? DEFAULT_PARALLEL); onPage(S.paging, f.space, f.cursor ?? null);
+  else if (f.type === 'synced') { onSynced(B, f.space); fs().synced(f.space); for (const m of mods()) if (!m.module || modOn(f.space, m.module) || m.offShown) m.synced(f.space); ap().appletN.set(f.space, f.applets ?? 0); if (f.presence) S.presence.set(f.space, f.presence); if (f.lastSeen) S.lastSeen.set(f.space, f.lastSeen); f.threads.forEach(upsertThreadAlert); if (S.sel === generalId(f.space)) loadHistory(S.sel); syncSeen(f.space, f.threads, f.seen ?? []); S.people.set(f.space, f.people ?? []); S.github.set(f.space, f.github ?? null); S.repos.set(f.space, f.repos ?? []); (f.pins ?? []).forEach(upsertPin); (f.locks ?? []).forEach(upsertLock);
+    (f.actions ?? []).forEach(upsertAction); S.parallel.set(f.space, f.parallel ?? DEFAULT_PARALLEL); onPage(S.paging, f.space, f.cursor ?? null);
     S.driver.set(f.space, f.driver ?? 'briefling'); if (f.mergeColumn) S.mergeCol.set(f.space, f.mergeColumn); else S.mergeCol.delete(f.space); S.workCols.set(f.space, f.workColumns ?? []); if (f.trusted) S.trusted.add(f.space); else S.trusted.delete(f.space); S.contributors.set(f.space, f.contributors ?? []); if (f.wakeAgent) S.wakeAgent.set(f.space, f.wakeAgent); else S.wakeAgent.delete(f.space);
     if (f.trusted && !ex().by.has(f.space)) void ex().list(f.space, true); // Your turn: exchanges ours for 3 days (no push)
     S.flow.set(f.space, new Map((f.flow ?? []).map(x => [x.agent, x]))); }
   else if (f.type === 'flowstate') { S.flow.set(f.space, new Map(f.agents.map(x => [x.agent, x]))); S.flowTasks.set(f.space, f.tasks); }
   else if (f.type === 'flowstate.paused') { for (const [k, e] of S.flowPause) if (e.cid === f.client_id) S.flowPause.delete(k); }
   else if (f.type === 'error' && f.ref && [...S.flowPause.values()].some(e => e.cid === f.ref)) { const e = [...S.flowPause.values()].find(e => e.cid === f.ref)!; e.cid = ''; e.err = errText(f.code); }
-  else if (f.type === 'labels') { if (S.labelPick?.cid === f.client_id) S.labelPick.labels = f.labels; }
+  else if (f.type === 'labels') { if (S.labelPick?.cid === f.client_id) { S.labelPick.labels = f.labels; S.labelPick.columns = f.columns; } }
   else if (f.type === 'error' && f.ref && f.ref === S.labelPick?.cid) { S.labelPick.err = errText(f.code); }
   else if (f.type === 'details') { const e = S.details.get(f.details.thread); if (e?.cid === f.client_id) Object.assign(e, { data: f.details, err: '' }); }
   else if (f.type === 'details.prs') { const e = S.details.get(f.thread); if (e?.cid === f.client_id) e.prs = { prs: f.prs, errors: f.errors }; }
@@ -874,9 +1074,9 @@ function onFrame(f: HubFrame) {
     }
     else if (f.event === 'thread.status') {
       const k = statusKey(f.data.thread, f.data.agent ?? S.threads.get(f.data.thread)?.owner ?? ''), cur = S.status.get(k);
-      if (!cur || cur.rev < f.data.rev) S.status.set(k, { text: f.data.text, rev: f.data.rev, since: f.data.since, steps: f.data.steps, recent: f.data.recent });
+      if (!cur || cur.rev < f.data.rev) S.status.set(k, { text: f.data.text, rev: f.data.rev, since: f.data.since, steps: f.data.steps, recent: f.data.recent, recentAt: f.data.recentAt });
     }
-    else if (f.event === 'message.created' || f.event === 'message.updated') { upsertMsg(f.data); voiceOnMessage(f.data); voiceOnLine(f.data);
+    else if (f.event === 'message.created' || f.event === 'message.updated') { upsertMsg(f.data); voiceOnMessage(f.data); voiceMode.onMessage(f.data, f.event === 'message.created'); voiceOnLine(f.data);
       if (f.data.deleted && S.editing?.msg === f.data.id) { S.editing = null; editHint('deleted', ''); } /* deleted from another tab */
       if (f.event === 'message.created') { if (f.data.author.kind === 'human') noteTyping(S.typing, f.data.thread, f.data.author.id, true, Date.now()); agentActive(S.undelivered, f.data.thread, { author: f.data.author }); alertMessage(f.data, f.notify); } if (f.data.author.kind === 'system' && f.data.author.id === 'briefling') labelDone(f.data.thread); }
     else if (f.event === 'message.deleted') { const ms = S.msgs.get(f.data.thread); for (const id of f.data.ids) ms?.delete(id); }
@@ -889,13 +1089,17 @@ function onFrame(f: HubFrame) {
     else if (f.event === 'github.updated') S.github.set(f.data.space, f.data);
     else if (f.event === 'pin.updated') upsertPin(f.data);
     else if (f.event === 'mute.updated') applyMute(S.mutes, f.data);
+    else if (sg().event(f)) { /* spacegroups.updated (client/src/mygroupsview.ts) */ }
+    else if (ac().frame(f)) { /* agentcard.updated (client/src/agentcardsview.ts) */ }
     else if (f.event === 'typing.updated') { noteTyping(S.typing, f.data.thread, f.data.who, !!f.data.off, Date.now()); if (!f.data.off) setTimeout(render, TYPING_TTL_MS + 50); }
     else if (f.event === 'seen.updated') { if (mergeMarks(seen, f.data.marks ?? [])) saveSeen(); }
     else if (f.event === 'reaction.updated') upsertReaction(f.data);
     else if (f.event === 'lock.updated') upsertLock(f.data);
-    else if (f.event === 'resource.updated') upsertResource(f.data);
+    else if (f.event === 'action.updated') upsertAction(f.data);
     else if (f.event === 'space.updated') onSpaceUpdated(f.data);
+    else if (f.event === 'thread.hidden') dropThread(f.data.thread); // turned private without me (client/src/privateview.ts)
     else if (f.event === 'flowstate.updated') onFlowState(f.data.space, f.data.state);
+    else if (fs().frame(f)) { /* « Premiers pas » ticked by the hub (client/src/firststepsview.ts) */ }
     else if (mods().some(m => m.frame(f))) { /* a module's event (client/src/modules.ts) */ }
   } else return;
   render();
@@ -904,12 +1108,16 @@ function onFrame(f: HubFrame) {
 let MODS: ClientModule[] | null = null, KIT: UiKit | null = null;
 /** Standalone server (local token or OIDC): its update from npm, for the admins (client/src/serverupdate.ts). */
 let SU: ReturnType<typeof serverUpdateModule> | null = null;
+let XP: ReturnType<typeof exportModule> | null = null;
 /** The kit lent to the modules: it reads state and helpers defined across this file (built once, on first use). */
 function kitOf(): UiKit {
   return KIT ??= { h, icon, t, tn, render, request, errText, me: () => S.me, people: sp => S.people.get(sp) ?? [], spaceName, menuBtn, cardBand, go,
     open: (space, view) => { S.view = { kind: view, id: space }; S.sel = null; S.drawer = false; render(); },
     send, post: f => { if (ws?.readyState !== WebSocket.OPEN) return false; ws.send(JSON.stringify({ v: 2, ...f })); return true; },
-    since, ago, personAvatar, withIcon, personName, trusted: sp => S.trusted.has(sp), threadTitle: id => S.threads.get(id)?.title, thread: id => S.threads.get(id), goMessage, modOn };
+    since, ago, personAvatar, withIcon, personName,
+    presenceAvatar: (p, space) => h('span', { class: `avatar ${avatarClass({ kind: p.kind, id: p.id })}`, 'aria-hidden': 'true' }, face(p.avatar ?? '', p.name),
+      presDot(dotOf({ id: p.id, kind: p.kind }, S.presence.get(space)))),
+    trusted: sp => S.trusted.has(sp), threadTitle: id => S.threads.get(id)?.title, thread: id => S.threads.get(id), goMessage, modOn, isAdmin: spaceAdmin };
 }
 /** Built on first use: the modules read state and helpers defined across this file. */
 function mods(): ClientModule[] {
@@ -924,17 +1132,33 @@ function mods(): ClientModule[] {
   LIN = lineageModule(kit, openIn);
   EX = exchangesModule(kit, admin, opened, view => { S.view = view; S.sel = null; });
   CD = cardsModule(kit, S, { spaceAdmin, open, goThread, chip, archivedTip, richText, mdOpts, who, ghLink, kindIc, dirty: () => st().dirty(), unread, shown, label, pressAttrs, cardMenu,
-    familyIndent, messageEl, avatarClass, face, authorDot, fullDate, hhmm });
-  AP = appletsModule(kit, S, { open, pendings, addFiles, fmtSize, urlFor, md: (text, space) => renderMarkdown(text, x => richText(x, space), mdOpts(space)) });
+    familyIndent, messageEl, avatarClass, face, authorDot, fullDate, hhmm, answeredByEl });
+  AP = appletsModule(kit, S, { open, pendings, addFiles, fmtSize, urlFor, md: (text, space) => renderMarkdown(text, x => richText(x, space), mdOpts(space)),
+    capsWarn: (space, agent) => { const miss = lacking(capsOf(agent, S.presence.get(space)), NEEDS.applet);
+      return miss?.length ? t('cap_warn_applet', { agent: cap(agent), list: miss.map(f => t(`cap_${f}` as Key).toLowerCase()).join(', ') }) : null; } });
   const machine = cfg.local || oidc ? machineModule(kit, () => oidc ? readTokens()?.access ?? null : localToken(localStorage)) : null;
   SU = cfg.local || oidc ? serverUpdateModule(kit, () => oidc ? readTokens()?.access ?? null : localToken(localStorage), () => S.admin) : null;
-  ST = settingsModule(kit, S, { spaceAdmin, open, mem, wf, aboutAskEl: CD.aboutAskEl, avatarField, pickAvatar, presDot, whenShort, openMember: p => lg().openMember(p),
-    ...(machine ? { machine: (sp: string) => machine.el(sp) } : {}), oidc: !!oidc });
+  // Settings › Export: the zip ends in the background; out of that tab (or tab hidden) a notification says it is ready.
+  XP = exportModule(kit, { lang, onDone: x => {
+    const here = S.view.kind === 'settings' && S.view.id === x.space && S.view.tab === 'export' && document.visibilityState === 'visible';
+    if (here || !alerts.on || notifPerm() !== 'granted') return;
+    try {
+      const n = new Notification(t(x.state === 'ready' ? 'ex_notif_ready' : 'ex_notif_failed'), { body: spaceName(x.space), tag: `export:${x.id}`, silent: true });
+      n.onclick = () => { window.focus(); n.close(); S.view = { kind: 'settings', id: x.space, tab: 'export' }; S.sel = null; render(); };
+    } catch { /* browser requiring a service worker: the list in Settings › Export still shows it */ }
+  } });
+  PFM = platformModule(kit, { pilots: pilotsModule(kit), go: (tab, item) => { S.view = { kind: 'platform', ...(tab !== 'requests' ? { tab, ...(item ? { item } : {}) } : {}) }; render(); } });
+  ST = settingsModule(kit, S, { spaceAdmin, open, exporter: XP, agentAsks: { el: sp => ma().asksEl(sp) }, mem, wf, aboutAskEl: CD.aboutAskEl, avatarField, pickAvatar, presDot, whenShort, openMember: p => lg().openMember(p), agentCard: (sp, agent) => ac().settingsEl(sp, agent),
+    ...(machine ? { machine: (sp: string) => machine.el(sp) } : {}), oidc: !!oidc, gitlab: gitlabModule(kit, () => S.admin),
+    // Attached: the poller's first read already came (github.updated); the Settings' « board » flag and the repos follow
+    // with a fresh subscribe and admin list. Detached: no Board entry any more.
+    ghproject: ghprojectModule(kit, (sp, p) => { if (!p) S.github.set(sp, null); send({ type: 'subscribe' }); kit.post({ type: 'admin.spaces' }); }) });
   RD = radarModule(kit, admin, opened, goThread, ST.radarCfgBy);
   WFE = workflowEditor(kit, spaceAdmin, space => { S.view = { kind: 'workflow', id: space }; S.sel = null; render(); });
   const markOf = (f: PublicThread) => rowMark(f, shown(f));
   RC = recentsModule(kit, { threads: () => S.threads.values(), unread, mark: markOf, sel: () => S.sel, narrow,
     active: f => { const m = markOf(f); return m === 'run' || m === 'you' || m === 'wait'; },
+    forMe: f => concernsMe(f, { id: S.me, turn: mine }),
     label: f => CD!.rowLabel(f, markOf(f)), say: f => archivedTip(f) ?? chip(f)?.textContent ?? label(shown(f)),
     go: goRecent, newTopic: sp => { S.drawer = false; S.view = { kind: 'lounge', id: sp }; open('new'); },
     more: sp => hasMore(S.paging, sp), loadMore });
@@ -942,11 +1166,37 @@ function mods(): ClientModule[] {
   return MODS = [remindersModule(kit), LD, MEM];
 }
 let WFE: WorkflowEditor | null = null;
+/** « Premiers pas » at the top of the Bar and the menu's « Relaunch the tutorial » (client/src/firststepsview.ts). */
+let FS: FirstStepsModule | null = null;
+const fs = (): FirstStepsModule => FS ??= firstStepsModule(kitOf(), {
+  agentOn: sp => (S.people.get(sp) ?? []).some(p => p.kind === 'agent' && !p.gone && dotOf(p, S.presence.get(sp)) === 'active'),
+  admin: spaceAdmin,
+  go: (sp, where) => { S.drawer = false; S.err = '';
+    if (where === 'lounge') { goEntry({ kind: 'lounge', id: sp }); render(); setTimeout(() => (document.querySelector('.list.feed .composer textarea, .list.feed textarea') as HTMLTextAreaElement | null)?.focus()); return; }
+    S.view = { kind: 'settings', id: sp, tab: where }; S.sel = null; render(); },
+  fail: text => { S.err = text; render(); },
+  topic: (sp, id) => { S.drawer = false; S.err = ''; S.view = { kind: 'lounge', id: sp }; open(id); } });
 /** Pending leads (client/src/leadsview.ts): its view is a module, its « We had talked about it » goes under an agent's reply. */
 let LD: ReturnType<typeof leadsModule> | null = null;
+// « Reply » to one message (client/src/replyview.ts): its button, banner and quote.
+let RP: ReturnType<typeof replyModule> | null = null;
+const rp = () => RP ??= replyModule(kitOf(), { who, iconBtn, sheetRow, closeSheet: () => { S.menu = null; },
+  flash: (el, id) => { S.flash = id; el.classList.add('flash'); window.setTimeout(() => { el.classList.remove('flash'); if (S.flash === id) { S.flash = ''; render(); } }, 2600); } });
 /** Actions on the lines « Next » of the summary card (client/src/nextstepsview.ts); the long press opens them in the sheet. */
 let NS: ReturnType<typeof nextStepsView> | null = null;
 const ns = () => NS ??= nextStepsView(kitOf(), { press: (thread, i) => pressAttrs({ kind: 'next', thread, id: String(i) }), goThread });
+/** Person card (client/src/personcardview.ts): a click on an author, a presence row, the working line or an @ chip. */
+let PC: PersonCardModule | null = null;
+const pcard = (): PersonCardModule => PC ??= personCardModule(kitOf(), { threads: () => S.threads.values(), narrow, go: goRecent, face,
+  finished: f => finishedMark(rowMark(f, shown(f))), running: f => shown(f) === 'run',
+  role: (p, sp) => personRole(p.id, p.kind === 'agent' ? sp : undefined), avatarClass: p => avatarClass(p),
+  opened: () => { S.presOpen = ''; S.menu = null; }, idCard: (agent, space) => ac().personEl(space, agent) });
+/** Identity cards of the agents (client/src/agentcardsview.ts): person card and Settings › Agents. */
+let AC: AgentCardsModule | null = null;
+const ac = (): AgentCardsModule => AC ??= agentCardsModule(kitOf(), cap);
+/** « Assign to <agent> » of a GitLab issue thread (client/src/assign.ts). */
+let AS: AssignModule | null = null;
+const asg = (): AssignModule => AS ??= assignModule(kitOf(), cap);
 let RC: RecentsModule | null = null;
 /** The Recents pane (Lounge header button) and the list of ⌘K with nothing typed. */
 const rc = (): RecentsModule => { mods(); return RC!; };
@@ -963,6 +1213,10 @@ let CD: Cards | null = null, AP: Applets | null = null;
 const cd = (): Cards => { mods(); return CD!; };
 const ap = (): Applets => { mods(); return AP!; };
 let ST: SettingsModule | null = null;
+let PFM: ReturnType<typeof platformModule> | null = null;
+/** The Platform page (client/src/platformview.ts, global admins): pilot requests, accounts, spaces. */
+const pf = () => { mods(); return PFM!; };
+let pfShown = false; // the Platform page was on screen at the last render: its lists are read again on every entry
 /** The Settings pages (admin route): main.ts reaches them from the frames, the route and the Lounge's draft panel. */
 const st = (): SettingsModule => { mods(); return ST!; };
 let MEM: MemoryModule | null = null;
@@ -994,7 +1248,7 @@ function loadHistory(thread: string) { if (!S.loaded.has(thread) && (!isGeneralI
 const olderW = newTopWatch();
 function watchOlder() {
   // Root = the conversation's scroller; kept across renders (client/src/topsentinel.ts: the iPhone paging loop).
-  const m = document.querySelector('.conv .msgs > .older') as HTMLElement | null;
+  const m = document.querySelector('.conv .msgs > .sc-in > .older') as HTMLElement | null;
   watchTop(olderW, m, m?.closest('.msgs') ?? null, () => loadOlder(m!.dataset.thread!));
 }
 function loadOlder(thread: string) {
@@ -1030,6 +1284,7 @@ function h(tag: string, attrs: Record<string, any> = {}, ...kids: Child[]): HTML
 const ICONS: Record<string, string[]> = {
   reminder: ['M13 5h8', 'M13 12h8', 'M13 19h8', 'm3 17 2 2 4-4', 'm3 7 2 2 4-4'],
   calendar: ['M8 2v4', 'M16 2v4', 'M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z', 'M3 10h18'],
+  routine: ['M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8', 'M21 3v5h-5'],
   sun: ['M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8z', 'M12 2v2', 'M12 20v2', 'm4.93 4.93 1.41 1.41', 'm17.66 17.66 1.41 1.41', 'M2 12h2', 'M20 12h2', 'm6.34 17.66-1.41 1.41', 'm19.07 4.93-1.41 1.41'],
   bell: ['M10.268 21a2 2 0 0 0 3.464 0', 'M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326'],
   bellOff: ['M10.268 21a2 2 0 0 0 3.464 0', 'M17 17H4a1 1 0 0 1-.74-1.673C4.59 13.956 6 12.499 6 8a6 6 0 0 1 .258-1.742', 'm2 2 20 20', 'M8.668 3.01A6 6 0 0 1 18 8c0 2.687.77 4.653 1.707 6.05'],
@@ -1047,6 +1302,32 @@ const ICONS: Record<string, string[]> = {
   // Sidebar: Now, space, Board, Lounge (replaces the ☕ emoji); Later reuses `later`, Closed reuses `archive`.
   inbox: ['M22 12h-6l-2 3h-4l-2-3H2', 'M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z'],
   folder: ['M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'],
+  // groups of spaces (client/src/mygroupsview.ts): the default group icon, « Put in a group », « Take out » / « Dissolve »
+  folders: ['M20 17a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3.9a2 2 0 0 1-1.69-.9l-.81-1.2a2 2 0 0 0-1.67-.9H8a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2Z', 'M2 8v11a2 2 0 0 0 2 2h14'],
+  folderPlus: ['M12 10v6', 'M9 13h6', 'M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'],
+  // ⠿ handle of « Reorganize » (lucide grip-vertical 0.460.0, ISC; its circles as paths)
+  gripVertical: ['M8 5a1 1 0 1 0 2 0a1 1 0 1 0 -2 0', 'M8 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0', 'M8 19a1 1 0 1 0 2 0a1 1 0 1 0 -2 0', 'M14 5a1 1 0 1 0 2 0a1 1 0 1 0 -2 0', 'M14 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0', 'M14 19a1 1 0 1 0 2 0a1 1 0 1 0 -2 0'],
+  folderMinus: ['M9 13h6', 'M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'],
+  // Space icons (protocol/spaceicon.ts SPACE_ICONS), lucide-static 0.460.0 (ISC); circles and rects as paths.
+  bookOpen: ['M12 7v14', 'M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z'],
+  briefcase: ['M16 20V4a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16', 'M4 6h16a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2z'],
+  building2: ['M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z', 'M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2', 'M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2', 'M10 6h4', 'M10 10h4', 'M10 14h4', 'M10 18h4'],
+  camera: ['M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z', 'M9 13a3 3 0 1 0 6 0a3 3 0 1 0 -6 0'],
+  cloud: ['M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z'],
+  droplet: ['M12 22a7 7 0 0 0 7-7c0-2-1-3.9-3-5.5s-3.5-4-4-6.5c-.5 2.5-2 4.9-4 6.5C6 11.1 5 13 5 15a7 7 0 0 0 7 7z'],
+  flaskConical: ['M10 2v7.527a2 2 0 0 1-.211.896L4.72 20.55a1 1 0 0 0 .9 1.45h12.76a1 1 0 0 0 .9-1.45l-5.069-10.127A2 2 0 0 1 14 9.527V2', 'M8.5 2h7', 'M7 16h10'],
+  globe: ['M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0', 'M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20', 'M2 12h20'],
+  graduationCap: ['M21.42 10.922a1 1 0 0 0-.019-1.838L12.83 5.18a2 2 0 0 0-1.66 0L2.6 9.08a1 1 0 0 0 0 1.832l8.57 3.908a2 2 0 0 0 1.66 0z', 'M22 10v6', 'M6 12.5V16a6 3 0 0 0 12 0v-3.5'],
+  heart: ['M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z'],
+  house: ['M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8', 'M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'],
+  leaf: ['M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z', 'M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12'],
+  music: ['M9 18V5l12-2v13', 'M3 18a3 3 0 1 0 6 0a3 3 0 1 0 -6 0', 'M15 16a3 3 0 1 0 6 0a3 3 0 1 0 -6 0'],
+  palette: ['M13 6.5a0.5 0.5 0 1 0 1 0a0.5 0.5 0 1 0 -1 0', 'M17 10.5a0.5 0.5 0 1 0 1 0a0.5 0.5 0 1 0 -1 0', 'M8 7.5a0.5 0.5 0 1 0 1 0a0.5 0.5 0 1 0 -1 0', 'M6 12.5a0.5 0.5 0 1 0 1 0a0.5 0.5 0 1 0 -1 0', 'M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z'],
+  plane: ['M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z'],
+  rocket: ['M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z', 'm12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z', 'M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0', 'M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5'],
+  star: ['M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z'],
+  wrench: ['M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z'],
+  zap: ['M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z'],
   bot: ['M12 8V4H8', 'M6 8h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z', 'M2 14h2', 'M20 14h2', 'M15 13v2', 'M9 13v2'],
   dollar: ['M12 2v20', 'M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6'],
   chart: ['M3 3v16a2 2 0 0 0 2 2h16', 'M18 17V9', 'M13 17V5', 'M8 17v-3'],
@@ -1115,6 +1396,7 @@ const ICONS: Record<string, string[]> = {
   pencil: ['M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z', 'm15 5 4 4'], // edit profile
   messageSquarePlus: ['M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z', 'M12 8v6', 'M9 11h6'],
   x: ['M18 6 6 18', 'm6 6 12 12'], // close the image viewer
+  reply: ['m9 17-5-5 5-5', 'M20 18v-2a4 4 0 0 0-4-4H4'], // lucide reply (ISC)
   monitor: ['M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z', 'M8 21h8', 'M12 17v4'], // agent web preview (Lucide monitor)
   smartphone: ['M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z', 'M12 18h.01'],
   // install page of an applet (client/src/installview.ts): the browsers' own menu glyphs (Lucide share, square-plus, ellipsis-vertical)
@@ -1135,9 +1417,24 @@ const STATE_ICON: Record<ThreadState, string> = { you: 'you', run: 'run', wait: 
 let calmOpen = true;
 // Answered question: only the answer, as a past-tense status line (« Approved », « Denied ») after a green tick or a red
 // cross; no pill, no button look, the other options are not shown.
-function askDoneEl(options: readonly string[], answer: string): HTMLElement {
-  const d = askDone(options, answer);
-  return h('div', { class: `opts done ${d.ok ? 'ok' : 'no'}` }, icon(d.ok ? 'check' : 'x', 15), h('span', { class: 'past' }, 'past' in d ? t(d.past) : d.text));
+// Under it, who answered and when (« by Hugo · 10:42 », full date in the tooltip): the hub keeps the answer's author.
+function askDoneEl(options: readonly string[], ans: Message): DocumentFragment {
+  const d = askDone(options, ans.text), f = document.createDocumentFragment();
+  f.append(h('div', { class: `opts done ${d.ok ? 'ok' : 'no'}` }, icon(d.ok ? 'check' : 'x', 15), h('span', { class: 'past' }, 'past' in d ? t(d.past) : d.text)),
+    answeredByEl(ans));
+  return f;
+}
+/** A command approval the space's setting answered: the past choice and « auto · set by <admin> ». */
+function askAutoEl(options: readonly string[], ans: Message, auto: NonNullable<NonNullable<Message['ask']>['auto']>): DocumentFragment {
+  const d = askDone(options, ans.text), f = document.createDocumentFragment();
+  f.append(h('div', { class: `opts done ${d.ok ? 'ok' : 'no'}` }, icon(d.ok ? 'check' : 'x', 15), h('span', { class: 'past' }, 'past' in d ? t(d.past) : d.text)),
+    h('div', { class: 'ans-by', 'data-k': 'ans-auto', title: fullDate(ans.at) }, t(auto.mode === 'agent' ? 'apv_auto_agent' : 'apv_auto', { by: auto.by })));
+  return f;
+}
+/** « by <name> · <when> » line of an answered card (simple question and « To decide »). */
+function answeredByEl(ans: Message): HTMLElement {
+  const name = ans.author.id === S.me ? t('you_lc') : who(ans);
+  return h('div', { class: 'ans-by', 'data-k': 'ans-by', title: fullDate(ans.at) }, t('answered_by', { who: name, when: answerWhen(ans.at, Date.now(), lang()) }));
 }
 
 function icon(name: string, size = 16): SVGSVGElement {
@@ -1157,12 +1454,17 @@ function cup(): SVGSVGElement {
 }
 /** Icon + text on one line (titles, breadcrumb): replaces the emojis of the interface. */
 const withIcon = (name: string, text: string, size = 14) => h('span', { class: 'with-ic' }, icon(name, size) as unknown as Node, text);
+/** Same as a click on the space in the sidebar (⌘1…9, ⌘P, ⌘K's chips). */
+const goSpaceSide = (id: string) => { S.drawer = false; goEntry({ kind: 'lounge', id }); };
 const { openPalette, paletteEl } = paletteModule(kitOf(), S, P, { rc, goRecent, upsertThread, loadHistory, walkBack, who,
-  profileOn: () => lg().profileOn(), closeProfile: () => lg().closeProfile(), viewerOn: () => !!vw.viewer });
-// Desktop shortcuts (client/src/shortcutsview.ts): recents switcher (Ctrl/⌥ Tab), ⌘1…9 spaces, ⌘/ help.
-const SC = shortcutsModule(kitOf(), { sel: () => S.sel, goRecent, goSpace: id => { S.drawer = false; goEntry({ kind: 'lounge', id }); },
-  spaces: () => { const g = barGroups(S.view.kind === 'now' || S.view.kind === 'newspace' ? null : S.view.id); return [...g.active, ...g.inactive, ...g.muted].map(s => s.id); },
-  rc, busy: () => P.open || lg().profileOn() || !!vw.viewer });
+  profileOn: () => lg().profileOn(), closeProfile: () => lg().closeProfile(), viewerOn: () => !!vw.viewer,
+  spaceOrder: () => SC.order(), spaceStart: o => SC.start(o), goSpace: goSpaceSide, spaceIcon });
+// Desktop shortcuts (client/src/shortcutsview.ts): recents switcher (Ctrl/⌥ Tab), ⌘1…9 spaces, ⌘P space picker, ⌘/ help.
+const SC = shortcutsModule(kitOf(), { spaceIcon, sel: () => S.sel, goRecent, goSpace: goSpaceSide,
+  spaces: () => sg().flat(mySpaces(), mutedSet(S.mutes)),
+  space: () => !('id' in S.view) ? null : S.view.id,
+  badges: id => ({ you: [...S.threads.values()].filter(f => f.space === id && counted(f)).length, lounge: muted(id) ? 0 : loungeTopics(S.threads.values(), id).filter(unread).length }),
+  rc, busy: () => P.open || lg().profileOn() || acct().on() || !!vw.viewer });
 /** Icon button: the label stays in the tooltip and for screen readers. */
 const iconBtn = (name: string, text: string, onclick: (e: Event) => void, extra: Record<string, any> = {}) =>
   h('button', { class: 'btn ic', type: 'button', title: text, 'aria-label': text, onclick, ...extra }, icon(name) as unknown as Node);
@@ -1208,6 +1510,7 @@ function msgTools(m: Message) {
   return h('div', { class: `m-tools ${S.picker === m.id ? 'open' : ''}` },
     ...QUICK.map(e => h('button', { class: 'btn ic emo', type: 'button', title: t('react_with', { emoji: e }), onclick: () => react(m, e) }, e)),
     iconBtn('react', t('add_reaction'), (e: Event) => togglePicker(e, m)),
+    rp().button(m),
     linkBtn(`m:${m.id}`, copyUrl(m.thread, m.id), 'link_msg'),
     isGeneralId(m.thread) ? iconBtn('messageSquarePlus', t('reply_topic'), (e: Event) => { e.stopPropagation(); replyAsTopic(m); }, { class: 'btn ic reply-topic' }) : null,
     sendAgentOf(m) ? iconBtn('bot', t('send_to_agent', { agent: cap(sendAgentOf(m)!) }), (e: Event) => { e.stopPropagation(); replyAsTopic(m, true); }, { class: 'btn ic send-agent' }) : null,
@@ -1236,7 +1539,9 @@ document.addEventListener('pointerdown', () => press.touchStart(), true);
 // The click a fired press may produce must not open the card under the sheet.
 document.addEventListener('click', (e) => { if (press.swallow()) { e.preventDefault(); e.stopPropagation(); } }, true);
 function pressAttrs(menu: NonNullable<typeof S.menu>) {
-  const fire = () => { S.menu = menu; S.picker = ''; navigator.vibrate?.(10); render(); };
+  return pressFire(() => { S.menu = menu; S.picker = ''; navigator.vibrate?.(10); render(); });
+}
+function pressFire(fire: () => void) {
   return {
     onpointerdown: (e: PointerEvent) => { if (e.pointerType === 'touch' && e.isPrimary) press.down(e.clientX, e.clientY, fire); },
     onpointermove: (e: PointerEvent) => press.move(e.clientX, e.clientY),
@@ -1245,6 +1550,16 @@ function pressAttrs(menu: NonNullable<typeof S.menu>) {
     oncontextmenu: (e: Event) => { if (press.touching()) { e.preventDefault(); press.fireNow(); } },
   };
 }
+/** Context menu of a sidebar row (space, group of spaces): right click with a mouse (at the pointer), long press on touch
+ *  (bottom sheet). Through on(), never as properties: patch() hands over only on() handlers. */
+function menuOn(el: HTMLElement, open: (x?: number, y?: number) => void) {
+  const p = pressFire(() => { S.menu = null; navigator.vibrate?.(10); open(); });
+  for (const [k, fn] of Object.entries(p)) if (k !== 'oncontextmenu') on(el, k.slice(2), fn);
+  on(el, 'contextmenu', (e: MouseEvent) => { e.preventDefault(); if (press.touching()) press.fireNow(); else { S.menu = null; S.picker = ''; open(e.clientX, e.clientY); } });
+}
+/** Personal groups of spaces in the sidebar (client/src/mygroupsview.ts). */
+let SGM: MyGroupsModule | null = null;
+const sg = (): MyGroupsModule => SGM ??= myGroupsModule({ ...kitOf(), tick, narrow, muted, toggleMute, menuOn });
 const sheetRow = (ic: string, text: string, onclick: () => void, disabled = false) =>
   h('button', { class: 'sheet-row', type: 'button', role: 'menuitem', disabled, onclick }, icon(ic, 20) as unknown as Node, h('span', {}, text));
 /** Bottom sheet of the long press: the card's pin/archive, or the message's reactions + copy. */
@@ -1260,10 +1575,6 @@ function sheet() {
     rows = cardActions({ pinned: pinned(f), archived: !!f.archived }).map(a =>
       a.kind === 'unarchive' ? sheetRow(a.kind, t('unarchive'), () => { S.menu = null; send({ type: 'action', thread: f.id, kind: a.kind, version: f.version }); render(); })
         : sheetRow('pin', a.kind === 'pin' ? t('pin_card') : t('unpin'), () => { S.menu = null; togglePin(f); render(); }));
-  } else if (m.kind === 'space') {
-    const name = spaceName(m.id);
-    title = name; head = [name];
-    rows = [sheetRow(muted(m.id) ? 'bell' : 'bellOff', t(muted(m.id) ? 'space_unmute' : 'space_mute', { space: name }), () => { S.menu = null; toggleMute(m.id); })];
   } else if (m.kind === 'next') {
     const f = S.threads.get(m.thread), st = S.summaries.get(m.thread)?.next_steps[Number(m.id)];
     const a = f && st ? ns().action(f, st) : null;
@@ -1282,6 +1593,7 @@ function sheet() {
     rows = [h('div', { class: 'sheet-emo', role: 'group', 'aria-label': t('add_reaction') }, ...REACTIONS.map(e =>
         h('button', { class: `btn ic emo ${mine.has(e) ? 'mine' : ''}`, type: 'button', title: t('react_with', { emoji: e }), 'aria-label': t('react_with', { emoji: e }),
           'aria-pressed': String(mine.has(e)), onclick: () => { S.menu = null; react(msg, e); render(); } }, e))),
+      rp().row(msg),
       isGeneralId(msg.thread) ? sheetRow('messageSquarePlus', t('reply_topic'), () => { S.menu = null; replyAsTopic(msg); render(); }) : null,
       sendAgentOf(msg) ? sheetRow('bot', t('send_to_agent', { agent: cap(sendAgentOf(msg)!) }), () => { S.menu = null; replyAsTopic(msg, true); render(); }) : null,
       msg.text.trim() && navigator.clipboard ? sheetRow('copy', t('copy_text'), () => { void navigator.clipboard.writeText(msg.text); close(); }) : null,
@@ -1326,12 +1638,12 @@ const backBtn = () => iconBtn('chevronLeft', t('back'), back, { class: 'btn ic m
 const paneClose = () => S.view.kind === 'lounge' ? iconBtn('x', t('pane_close'), () => open(null), { class: 'btn ic pane-x', 'data-k': 'pane-x' }) : null;
 
 // The agent's hand per space: up to Parallel.max threads at once (`holders`, 1 in strict mode), the other threads wait
-// for their turn in `queue`. Shared resources (ResourceLock): one holder thread each, parked threads in their queue.
+// for their turn in `queue`. Actions (ActionLock): up to N holder threads each, parked threads in their queue.
 const lockOf = (f: PublicThread) => f.kind === 'topic' ? null : S.locks.get(`${f.space}|${f.owner}`) ?? null;
 /** Place in the agent queue (1 = the next one), null if the thread is not waiting. */
 const queuePos = (f: PublicThread) => posIn(lockOf(f)?.queue, f.id);
-/** Resource the thread is parked on (hub state Waiting), with its place in that resource's queue. */
-const parked = (f: PublicThread) => parkedOn(S.resources.values(), f);
+/** Action the thread is parked on (hub state Waiting), with its place in that action's queue. */
+const parked = (f: PublicThread) => parkedOn(S.actions.values(), f);
 /** State shown: a queued or parked thread is "Waiting" (unless it is Your turn, filed away or in progress). */
 /** Your turn of other members (`people`, same rule as the push): the humans it waits on, null if it is mine. */
 const theirTurn = (f: PublicThread) => turnOf(f, S.me, S.people.get(f.space));
@@ -1347,17 +1659,17 @@ const shown = (f: PublicThread): ThreadState => ((queuePos(f) || parked(f)) && f
 const workCol = (f: PublicThread) => boardWorking(f, S.workCols.get(f.space));
 const titleOf = (id: string | null) => (id && S.threads.get(id)?.title) || t('another_thread');
 /** Titles of the threads holding the agent's hand, quoted ("another thread" when none is known). */
-const holderTitles = (l: AgentLock) => (l.holders.length ? l.holders : [null]).map(titleOf).map(quote).join(', ');
+const holderTitles = (l: { holders: string[] }) => (l.holders.length ? l.holders : [null]).map(titleOf).map(quote).join(', ');
 /** Why a Waiting thread waits (its place in the resource or agent queue): the Waiting chip's tooltip, not a line under
  *  the card (too much text in the list). */
 const queueText = (f: PublicThread) => {
   const p = parked(f);
-  if (p) return t('res_queue_line', { pos: ordinal(p.pos), resource: p.lock.resource, title: quote(titleOf(p.lock.holder)) });
+  if (p) return t('res_queue_line', { pos: ordinal(p.pos), resource: p.lock.action, title: holderTitles(p.lock) });
   const n = queuePos(f);
   return n ? t('queue_line', { pos: ordinal(n), agent: cap(f.owner), title: holderTitles(lockOf(f)!) }) : null;
 };
 /** Where the thread stands in its queue (agent or resource): the place shown in clear on its card. */
-const placeIn = (f: PublicThread) => placeOf(lockOf(f), S.resources.values(), f);
+const placeIn = (f: PublicThread) => placeOf(lockOf(f), S.actions.values(), f);
 /** « 1st in Milan's queue » on a list card (the tooltip alone never shows on a phone). */
 const placeChip = (f: PublicThread) => {
   const p = placeIn(f);
@@ -1369,7 +1681,10 @@ const turnChip = (ids: string[], space: string) => {
   return h('span', { class: 'chip c-wait c-their tip tip-below', 'data-tip': t('turn_of_tip', { names: l.all.join(', ') }) },
     l.more ? t('turn_of_more', { name: l.name, n: l.more }) : t('turn_of', { name: l.name }));
 };
-const chip = (f: PublicThread) => { if (agentDone(shown(f), f)) return doneChip(f); const to = theirTurn(f); if (to) return turnChip(to, f.space); if (workCol(f)) return colChip(f); if (bgWork(f)) return bgChip(f); const q = queueText(f); const run = f.state === 'run', names = run ? workingAgents(f).join(', ') : '';
+const chip = (f: PublicThread) => { if (agentDone(shown(f), f)) return doneChip(f); const to = theirTurn(f); if (to) return turnChip(to, f.space); if (workCol(f)) return colChip(f); if (bgWork(f)) return bgChip(f); const q = queueText(f); const run = f.state === 'run';
+  // Every agent of the turn gone from the presence: « disconnected », never a « working » that nothing backs.
+  const all = run ? workingAgents(f) : [], off = offAgents(all, S.presence.get(f.space)), on = all.filter(a => !off.includes(a)), names = on.join(', ');
+  if (run && !on.length && off.length) return h('span', { class: 'chip c-off', 'data-name': off.join(', ') }, icon('wifiOff', 12) as unknown as Node, h('span', { class: 'cw-full' }, t('chip_off', { agent: off.join(', ') })));
   // data-name: a phone thread header shows only the names (CSS ::after, so textContent stays the full text), the full text kept for screen readers.
   return h('span', { class: `chip c-${shown(f)}${q ? ' tip tip-below' : ''}`, 'data-tip': q, 'data-name': run ? names : undefined }, run && h('span', { class: 'pulse' }), run ? h('span', { class: 'cw-full' }, t('chip_working', { agent: names })) : rowStateLabel(f, shown(f))); };
 /** Quiet thread whose agent still runs work in the background: « In progress (background) », the goals in the tooltip. */
@@ -1384,11 +1699,11 @@ const threadLink = (id: string) => S.threads.has(id)
  *  The hub only accepts a trusted human. */
 function releaseBtn(f: PublicThread) {
   if (f.kind === 'topic') return null;
-  const l = lockOf(f), held = heldWithQueue(S.resources.values(), f);
+  const l = lockOf(f), held = heldWithQueue(S.actions.values(), f);
   const holds = !!(l?.holders.includes(f.id) && l.queue.length) || held.length > 0;
   const id = holds ? f.id : l && queuePos(f) && l.holders.length === 1 ? l.holders[0] : null;
   if (!id) return null;
-  const agent = cap(holds ? l?.agent ?? held[0]?.agent ?? f.owner : l!.agent);
+  const agent = cap(holds ? l?.agent ?? held[0]?.agents[held[0].holders.indexOf(f.id)] ?? f.owner : l!.agent);
   return iconBtn('unlock', t('release_title', { agent, title: quote(titleOf(id)) }), () => release(id, agent), { 'aria-label': t('release_btn', { agent }) });
 }
 /** Release from the header or a list card: same confirmation (only when the holder is mid-turn, read at click time). */
@@ -1416,8 +1731,8 @@ function lockLine(f: PublicThread) {
   const l = lockOf(f), n = queuePos(f), p = parked(f);
   const parts: (Node | string | null)[][] = [];
   if (p) {
-    const by = p.lock.holder;
-    parts.push([h('b', {}, t('res_wait_b')), h('code', {}, p.lock.resource),
+    const by = p.lock.holders[0];
+    parts.push([h('b', {}, t('res_wait_b')), h('code', {}, p.lock.action),
       !by ? t('res_wait_free') : S.threads.has(by) ? h('span', {}, t('res_wait_by'), threadLink(by)) : t('res_wait_by_unknown', { title: t('another_thread') }),
       t('res_wait_tail', { pos: ordinal(p.pos), agent: cap(f.owner) })]);
   }
@@ -1430,7 +1745,7 @@ function lockLine(f: PublicThread) {
   }
   if (l?.holders.includes(f.id) && l.queue.length) parts.push([h('b', {}, t('holder_b', { agent: cap(f.owner) })), tn('holder_tail', l.queue.length),
     l.queue.map(titleOf).map(quote).join(', ')]);
-  for (const r of heldWithQueue(S.resources.values(), f)) parts.push([h('b', {}, t('res_holder_b')), h('code', {}, r.resource), tn('res_holder_tail', r.queue.length),
+  for (const r of heldWithQueue(S.actions.values(), f)) parts.push([h('b', {}, t('res_holder_b')), h('code', {}, r.action), tn('res_holder_tail', r.queue.length),
     r.queue.map(titleOf).map(quote).join(', ')]);
   return parts.length ? h('div', { class: 'lockline', role: 'status' }, ...parts.flatMap((x, i) => i ? [' · ', ...x] : x)) : null;
 }
@@ -1450,7 +1765,12 @@ function workingEl(f: PublicThread) {
   const stop = f.stopping ? h('span', { class: 'w-stopping' }, t('stop_asked'))
     : S.trusted.has(f.space) ? h('button', { class: 'w-stop tip', type: 'button', 'data-tip': t('stop_turn_tip', { agent: all }), 'aria-label': t('stop_turn_tip', { agent: all }),
       onclick: () => send({ type: 'turn.stop', thread: f.id }) }, t('stop_turn')) : null;
+  const off = offAgents(agents, S.presence.get(f.space));
   const line = (a: string, last: boolean) => {
+    // Gone from the presence: said as such (no pulse, no activity), the Stop link kept for when it comes back.
+    if (off.includes(a)) return h('div', { class: 'working w-off', 'data-k': agents.length === 1 ? 'working' : `working:${a}`, role: 'status' }, icon('wifiOff', 14) as unknown as Node,
+      h('span', { class: 'w-who', ...pcard().trigger({ id: a, kind: 'agent' }, f.space) }, t('working_off', { agent: cap(a) })),
+      last && stop ? h('span', { class: 'w-sep', 'aria-hidden': 'true' }, '·') : null, last ? stop : null);
     const k = statusKey(f.id, a), st = S.status.get(k), plain = nontech(f.space), what = plain ? null : st?.text, end = last ? stop : null;
     const p = progressOf(st, Date.now()), meta = [p.min !== null ? t('w_min', { n: p.min }) : '', p.steps !== null ? tn('w_steps', p.steps) : ''].filter(Boolean).join(' · ');
     const n = plain ? feedOf(st?.recent, st?.text).length : st?.recent?.length ?? 0, open = n > 0 && S.feedOpen.has(k);
@@ -1459,7 +1779,7 @@ function workingEl(f: PublicThread) {
     const feedBtn = n ? h('button', { class: 'w-feed-btn', type: 'button', 'aria-expanded': String(open), title: t('w_feed_tip', { agent: cap(a) }),
       onclick: () => { if (!S.feedOpen.delete(k)) S.feedOpen.add(k); render(); } }, icon(open ? 'chevronDown' : 'chevronRight', 12) as unknown as Node, tn('w_feed', n)) : null;
     return h('div', { class: 'working', 'data-k': agents.length === 1 ? 'working' : `working:${a}`, role: 'status' }, h('span', { class: 'pulse' }),
-      h('span', { class: 'w-who' }, t(verb === 'work' ? 'working' : `working_${verb}`, { agent: cap(a) })), what ? h('span', { class: 'w-what' }, what) : null,
+      h('span', { class: 'w-who', ...pcard().trigger({ id: a, kind: 'agent' }, f.space) }, t(verb === 'work' ? 'working' : `working_${verb}`, { agent: cap(a) })), what ? h('span', { class: 'w-what' }, what) : null,
       meta ? h('span', { class: 'w-meta' }, meta) : null, feedBtn,
       end ? h('span', { class: 'w-sep', 'aria-hidden': 'true' }, '·') : null, end);
   };
@@ -1475,7 +1795,7 @@ function bgWorkingEl(f: PublicThread) {
   const panel = f.kind !== 'topic';
   return h(panel ? 'button' : 'div', { class: `working bg-working${panel ? ' w-click' : ''}`, 'data-k': 'bg-working', role: 'status', title: bgTip(f),
     ...(panel ? { type: 'button', 'aria-label': t('bg_open_tip'), onclick: () => setInfo(true) } : {}) }, h('span', { class: 'pulse' }),
-    h('span', { class: 'w-who' }, t('bg_working', { agent: cap(f.owner) })), h('span', { class: 'w-what' }, l.goal), meta ? h('span', { class: 'w-meta' }, meta) : null);
+    h('span', { class: 'w-who', ...pcard().trigger({ id: f.owner, kind: 'agent' }, f.space) }, t('bg_working', { agent: cap(f.owner) })), h('span', { class: 'w-what' }, l.goal), meta ? h('span', { class: 'w-meta' }, meta) : null);
 }
 // Agent's browser thumbnail (protocol/browser.ts): this tab tells the hub which conversation it has on screen (a hidden
 // tab: none), so the agent's captures come only while someone looks. One frame per change, per space.
@@ -1515,17 +1835,20 @@ function browserEls(f: PublicThread) {
 /** Unfolded activity feeds under the working line(s): oldest first, the running tool last. Ephemeral, never stored. */
 function activityEls(f: PublicThread) {
   return workingAgents(f).flatMap(a => {
-    const k = statusKey(f.id, a), st = S.status.get(k), recent = nontech(f.space) ? feedOf(st?.recent, st?.text) : st?.recent ?? [];
-    return recent.length && S.feedOpen.has(k) ? [h('ol', { class: 'w-feed', 'data-k': `feed:${a}`, 'aria-label': t('w_feed_tip', { agent: cap(a) }) },
-      ...recent.map(r => h('li', {}, r)))] : [];
+    const k = statusKey(f.id, a), st = S.status.get(k), rows = feedRows(st?.recent, st?.recentAt, st?.text, nontech(f.space));
+    // Each row starts with the time its action began (status.recentAt), when the agent sends it.
+    return rows.length && S.feedOpen.has(k) ? [h('ol', { class: 'w-feed', 'data-k': `feed:${a}`, 'aria-label': t('w_feed_tip', { agent: cap(a) }) },
+      ...rows.map(r => h('li', {}, r.at ? h('time', { class: 'w-at', datetime: new Date(r.at).toISOString() }, feedClock(r.at)) : null, r.text)))] : [];
   });
 }
 /** « Stopped by Blair » line posted by the hub at the end of a stopped turn, in the reader's language. */
 const stopText = (m: Message) => m.voiceAsk ? t('voice_asked') : !m.stop ? m.text : !m.stop.by ? t('stopped')
   : t('stopped_by', { name: personName(m.stop.by) ?? (m.stop.by === S.me ? t('you') : t('member_id', { id: m.stop.by.slice(0, 6) })) });
 // Turn outcome announced by the agent: "✓ done" next to the chip, or the action it expects from you (stays Your turn until "Done").
-// A wait set by the hub because the background work went silent (`lost`) says so before the goals.
-const waitingFor = (f: PublicThread) => f.state !== 'run' && f.outcome?.kind === 'waiting' ? (f.outcome.lost ? t('bg_lost') : '') + (f.outcome.action ?? '') : null;
+// A wait set by the hub because the background work went silent (`lost`) says so before the goals; a turn lost with
+// its agent (`offline`, hub/src/background.ts pollLostTurns) says only that.
+const waitingFor = (f: PublicThread) => f.state !== 'run' && f.outcome?.kind === 'waiting' ? f.outcome.lost && f.outcome.offline ? t('turn_lost')
+  : (f.outcome.lost ? t('bg_lost') : '') + (f.outcome.action ?? '') : null;
 const doneChip = (f: PublicThread) => h('span', { class: 'chip c-ok', title: t('done_title', { agent: cap(f.owner) }) }, t('done_tag'));
 // Extra « ✓ done » next to the state chip (Your turn, Waiting); when Quiet, the state chip itself says it (`agentDone`).
 const doneTag = (f: PublicThread) => f.state !== 'run' && f.outcome?.kind === 'done' && !agentDone(shown(f), f) ? doneChip(f) : null;
@@ -1569,19 +1892,20 @@ function spaceNav(space: string, el: HTMLElement, here: boolean) {
     h('span', { class: 'unloaded', role: 'img', title: t('space_unloaded'), 'aria-label': t('space_unloaded') }, icon('cloudOff', 14) as unknown as Node));
   return el;
 }
-/** Spaces of the sidebar: active ones, then a light separator and the inactive ones (no activity for 48 h,
- * spacegroups.ts); no separator when one group is empty. `entry` draws one space (row + its sub-entries). */
-function barGroups(open: string | null) {
-  const mine = (S.spaces ?? []).filter(s => !S.mySpaces || S.mySpaces.has(s.id));
-  return spaceGroups(mine, S.threads.values(), { now: Date.now(), open, unknown: new Set(mine.map(s => s.id).filter(id => !B.synced.has(id))), muted: mutedSet(S.mutes) });
+/** Spaces of the sidebar: spaces and my groups in my order (client/src/mygroupsview.ts), the muted ones at the bottom.
+ * `entry` draws one space (row + its sub-entries). */
+const mySpaces = () => (S.spaces ?? []).filter(s => !S.mySpaces || S.mySpaces.has(s.id));
+/** A space's counters on its row: Your turn (orange) and Lounge unread (neutral, none when muted). */
+function spaceCounts(id: string) {
+  return { you: [...S.threads.values()].filter(f => f.space === id && counted(f)).length,
+    calm: muted(id) ? 0 : loungeTopics(S.threads.values(), id).filter(unread).length };
 }
 function spaceList(open: string | null, entry: (s: { id: string; name: string }) => (HTMLElement | null)[]) {
-  const g = barGroups(open);
+  // One mixed list of spaces and my groups, in my order (client/src/mygroupsview.ts).
+  const g = sg().bar(mySpaces(), { here: open, muted: mutedSet(S.mutes), counts: spaceCounts, entry, glyph: s => spaceGlyph(IK, spaceIcon(s.id)) });
   // Muted: a group folded at the bottom, unfolded while it holds the open space.
   const unfolded = S.mutedOpen || g.muted.some(s => s.id === open);
-  return [...g.active.flatMap(entry),
-    g.active.length && g.inactive.length ? h('div', { class: 'sp-sep', role: 'separator', title: t('spaces_inactive'), 'aria-label': t('spaces_inactive') }) : null,
-    ...g.inactive.flatMap(entry),
+  return [...g.els,
     g.muted.length ? h('button', { type: 'button', class: 'sp-muted-h', 'data-k': 'sp-muted', 'aria-expanded': String(unfolded), onclick: () => { S.mutedOpen = !unfolded; render(); } },
       icon(unfolded ? 'chevronDown' : 'chevronRight', 13) as unknown as Node, h('span', {}, t('spaces_muted')), h('span', { class: 'n' }, String(g.muted.length))) : null,
     ...(unfolded ? g.muted.flatMap(entry) : [])];
@@ -1591,39 +1915,46 @@ function side() {
   // calm: neutral counter (unread Lounge topics), not to be mistaken for "Your turn".
   // Narrow screens: picking an entry closes the drawer.
   const memBadgeTip = (el: HTMLElement, n?: number) => { if (n) el.title = tn('mem_pending', n); return el; };
-  const nav = (ic: string, text: string, on: boolean, open: () => void, badge?: number, calm = false, go = () => { S.drawer = false; open(); }) =>
+  const nav = (ic: string | Node, text: string, on: boolean, open: () => void, badge?: number, calm = false, go = () => { S.drawer = false; open(); }) =>
     h('div', { class: `nav ${on ? 'on' : ''}`, tabindex: 0, onclick: go, onkeydown: (e: KeyboardEvent) => e.key === 'Enter' && go() },
-      icon(ic) as unknown as Node, h('span', { class: 'nav-t' }, text), badge ? h('b', { class: calm ? 'calm' : '' }, String(badge)) : null);
+      typeof ic === 'string' ? icon(ic) as unknown as Node : ic, h('span', { class: 'nav-t' }, text), badge ? h('b', { class: calm ? 'calm' : '' }, String(badge)) : null);
   // Now stands out: "Your turn" counter always shown (orange when there is something, neutral at zero).
   const now = nav('inbox', t('now'), S.view.kind === 'now', () => { S.view = { kind: 'now' }; render(); });
   now.classList.add('now');
   now.append(h('b', { class: nYou ? '' : 'zero', title: t('your_turn_count', { n: nYou }) }, String(nYou)));
   const find = nav('search', t('search'), P.open, openPalette);
-  const curSpace = S.view.kind === 'now' || S.view.kind === 'newspace' ? null : S.view.id;
+  const curSpace = !('id' in S.view) ? null : S.view.id;
   find.classList.add('find');
   find.append(h('kbd', {}, IS_MAC ? '⌘K' : 'Ctrl K'));
+  // Platform (global admins only): pilot requests, accounts and every space, without their content.
+  const platform = S.admin ? nav('shield', t('platform'), S.view.kind === 'platform', () => { S.view = { kind: 'platform' }; S.sel = null; render(); }) : null;
+  platform?.setAttribute('data-k', 'nav-platform');
   return h('aside', { class: 'side' },
-    h('div', { class: 'brand' }, 'brief', h('span', {}, 'ling')),
-    now, find,
-    h('div', { class: 'label sp-label' }, h('span', {}, t('spaces')),
-      S.admin ? iconBtn('plus', t('new_space'), () => { S.view = { kind: 'newspace' }; S.sel = null; S.err = ''; S.drawer = false; render(); }, { class: `btn ic sp-add ${S.view.kind === 'newspace' ? 'on' : ''}` }) : null),
+    h('div', { class: 'brand' }, h('img', { class: 'brand-ic', src: '/favicon.svg', alt: '', width: '22', height: '22' }), 'brief', h('span', {}, 'ling'), nh().button()),
+    now, find, platform,
+    // The header and its magnifier open the space picker (⌘P, muted spaces included): any member; the shortcut in the
+    // tooltip on desktop only (no keyboard on touch). The « + »: global admins and accounts that may create a space.
+    h('div', { class: 'label sp-label', onclick: () => SC.openPicker() }, h('span', {}, t('spaces')),
+      h('span', { class: 'sp-acts' },
+        iconBtn('search', t('spk_title'), (e: Event) => { e.stopPropagation(); SC.openPicker(); },
+          { class: 'btn ic sp-find', 'data-k': 'sp-find', title: matchMedia('(hover: none) and (pointer: coarse)').matches ? null : `${t('spk_title')} (${IS_MAC ? '⌘P' : 'Ctrl P'})` }),
+        S.admin || S.create ? iconBtn('plus', t('new_space'), (e: Event) => { e.stopPropagation(); S.view = { kind: 'newspace' }; S.sel = null; S.err = ''; S.drawer = false; render(); }, { class: `btn ic sp-add ${S.view.kind === 'newspace' ? 'on' : ''}` }) : null)),
     ...spaceList(curSpace, s => {
       // Only the current space is unfolded (~25 lines of sidebar); Settings = the gear on the space row.
       const here = curSpace === s.id;
       // A click on the space opens its Lounge (discuss before acting); the thread list is the Work entry.
       // Your turn counter: on the space row while folded, on Work once unfolded (one place at a time).
-      const nYouHere = [...S.threads.values()].filter(f => f.space === s.id && counted(f)).length;
-      const row = spaceNav(s.id, nav('folder', s.name, false, () => goEntry({ kind: 'lounge', id: s.id }), here ? 0 : nYouHere), here);
+      const { you: nYouHere, calm: loungeUnread } = spaceCounts(s.id); // muted: no Lounge counter
+      const row = spaceNav(s.id, nav(spaceGlyph(IK, spaceIcon(s.id)), s.name, false, () => goEntry({ kind: 'lounge', id: s.id }), here ? 0 : nYouHere), here);
       const busyHere = here ? busyCounts(S.threads.values(), s.id) : null;
-      const loungeUnread = muted(s.id) ? 0 : loungeTopics(S.threads.values(), s.id).filter(unread).length; // muted: no Lounge counter
       // Folded space: its Lounge unread counter moves onto the space row (neutral, like on the Lounge entry).
       if (!here && loungeUnread) row.insertBefore(h('b', { class: 'calm', title: tn('lounge_unread', loungeUnread), 'aria-label': tn('lounge_unread', loungeUnread) }, String(loungeUnread)), row.querySelector(':scope > b'));
       // Settings: admin only (the hub refuses the others anyway). Gear before the badges, shown on hover (style.css).
       // Mute (any member): on hover, left of the gear; touch: long press on the row (sheet).
       row.insertBefore(iconBtn(muted(s.id) ? 'bell' : 'bellOff', t(muted(s.id) ? 'space_unmute' : 'space_mute', { space: s.name }), (e: Event) => { e.stopPropagation(); toggleMute(s.id); },
         { class: `btn ic sp-mute${spaceAdmin(s.id) ? '' : ' solo'}`, 'data-k': `sp-mute-${s.id}` }), row.querySelector(':scope > b'));
-      // Through on(), never as properties: patch() hands over only on() handlers, a property kept the first render's space.
-      for (const [k, fn] of Object.entries(pressAttrs({ kind: 'space', id: s.id }))) on(row, k.slice(2), fn);
+      // Right click / long press: mute, groups (client/src/mygroupsview.ts).
+      menuOn(row, (x, y) => sg().openSpace(s.id, x, y));
       if (spaceAdmin(s.id)) row.insertBefore(iconBtn('settings', t('settings_title', { space: s.name }), (e: Event) => { e.stopPropagation(); S.view = { kind: 'settings', id: s.id }; S.sel = null; S.err = ''; S.drawer = false; render(); },
         { class: `btn ic sp-gear ${S.view.kind === 'settings' && S.view.id === s.id ? 'on' : ''}` }), row.querySelector(':scope > b'));
       return [h('div', { class: 'space' }, row),
@@ -1633,7 +1964,7 @@ function side() {
           busyDot(nav('thread', t('nav_work'), (S.view.kind === 'space' || S.view.kind === 'later' || S.view.kind === 'closed') && S.view.id === s.id, () => goEntry({ kind: 'space', id: s.id }), nYouHere),
             busyTip({ threads: busyHere!.threads, topics: 0 })),
           // Modules in their own files (reminders…): every member, when the module is on (the always-on ones have their own place).
-          ...mods().filter(m => m.module && modOn(s.id, m.module) && (m.shown?.(s.id) ?? true)).map(m => nav(m.icon, t(m.label), S.view.kind === m.view && S.view.id === s.id, () => { S.view = { kind: m.view, id: s.id }; S.sel = null; render(); }, m.badge(s.id))),
+          ...mods().filter(m => m.module && (modOn(s.id, m.module) || m.offShown?.(s.id)) && (m.shown?.(s.id) ?? true)).map(m => nav(m.icon, t(modOn(s.id, m.module!) ? m.label : m.offLabel ?? m.label), S.view.kind === m.view && S.view.id === s.id, () => { S.view = { kind: m.view, id: s.id }; S.sel = null; render(); }, m.badge(s.id), m.calmBadge)),
           // Board: only if a GitHub Project is linked to the space.
           modOn(s.id, 'board') && hasBoard(S.github.get(s.id), S.repos.get(s.id))
             ? nav('track', t('board'), S.view.kind === 'overview' && S.view.id === s.id, () => { S.view = { kind: 'overview', id: s.id }; S.sel = null; render(); }) : null,
@@ -1651,13 +1982,11 @@ function side() {
           // Memory: every member reads it (the hub checks membership and every decision); badge = entries waiting for my review.
           memBadgeTip(nav('memory', t('memory'), S.view.kind === 'memory' && S.view.id === s.id, () => { S.view = { kind: 'memory', id: s.id }; S.sel = null; mem().reset(); render(); }, mem().badge(s.id), true), mem().badge(s.id))) : null];
     }),
+    // The foot: me (opens My account, client/src/accountview.ts), the connection, What's new; nothing else.
     h('div', { class: 'foot' },
-      // The footer is ~190 px wide: the extra icon buttons (bell, language) sit on the "Hub connected" row.
-      h('div', { class: 'foot-row' }, h('div', { class: 'conn' }, h('span', { class: `dot ${S.conn === 'on' ? 'ok' : S.conn === 'retry' ? 'ko' : ''}` }), S.conn === 'on' ? t('conn_on') : S.conn === 'retry' ? t('conn_retry') : t('conn_off')),
-        h('div', { class: 'foot-btns' }, bellBtn(), langBtn())),
-      themeSwitch(),
-      lg().profileEl(),
-      h('button', { class: 'linkbtn', onclick: logout }, t('logout'))));
+      acct().foot(),
+      h('div', { class: 'conn' }, h('span', { class: `dot ${S.conn === 'on' ? 'ok' : S.conn === 'retry' ? 'ko' : ''}` }), S.conn === 'on' ? t('conn_on') : S.conn === 'retry' ? t('conn_retry') : t('conn_off')),
+      nw().foot()));
 }
 // « Secret » dialog (client/src/secret.ts): the value is encrypted here for the agent's key, never posted as text.
 let secretDlg: { thread: string; space: string; agent: string; name: string; kind: SecretKind; value: string; busy: boolean; err: string } | null = null;
@@ -1722,7 +2051,10 @@ const { openPreview, closePreview, onPreviewFrame, voiceDock, pvBar, askVoice, v
   avatarClass, face, previewUrl: cfg.previewUrl, voiceAgentOf: (th: PublicThread) => voiceAgentOf(th) });
 /** Photo chosen: shrunk here (client/src/avatar.ts), or a visible message (type, unreadable, too big). */
 async function pickAvatar(file: File, ok: (src: string) => void, ko: (err: string) => void) {
-  const r = await shrinkAvatar(file);
+  // Callers fire and forget (`void pickAvatar`): a throw past shrinkAvatar's own catches (canvas, encoder) would vanish
+  // and the dialog would show nothing at all.
+  let r: string;
+  try { r = await shrinkAvatar(file); } catch { r = 'avatar_read'; }
   if (r.startsWith('data:')) ok(r); else ko(t(`err_${r}` as Key));
   render();
 }
@@ -1760,7 +2092,7 @@ function list() {
     .filter(([key, , fs]) => fs.length || (key === 'you' && dues.length));
   const card = threadCard;
   return h('section', { class: 'list' },
-    h('header', {}, menuBtn(), h('div', {}, h('h2', {}, now ? t('now') : spaceName(space!)), now ? h('p', {}, t('now_sub')) : null),
+    h('header', {}, menuBtn(), h('div', {}, h('h2', {}, now ? t('now') : withSpaceIcon(IK, spaceIcon(space!), spaceName(space!))), now ? h('p', {}, t('now_sub')) : null),
       // Space list: back to its Bar (Blair, in place of the removed « Topic » button); Now spans every space, so none.
       space ? barBtn(space) : null),
     space ? shelfSeg(space, 'space') : null,
@@ -1812,29 +2144,36 @@ function pluginNoticeEl(run: Message[]) {
     h('span', { class: 'm-gut' }, hhmm(m.at)), h('span', { class: 'm-notice-t' }, icon('refresh', 12) as unknown as Node, text));
 }
 /** `cont`: grouped under the item before, decided by the caller (the Lounge feed, where topic cards count); else from `all`. */
-function messageEl(m: Message, all: Message[], th: PublicThread, cont?: boolean) {
+/** `run`: the images of a run of image messages folded into `m` (client/src/imagestrip.ts), shown as one band. */
+function messageEl(m: Message, all: Message[], th: PublicThread, cont?: boolean, run?: FileRef[]) {
   if (m.type === 'answer') return null; // shown in its question card
   if (m.type === 'propose') return cd().proposeEl(m, all, th);
   if (m.type === 'issue' && m.newIssue) return cd().issueCardEl(m, th);
   if (m.type === 'plan' && m.plan) return cd().planCardEl(m, th);
   if (m.type === 'elevation' && m.elevation) return cd().elevationCardEl(m, th);
   if (m.type === 'about') return cd().aboutEl(m, all, th);
+  if (m.type === 'action' && m.newAction) return cd().actionCardEl(m, th);
   if (m.type === 'applet' && m.applet) return ap().appletCardEl(m, th);
+  if (m.type === 'document') return docs().card.el(m, th);
   const modCard = mods().find(x => x.card?.type === m.type)?.card;
   if (modCard && m.reminder) return modCard.el(m, th);
   if (m.type === 'github') return ghCardEl(m, th);
+  if (m.welcome) return welcomeLineEl(kitOf(), m, th, { card: (sp, a) => ac().cardText(sp, a), cap }); // client/src/welcomeview.ts
   if (m.secret) return secretLineEl(m);
   if (m.preview) return previewLineEl(m, th);
   if (m.plugin) return pluginNoticeEl([m]);
   if (m.notice) return noticeEl(m);
   if (m.type === 'ask' && m.ask?.items) return cd().decideEl(m, all, th);
   if (m.type === 'ask') {
-    const ans = all.find(x => x.type === 'answer' && x.ask?.id === m.ask?.id);
+    const auto = m.ask?.auto;
+    // Answered by the space's approval setting (protocol/approval.ts): the card stays, marked auto with who set it.
+    const ans = auto ? { ...m, type: 'answer' as const, text: auto.choice === 'deny' ? 'Deny' : 'Approve', author: { kind: 'system' as const, id: '' } }
+      : all.find(x => x.type === 'answer' && x.ask?.id === m.ask?.id);
     const live = !ans && th.state === 'you' && all.filter(x => x.type === 'ask').at(-1)?.id === m.id;
     const agent = m.author.kind === 'agent' ? who(m) : th.owner ? cap(th.owner) : t('the_agent');
     return h('div', { class: `ask k-ask ${ans ? 'done' : ''}` }, cardBand('askCard', t('card_ask'), t(live ? 'card_ask_wait' : 'card_by', { agent })),
       h('div', { class: 'k-body' }, h('div', { class: 'q md' }, renderMarkdown(m.text, x => richText(x, th.space), mdOpts(th.space))),
-        ans ? askDoneEl(m.ask!.options, ans.text)
+        ans && auto ? askAutoEl(m.ask!.options, ans, auto) : ans ? askDoneEl(m.ask!.options, ans)
           : live && m.ask!.options.length ? h('div', { class: 'opts' }, ...m.ask!.options.map((o, i) => h('button', { class: `btn ${i === 0 ? 'pri' : ''}`, onclick: () => send({ type: 'answer', client_id: rand().slice(0, 20), thread: th.id, ask_id: m.ask!.id, option: o }) }, o)))
             : live ? h('div', { class: 'ans' }, t('answer_in_composer')) : null));
   }
@@ -1842,10 +2181,14 @@ function messageEl(m: Message, all: Message[], th: PublicThread, cont?: boolean)
   const prev = groupPrev(all, all.indexOf(m));
   const grouped = cont ?? (!!prev && groupsUnder({ ...prev, lead: prev.type === 'text' }, { ...m, lead: true }, isGeneral(th) ? GAP_LOUNGE : GAP_THREAD));
   const text = stopText(m);
+  // Hermes gateway echo of a voice note (`🎙️ "…"`, client/src/voiceecho.ts): shown as a labelled quote.
+  const echo = m.author.kind === 'agent' ? voiceEcho(text) : null;
   const md = m.deleted ? h('div', { class: 'm-deleted', title: fullDate(m.deleted.at) }, t('msg_deleted'))
-    : m.ci ? techFold(th.space, ciLineEl(m.ci), t('tech_ci')) : text.trim() ? h('div', { class: 'md' }, renderMarkdown(text, x => richText(x, th.space), mdOpts(th.space))) : null;
+    : m.ci ? techFold(th.space, ciLineEl(m.ci), t('tech_ci'))
+    : echo ? h('div', { class: 'md vecho' }, h('div', { class: 'vecho-l' }, t('voice_echo')), renderMarkdown(echo, x => richText(x, th.space), mdOpts(th.space)))
+    : text.trim() ? h('div', { class: 'md' }, renderMarkdown(text, x => richText(x, th.space), mdOpts(th.space))) : null;
   // Grouped, the body is the flex item next to the gutter: `m-body` (min-width:0) keeps a long code block scrolling inside it.
-  const body = h('div', grouped ? { class: 'm-body' } : {}, md, m.deleted ? null : filesEl(m));
+  const body = h('div', grouped ? { class: 'm-body' } : {}, rp().quoteEl(m), md, m.deleted ? null : filesEl(m, run));
   // « (edited) »: next to the time in the header; a grouped message has none, so at the end of its last paragraph.
   const edited = m.edited && !m.deleted ? h('span', { class: 'm-edited tip', 'data-tip': t('edited_tip', { date: fullDate(m.edited) }) }, t('edited')) : null;
   if (edited && grouped) { const last = md?.lastElementChild; if (last?.tagName === 'P') last.append(' ', edited); else body.append(edited); }
@@ -1856,10 +2199,12 @@ function messageEl(m: Message, all: Message[], th: PublicThread, cont?: boolean)
   const name = m.author.id === S.me ? (personName(m.author.id) ?? t('you')) : who(m);
   // Hover on the avatar or the name: « Name · Function » (nothing more to show without a function).
   const role = m.author.kind === 'system' ? '' : personRole(m.author.id, m.author.kind === 'agent' ? th.space : undefined);
+  // A click on the avatar or the name opens the person card (client/src/personcardview.ts); not on a system line.
+  const card = m.author.kind === 'system' ? {} : pcard().trigger({ id: m.author.id, kind: m.author.kind }, th.space);
   return h('div', { class: `m ${m.author.kind}`, ...lp },
-    h('div', { class: `avatar ${avatarClass(m.author)} ${role ? 'tip' : ''}`, ...(role ? { 'data-tip': withRole(name, role) } : {}) }, face(personAvatar(m.author.id, m.author.kind, th.space), name), authorDot(m.author, th.space)),
+    h('div', { class: `avatar ${avatarClass(m.author)} ${role ? 'tip' : ''}`, ...(role ? { 'data-tip': withRole(name, role) } : {}), ...card }, face(personAvatar(m.author.id, m.author.kind, th.space), name), authorDot(m.author, th.space)),
     h('div', { class: 'm-body' },
-      h('div', { class: 'm-head' }, h('span', { class: `m-name ${role ? 'tip' : ''}`, ...(role ? { 'data-tip': withRole(name, role) } : {}) }, name),
+      h('div', { class: 'm-head' }, h('span', { class: `m-name ${role ? 'tip' : ''}`, ...(role ? { 'data-tip': withRole(name, role) } : {}), ...card }, name),
         m.author.kind === 'agent' ? h('span', { class: 'm-badge' }, t('agent_badge')) : null,
         h('span', { class: 'm-time', title: fullDate(m.at) }, since(m.at)), edited),
       body), msgTools(m));
@@ -1884,12 +2229,13 @@ function richText(text: string, space: string): Node[] {
       let url: URL | null = null;
       try { url = new URL(tok); } catch { /* plain text */ }
       out.push(url && (url.protocol === 'https:' || url.protocol === 'http:')
-        ? h('a', { href: url.href, target: '_blank', rel: 'noopener noreferrer' }, tok)
+        ? (internalRoute(url.href, location) ? h('a', { href: url.href }, tok) : h('a', { href: url.href, target: '_blank', rel: 'noopener noreferrer' }, tok))
         : document.createTextNode(tok));
     } else {
       const p = people.find(x => fold(x.name) === fold(tok.slice(1)));
       // Same colour as the mentioned person's avatar; a mention of oneself stands out more.
-      out.push(p ? h('span', { class: `mention ${avatarClass({ kind: p.kind, id: p.id })} ${p.id === S.me ? 'mine' : ''} ${p.gone ? 'gone' : ''}`, title: p.gone ? t('gone_title', { name: p.name }) : '' }, tok) : document.createTextNode(tok));
+      out.push(p ? h('span', { class: `mention ${avatarClass({ kind: p.kind, id: p.id })} ${p.id === S.me ? 'mine' : ''} ${p.gone ? 'gone' : ''}`, title: p.gone ? t('gone_title', { name: p.name }) : '',
+        ...pcard().trigger({ id: p.id, kind: p.kind }, space) }, tok) : document.createTextNode(tok));
     }
     last = start + tok.length;
   }
@@ -1899,7 +2245,7 @@ function richText(text: string, space: string): Node[] {
 
 // ---------------------------------------------------------------- @ autocompletion, attachments, message files (client/src/composerview.ts)
 const { noteMentions, attachMentions, pendings, fileUrls, fmtSize, addFiles, onUploadReady, uploadFailed, sendWait, msgText, attachments, urlFor, stickToBottom, filesEl } = attachmentsModule(kitOf(), S, {
-  rand, avatarClass, face, iconBtn, dlButton: f => dlButton(f), videoEl, audioEl, openViewer: (th, fid) => openViewer(th, fid), keepAtEnd: el => keepAtEnd(el) });
+  rand, avatarClass, face, iconBtn, dlButton: f => dlButton(f), videoEl, audioEl, openViewer: (th, fid) => openViewer(th, fid), keepAtEnd: el => keepAtEnd(el), unlock: () => voiceMode.unlock() });
 // ---------------------------------------------------------------- audio: player
 // Pill (pick, variant C of design/v0-audio-waveform-variants.png): play button, waveform, time; a discreet
 // download button on hover. ONE audio element for the whole app, outside the rendered tree: render() never touches
@@ -2083,14 +2429,28 @@ function spawnedFold(f: PublicThread) {
     h('div', { class: 'spawned-list' }, ...kids.map(({ f: x, depth }) => h('a', { href: '#', 'data-k': `spl:${x.id}`, title: x.title, ...familyIndent(depth), onclick: (e: Event) => { e.preventDefault(); goThread(x.id); } },
       h('span', { class: 'sp-title' }, x.title), chip(x)))));
 }
-// « general » module off: the space's entry is its topics (the Recents tree, like Now) instead of the General feed.
-const loungeList = (space: string) => modOn(space, 'general') ? feedList(space)
-  : h('section', { class: 'list rc-only' }, h('header', {}, menuBtn(), h('div', {}, h('h2', {}, withIcon('messagesSquare', t('topics_title', { space: spaceName(space) }), 18))), presenceStack(space)),
-    ...rc().inline(space));
+// The space's entry: its Bar as a Feed (the General feed) or as Topics (the Recents tree, like Now), chosen in its
+// header and remembered per space (client/src/barview.ts); « general » module off = Topics, no switch.
+const barView = (space: string): BarView => { try { return barViewOf(modOn(space, 'general'), localStorage.getItem(barViewKey(space))); } catch { return barViewOf(modOn(space, 'general'), null); } };
+/** Feed / Topics switch of the Bar header (none without a Feed). In Topics, a dot on « Chat » while the Bar's General
+ *  is unread (new messages there went unnoticed); the Feed on screen reads it (markSeen), so it goes. */
+function barSeg(space: string) {
+  if (!modOn(space, 'general')) return null;
+  const cur = barView(space), g = generalOf(S.threads, space), news = cur !== 'feed' && !!g && unread(g);
+  return h('div', { class: 'seg bar-seg', role: 'group', 'aria-label': t('bar_view'), 'data-k': 'bar-seg' },
+    ...BAR_VIEWS.map(v => h('button', { type: 'button', class: cur === v ? 'on' : '', 'aria-pressed': String(cur === v), 'data-k': `barv:${v}`,
+      ...(v === 'feed' && news ? { 'aria-label': `${t('bar_feed')} · ${t('new_messages')}` } : {}),
+      onclick: () => { try { localStorage.setItem(barViewKey(space), v); } catch { /* storage off */ } render(); } },
+      ...(v === 'feed' ? [h('span', { class: 'long' }, t('bar_feed')), h('span', { class: 'short' }, t('bar_feed_short')),
+        news ? h('span', { class: 'pdot unread', 'data-k': 'barv-dot', 'aria-hidden': 'true' }) : null] : [t('bar_topics')]))));
+}
+const loungeList = (space: string) => barView(space) === 'feed' ? feedList(space)
+  : h('section', { class: 'list rc-only' }, h('header', {}, menuBtn(), h('div', {}, h('h2', {}, loungeHead(space, t(modOn(space, 'general') ? 'lounge_title' : 'topics_title', { space: spaceName(space) })))), presenceStack(space), barSeg(space)),
+    fs().el(space), ...rc().inline(space));
 // ---------------------------------------------------------------- Lounge as one feed (« D3 »; rules: feed.ts)
 // The Bar's messages and the topics in one timeline in the list pane, composer at the bottom; a topic is a card at its
 // creation time (title, last activity, one line per thread with its state), the conversation opens on the right as
-// before. Finding a topic again by activity: the Recents pane (client/src/recentsview.ts), not a filter of this feed.
+// before. Finding a topic again by activity: the Topics tab (client/src/recentsview.ts), not a filter of this feed.
 const feedAsked = new Set<string>();           // General history asked by the feed (once per connection)
 let feedLoad = { space: '', msgs: false, topics: false }; // what the feed's top sentinel pages (last render)
 /** Dot on a message's avatar: the author's state now (not when they wrote it); none for a system line or someone gone. */
@@ -2116,7 +2476,7 @@ function presenceStack(space: string) {
   const state = (p: Person & { dot: Dot | 'none' }) => { const l = presLine(p, p.dot === 'away' ? since.get(p.id) : seen[p.id], now); return t(`pres_${l.k}` as Key, 'd' in l ? { d: dur(l.d) } : {}); };
   const label = (p: Person & { dot: Dot | 'none' }) => `${p.name}${p.kind === 'agent' ? ` (${t('agent_badge')})` : ''} · ${state(p)}`;
   const toggle = () => { S.presOpen = open ? '' : space; render(); };
-  const row = (p: Person & { dot: Dot | 'none' }) => h('div', { class: 'pres-row', 'data-k': `pres-row-${p.id}` }, presAv(p, p.dot, label(p), false),
+  const row = (p: Person & { dot: Dot | 'none' }) => h('div', { class: 'pres-row', 'data-k': `pres-row-${p.id}`, ...pcard().trigger({ id: p.id, kind: p.kind }, space) }, presAv(p, p.dot, label(p), false),
     h('span', { class: 'pres-name' }, p.name, p.kind === 'agent' ? h('span', { class: 'm-badge' }, t('agent_badge')) : null), h('span', { class: 'pres-st' }, state(p)));
   const rows = [here.length ? h('div', { class: 'group label' }, t('pres_here_n', { n: here.length })) : null, ...here.map(row),
     absent.length ? h('div', { class: 'group label' }, t('pres_absent', { n: absent.length })) : null, ...absent.map(row)];
@@ -2126,6 +2486,13 @@ function presenceStack(space: string) {
       h('div', { class: 'sheet pres-sheet', role: 'dialog', 'aria-label': t('pres_label') }, h('div', { class: 'sheet-t' }, t('pres_label')), ...rows,
         h('button', { class: 'sheet-row cancel', type: 'button', onclick: close }, t('pane_close'))))
     : h('div', { class: 'pres-pop', 'data-k': 'pres-pop', role: 'dialog', 'aria-label': t('pres_label') }, ...rows);
+  // Phone (the header was crammed): one chip, people icon + how many are here, red dot when an agent is
+  // down; a tap opens the same sheet.
+  if (narrow()) return h('div', { class: 'pres', 'data-k': 'pres', role: 'group', 'aria-label': t('pres_label') },
+    h('button', { class: `pres-mini ${open ? 'on' : ''}`, type: 'button', 'data-k': 'pres-stack', 'aria-expanded': String(open), onclick: toggle,
+      'aria-label': `${t('pres_label')} · ${t('pres_here_n', { n: here.length })}` },
+      icon('users', 15) as unknown as Node, h('span', {}, String(here.length)), absent.some(p => p.dot === 'off') ? presDot('off') : null),
+    list);
   return h('div', { class: 'pres', 'data-k': 'pres', role: 'group', 'aria-label': t('pres_label') },
     h('button', { class: 'pres-stack', type: 'button', 'data-k': 'pres-stack', 'aria-expanded': String(open), 'aria-label': t('pres_label'), onclick: toggle },
       ...shown.map(p => presAv(p, p.dot, label(p), true)), extra ? h('span', { class: 'pav pav-extra' }, `+${extra}`) : null),
@@ -2134,7 +2501,7 @@ function presenceStack(space: string) {
     list);
 }
 /** General thread whose feed is on screen (the list pane, alone on a phone only without a conversation open). */
-function shownGeneral() { return S.view.kind === 'lounge' && (!S.sel || !narrow()) ? generalOf(S.threads, S.view.id) : null; }
+function shownGeneral() { return S.view.kind === 'lounge' && (!S.sel || !narrow()) && barView(S.view.id) === 'feed' ? generalOf(S.threads, S.view.id) : null; }
 function openGeneral(space: string) { S.view = { kind: 'lounge', id: space }; open(null); }
 function feedList(space: string) {
   const gid = generalId(space), real = generalOf(S.threads, space), f = real ?? generalStub(space);
@@ -2145,24 +2512,25 @@ function feedList(space: string) {
     { msgs: oldest ? S.msgs.get(gid)?.get(oldest)?.at ?? null : null, topics: hasMore(S.paging, space) ? cursorAt(S.paging, space) : null });
   feedLoad = { space, ...feed.load };
   const cont = feedGrouped(feed.items), shownMsgs = feed.items.flatMap(x => x.kind === 'msg' ? [x.m] : []), plug = pluginRuns(feed.items);
+  const strip = imageRuns(feed.items.map(x => x.kind === 'msg' ? x.m : null), i => cont.has(feed.items[i]) && !reactionsOf((feed.items[i] as { m: Message }).m).length);
   // The marker sits before the first item at or after the first unread Bar message (it may be a topic card now).
   const u = real && S.loaded.has(gid) ? unreadOf(gid, convOrder(S.msgs.get(gid)?.values() ?? [])) : null;
   const sepAt = u && !u.more ? u.firstAt : null, sepI = sepAt === null ? -1 : feed.items.findIndex(x => x.at >= sepAt);
   const body = !loaded ? [h('div', { class: 'blank', 'data-k': 'blank' }, t('ex_loading'))]
     : !feed.items.length && feed.floor === null ? [h('div', { class: 'blank', 'data-k': 'blank' }, t('general_empty'))]
       : [feed.floor !== null ? h('div', { class: 'feed-older', 'data-k': 'feed-older', 'data-space': space }, t('ex_loading')) : null,
-        ...feed.items.flatMap((x, i) => [i === sepI ? unreadSep() : null, x.kind === 'msg' ? (plug.hidden.has(x.m.id) ? null : plug.runs.has(x.m.id) ? keyed(pluginNoticeEl(plug.runs.get(x.m.id)!), `m:${x.m.id}`) : editMark(keyed(messageEl(x.m, shownMsgs, f, cont.has(x)), `m:${x.m.id}`), x.m.id)) : cd().topicCard(x.f, x.at, cont.has(x))])];
+        ...feed.items.flatMap((x, i) => [i === sepI ? unreadSep() : null, x.kind === 'msg' ? (plug.hidden.has(x.m.id) || strip.hidden.has(x.m.id) ? null : plug.runs.has(x.m.id) ? keyed(pluginNoticeEl(plug.runs.get(x.m.id)!), `m:${x.m.id}`) : editMark(keyed(messageEl(x.m, shownMsgs, f, cont.has(x), strip.heads.get(x.m.id)), `m:${x.m.id}`), x.m.id)) : cd().topicCard(x.f, x.at, cont.has(x))])];
   const fabTopics: FabTopic[] = feed.items.flatMap(x => x.kind === 'topic' ? [{ id: x.f.id, at: x.at, unread: topicCardWhen(x.f, unread).unread }] : []);
   fabLast = loaded && feed.items.length ? { gid, u, topics: fabTopics } : null;
   if (fabLast) body.push(fabEl(gid, unreadFab(u, pillOff.has(gid), fabTopics, fabDone)));
-  const head = h('header', {}, menuBtn(), h('div', {}, h('h2', {}, withIcon('messagesSquare', t('lounge_title', { space: spaceName(space) }), 18))), presenceStack(space), rc().button(space));
+  const head = h('header', {}, menuBtn(), h('div', {}, h('h2', {}, loungeHead(space, t('lounge_title', { space: spaceName(space) })))), presenceStack(space), barSeg(space));
   const ta = h('textarea', { placeholder: t(touchOnly() ? 'general_ph_touch' : 'general_ph'), ...NO_AUTOFILL }) as HTMLTextAreaElement;
   const sug = h('div', { class: 'suggest', hidden: true });
   attachMentions(ta, space, sug);
   const att = attachments(f.id, space, ta);
-  const go = () => { const text = msgText(cur(ta), att, go); if (text && send({ type: 'post', client_id: rand().slice(0, 20), space, text, general: true, ...att.payload() })) { noteMentions(space, text); cur(ta).value = ''; drafts.delete(f.id); att.clear(); feedStick = true; render(); } };
-  const composer = editableComposer(f, ta, sug, att, go, h('span', { class: 'grow' }, t('reply_in'), h('span', { class: 'route' }, t('general'))));
-  return h('section', { class: 'list feed' }, head, pinBar(topics), h('div', { class: 'scroll feed-msgs', ...unreadAttrs(gid, u) }, ...body), composer);
+  const go = () => { const text = msgText(cur(ta), att, go); if (text && send({ type: 'post', client_id: rand().slice(0, 20), space, text, general: true, ...att.payload(), ...rp().payload(f.id) })) { noteMentions(space, text); rp().sent(f.id); cur(ta).value = ''; drafts.delete(f.id); att.clear(); feedStick = true; render(); } };
+  const composer = editableComposer(f, ta, sug, att, go);
+  return h('section', { class: 'list feed' }, head, fs().el(space), pinBar(topics), h('div', { class: 'scroll feed-msgs', ...unreadAttrs(gid, u) }, h('div', { class: 'sc-in' }, ...body)), composer);
 }
 /** Pinned topics (both modes): one folded line under the header (a feed reads bottom-up: a block on top would never
  *  show); unfolded, one line per topic with its state. They stay at their date in the feed too. */
@@ -2185,13 +2553,13 @@ function feedAnchor(sc: HTMLElement | null): { bottom: true } | { k: string; top
   const top = sc.getBoundingClientRect().top;
   // Never the top sentinel: read at the very top, it stayed first once the page landed, so nothing moved back and the
   // next page was asked at once, page after page (iPhone loop, any browser at scrollTop 0).
-  for (const c of sc.children) { const r = c.getBoundingClientRect(), k = c.getAttribute('data-k'); if (k && !c.classList.contains('pill-wrap') && !c.classList.contains('feed-older') && r.bottom > top + 1) return { k, top: r.top }; }
+  for (const c of sc.firstElementChild?.children ?? []) { const r = c.getBoundingClientRect(), k = c.getAttribute('data-k'); if (k && !c.classList.contains('pill-wrap') && !c.classList.contains('feed-older') && r.bottom > top + 1) return { k, top: r.top }; }
   return { bottom: true };
 }
 function feedRestore(sc: HTMLElement | null, a: ReturnType<typeof feedAnchor>) {
   if (!sc) return;
   if (!a || 'bottom' in a || feedStick) { sc.scrollTop = sc.scrollHeight; feedStick = false; return; }
-  const el = sc.querySelector(`:scope > [data-k="${CSS.escape(a.k)}"]`);
+  const el = sc.querySelector(`:scope > .sc-in > [data-k="${CSS.escape(a.k)}"]`);
   if (el) pinScroll(sc, sc.scrollTop + el.getBoundingClientRect().top - a.top);
 }
 const feedW = newTopWatch();
@@ -2245,7 +2613,7 @@ const barBtn = (space: string) => h('button', { class: 'btn bar-btn', title: t('
   withIcon('messagesSquare', t('general'), 16));
 function shelfList(space: string, cur: 'later' | 'closed', kids: HTMLElement[], empty: string) {
   return h('section', { class: 'list' },
-    h('header', {}, menuBtn(), h('div', {}, h('h2', {}, spaceName(space))), barBtn(space)),
+    h('header', {}, menuBtn(), h('div', {}, h('h2', {}, withSpaceIcon(IK, spaceIcon(space), spaceName(space)))), barBtn(space)),
     shelfSeg(space, cur),
     h('div', { class: 'scroll' }, ...(kids.length ? kids : hasMore(S.paging, space) ? [] : [h('div', { class: 'empty', 'data-k': 'empty' }, empty)]), moreEl(space)));
 }
@@ -2275,7 +2643,7 @@ function pinBtn(f: PublicThread) {
 }
 /** « Copy link »: absolute URL of the thread (`#/<space>/<thread>`, opens it wherever it lives) or of a message in it. */
 function copyUrl(thread: string, msg?: string): string {
-  const f = S.threads.get(thread), route = routeOf({ kind: 'space', id: f?.space ?? (S.view.kind === 'now' || S.view.kind === 'newspace' ? '' : S.view.id) }, thread);
+  const f = S.threads.get(thread), route = routeOf({ kind: 'space', id: f?.space ?? (!('id' in S.view) ? '' : S.view.id) }, thread);
   return linkUrl(location, msg ? msgRoute(route, msg) : route);
 }
 /** Key of the link button just copied: shows a check for 1.5 s. */
@@ -2302,9 +2670,11 @@ function archivedBanner(f: PublicThread) {
   if (!f.archived) return null;
   return h('div', { class: 'archived', role: 'status' },
     h('div', { class: 'aw-t' }, h('b', {}, t('archived_b')), t('archived_banner', { name: byName(f.archived.by), when: since(f.archived.at) }),
-      f.issue ? t('archived_issue', { ref: `${f.issue.repo.split('/')[1]}#${f.issue.number}` }) : ''),
+      f.issue ? t('archived_issue', { ref: `${repoShort(f.issue.repo)}#${f.issue.number}` }) : ''),
     h('button', { class: 'btn', disabled: seenPending(f), onclick: () => send({ type: 'action', thread: f.id, kind: 'unarchive', version: f.version }) }, t('unarchive')));
 }
+/** « Private » of the next new topic (client/src/privateview.ts): off again once it is sent. */
+let newTopicPrivate = false;
 function newTopic(sp: string) {
   const ta = h('textarea', { placeholder: t('new_topic_ph'), ...NO_AUTOFILL }) as HTMLTextAreaElement;
   bindDraft(ta, 'topic');   // no title field: the hub takes the start of the message
@@ -2312,46 +2682,48 @@ function newTopic(sp: string) {
   attachMentions(ta, sp, sug);
   const att = attachments('topic', sp, ta);
   const go = () => { const text = msgText(cur(ta), att, go); if (!text) return; const cid = rand().slice(0, 20);
-    if (send({ type: 'post', client_id: cid, space: sp, kind: 'topic', text, ...att.payload() })) { noteMentions(sp, text); S.newTopicCid = cid; drafts.delete('topic'); att.clear(); } };
+    if (send({ type: 'post', client_id: cid, space: sp, kind: 'topic', text, ...att.payload(), ...(newTopicPrivate ? { private: true } : {}) })) { noteMentions(sp, text); S.newTopicCid = cid; drafts.delete('topic'); att.clear(); newTopicPrivate = false; } };
   onEnterSend(ta, go);
   // Autofocus, except under an open dialog (search palette, profile): every render (each keystroke, each
   // `search` answer) would otherwise pull the focus back here. Re-checked in the timeout: a dialog may open meanwhile.
-  const dialog = () => P.open || lg().profileOn() || !!vw.viewer;
+  const dialog = () => P.open || lg().profileOn() || acct().on() || !!vw.viewer;
   if (!dialog() && !document.activeElement?.closest?.('.composer')) setTimeout(() => { if (!dialog()) cur(ta).focus(); });
   // Empty conversation: greeting + composer centred together (`.conv.empty`); the first message opens the
   // regular view with the composer at the bottom, no animation (the field must not move under the cursor).
   return h('section', { class: 'conv empty topic' }, backBtn(), paneClose(), cup() as unknown as Node, h('div', { class: 'hello' }, t('empty_hello')), S.err && h('div', { class: 'err' }, S.err),
-    h('div', { class: 'composer', ...att.drop }, sug, att.chips, ta, h('div', { class: 'bar' }, att.clip, h('span', { class: 'grow' }, t('new_topic_in'), h('span', { class: 'route' }, withIcon('coffee', spaceName(sp), 12))), sendBtn('topic', go, t(touchOnly() ? 'launch_touch' : 'launch')))));
+    h('div', { class: 'composer', ...att.drop }, sug, att.chips, ta, h('div', { class: 'bar' }, att.clip(go), privateSwitch(kitOf(), newTopicPrivate, () => { newTopicPrivate = !newTopicPrivate; render(); }, 'priv-new'), h('span', { class: 'grow' }), sendBtn('topic', go, t(touchOnly() ? 'launch_touch' : 'launch')))));
 }
 function topicView(f: PublicThread) {
-  const all = convOrder(S.msgs.get(f.id)?.values() ?? []);
+  const all = convOrder(S.msgs.get(f.id)?.values() ?? [], turnOn(f));
   const agent = f.owner[0].toUpperCase() + f.owner.slice(1);
   const ta = h('textarea', { placeholder: t('topic_reply_ph', { agent }), ...NO_AUTOFILL }) as HTMLTextAreaElement;
   const sug = h('div', { class: 'suggest', hidden: true });
   attachMentions(ta, f.space, sug);
   const att = attachments(f.id, f.space, ta);
-  const go = () => { const text = msgText(cur(ta), att, go); if (text) notePosted(f); if (text && send({ type: 'post', client_id: rand().slice(0, 20), space: f.space, thread: f.id, text, ...att.payload() })) { noteMentions(f.space, text); cur(ta).value = ''; drafts.delete(f.id); att.clear(); toBottom(); } };
-  const composer = editableComposer(f, ta, sug, att, go, h('span', { class: 'grow' }, t('reply_in'), h('span', { class: 'route' }, topicName(f))));
+  const go = () => { const text = msgText(cur(ta), att, go); if (text) notePosted(f); if (text && send({ type: 'post', client_id: rand().slice(0, 20), space: f.space, thread: f.id, text, ...att.payload(), ...rp().payload(f.id) })) { noteMentions(f.space, text); rp().sent(f.id); cur(ta).value = ''; drafts.delete(f.id); att.clear(); toBottom(); } };
+  const composer = editableComposer(f, ta, sug, att, go);
+  // « Call an agent » (client/src/callagentview.ts): the tap posts « @Agent » as is, like a typed message.
+  const call = (text: string) => { notePosted(f); if (send({ type: 'post', client_id: rand().slice(0, 20), space: f.space, thread: f.id, text })) { noteMentions(f.space, text); toBottom(); } };
   const first = all.find(m => m.author.kind === 'human');
   const msgs = msgsEl(f, all);
   return h('section', { class: 'conv topic' },
     h('div', { class: 'state' }, h('div', { class: 'crumb' }, backBtn(), topicCrumb(f, first), fromEl(f), f.state === 'run' ? chip(f) : null, costEl(f, 'crumb'), paneClose()),
-      h('div', { class: 'row' }, h('h1', {}, ...(f.heading ? [f.heading.text] : richText(f.title, f.space))), h('div', { class: 'acts' }, renameBtn(f), pinBtn(f), archiveBtn(f), linkBtn(`t:${f.id}`, copyUrl(f.id), 'link_thread'))),
+      h('div', { class: 'row' }, h('h1', {}, ...(f.heading ? [f.heading.text] : richText(f.title, f.space))), h('div', { class: 'acts' }, privateHead(kitOf(), f), renameBtn(f), pinBtn(f), archiveBtn(f), linkBtn(`t:${f.id}`, copyUrl(f.id), 'link_thread'))),
       spawnedFold(f)),
-    convHeads(archivedBanner(f)), msgs, composer); // the archived banner comes and goes: same box as a thread's (conv)
+    convHeads(archivedBanner(f)), msgs, helloEl(kitOf(), f, all, () => cur(ta)), callAgentsEl(kitOf(), f, all, S.trusted.has(f.space) || S.wakeAgent.has(f.space), call), composer); // the archived banner comes and goes: same box as a thread's (conv); « Say hello »: client/src/welcomeview.ts
 }
 /** General: a topic view without pin, archive, rename nor spawned threads; the composer posts with `general: true`. */
 function generalView(space: string) {
   const real = generalOf(S.threads, space), f = real ?? generalStub(space);
-  const all = convOrder(S.msgs.get(f.id)?.values() ?? []);
+  const all = convOrder(S.msgs.get(f.id)?.values() ?? [], turnOn(f));
   const ta = h('textarea', { placeholder: t(touchOnly() ? 'general_ph_touch' : 'general_ph'), ...NO_AUTOFILL }) as HTMLTextAreaElement;
   const sug = h('div', { class: 'suggest', hidden: true });
   attachMentions(ta, space, sug);
   const att = attachments(f.id, space, ta);
-  const go = () => { const text = msgText(cur(ta), att, go); if (text && send({ type: 'post', client_id: rand().slice(0, 20), space, text, general: true, ...att.payload() })) { noteMentions(space, text); cur(ta).value = ''; drafts.delete(f.id); att.clear(); toBottom(); } };
-  const composer = editableComposer(f, ta, sug, att, go, h('span', { class: 'grow' }, t('reply_in'), h('span', { class: 'route' }, t('general'))));
+  const go = () => { const text = msgText(cur(ta), att, go); if (text && send({ type: 'post', client_id: rand().slice(0, 20), space, text, general: true, ...att.payload(), ...rp().payload(f.id) })) { noteMentions(space, text); rp().sent(f.id); cur(ta).value = ''; drafts.delete(f.id); att.clear(); toBottom(); } };
+  const composer = editableComposer(f, ta, sug, att, go);
   // Not created yet: nothing to load, an empty room with its composer (the first post creates it).
-  const msgs = real ? msgsEl(f, all) : h('div', { class: 'msgs' }, h('div', { class: 'blank', 'data-k': 'blank' }, t('general_empty')));
+  const msgs = real ? msgsEl(f, all) : h('div', { class: 'msgs' }, h('div', { class: 'sc-in' }, h('div', { class: 'blank', 'data-k': 'blank' }, t('general_empty'))));
   return h('section', { class: 'conv topic general' },
     h('div', { class: 'state' }, h('div', { class: 'crumb' }, backBtn(), withIcon('messagesSquare', t('lounge_title', { space: spaceName(space) }), 13), paneClose()),
       h('div', { class: 'row' }, h('h1', {}, withIcon('messagesSquare', t('general'), 20)), h('div', { class: 'acts' }, real ? linkBtn(`t:${f.id}`, copyUrl(f.id), 'link_thread') : null))),
@@ -2438,24 +2810,30 @@ function go(label: string): Child[] { return [h('span', {}, label), icon('arrowR
 // ---------------------------------------------------------------- GitHub and "Board"
 const safeUrl = (u?: string) => { try { const x = new URL(u ?? ''); return x.protocol === 'https:' && x.hostname === 'github.com' ? x.href : null; } catch { return null; } };
 const ghLink = (u: string | undefined, text: string) => { const x = safeUrl(u); return x ? h('a', { href: x, target: '_blank', rel: 'noopener noreferrer' }, text) : h('span', {}, text); };
+// The thread's issue: on GitHub (github.com only) or on the space's GitLab board (an https page of its instance, as for MRs).
+const issueLink = (f: PublicThread, text: string) => {
+  if (f.board?.forge !== 'gitlab') return ghLink(f.issue?.url, text);
+  const x = checkUrl(f.issue?.url, true);
+  return x ? h('a', { href: x, target: '_blank', rel: 'noopener noreferrer' }, text) : h('span', {}, text);
+};
 // GitHub card (board-driven space): issue body, comment or linked PR, read-only. Rendered like the other Markdown
 // (h()/textContent, links checked); held = written by an outsider while the issue waits for a member's go: folded.
 const PR_STATE: Record<string, Key> = { OPEN: 'gh_pr_open', MERGED: 'gh_pr_merged', CLOSED: 'gh_pr_closed' };
 function ghCardEl(m: Message, th: PublicThread) {
-  const g = m.gh!, url = safeUrl(g.url);
+  const g = m.gh!, url = safeUrl(g.url), gl = g.forge === 'gitlab';
   const text = g.kind === 'pr'
-    ? h('div', { class: 'ghc-pr' }, h('b', {}, t('gh_pr')), ' ', ghLink(g.url, g.title ?? ''), g.state ? h('span', { class: `ov-tag pr-${(g.state).toLowerCase()}` }, ` · ${PR_STATE[g.state] ? t(PR_STATE[g.state]) : g.state.toLowerCase()}`) : null)
+    ? h('div', { class: 'ghc-pr' }, h('b', {}, t(gl ? 'gl_mr_card' : 'gh_pr')), ' ', ghLink(g.url, g.title ?? ''), g.state ? h('span', { class: `ov-tag pr-${(g.state).toLowerCase()}` }, ` · ${PR_STATE[g.state] ? t(PR_STATE[g.state]) : g.state.toLowerCase()}`) : null)
     : m.text.trim() ? h('div', { class: 'md' }, renderMarkdown(m.text, x => richText(x, th.space), mdOpts(th.space))) : null;
-  const body = g.held ? h('details', { class: 'ghc-held' }, h('summary', {}, t('gh_held')), text) : text;
+  const body = g.held ? h('details', { class: 'ghc-held' }, h('summary', {}, t(gl ? 'gl_held' : 'gh_held')), text) : text;
   return h('div', { class: 'm github', 'data-gh': g.kind },
     h('div', { class: 'avatar av-system' }, icon('github', 18) as unknown as Node),
     h('div', { class: 'm-body' },
       h('div', { class: 'm-head' }, h('span', { class: 'm-name' }, g.login || 'ghost'),
-        h('span', { class: 'm-badge gh' }, t('gh_badge')), g.agent ? h('span', { class: 'm-badge' }, t('gh_agent', { name: g.agent })) : null,
+        h('span', { class: 'm-badge gh' }, gl ? 'GitLab' : t('gh_badge')), g.agent ? h('span', { class: 'm-badge' }, t('gh_agent', { name: g.agent })) : null,
         g.kind === 'issue' ? h('span', { class: 'ghc-what' }, t('gh_opened')) : null,
         h('span', { class: 'm-time', title: fullDate(m.at) }, since(m.at)),
-        url ? h('a', { class: 'ghc-link', href: url, target: '_blank', rel: 'noopener noreferrer' }, t('gh_view')) : null),
-      h('div', { class: 'ghc' }, body, g.cut ? h('div', { class: 'ghc-cut' }, t('gh_cut')) : null)));
+        url ? h('a', { class: 'ghc-link', href: url, target: '_blank', rel: 'noopener noreferrer' }, t(gl ? 'gl_view' : 'gh_view')) : null),
+      h('div', { class: 'ghc' }, body, g.cut ? h('div', { class: 'ghc-cut' }, t(gl ? 'gl_cut' : 'gh_cut')) : null)));
 }
 // Board-driven thread: the board column next to the state chip, the issue's labels, and the vetting banner.
 const colChip = (f: PublicThread) => f.board?.column ? h('span', { class: 'chip c-col', title: t('gh_column') }, f.board.column) : null;
@@ -2481,11 +2859,17 @@ function openLabels(f: PublicThread) {
 function labelPicker(f: PublicThread) {
   const p = S.labelPick!;
   const offer = p.labels ? pickable(p.labels, f.board?.labels ?? []) : [];
+  // GitLab: the board lists first (moving = their label, the hub removes the other list labels in the same update).
+  const cols = p.labels ? movable(p.columns, f.board?.column) : [];
   return h('div', { class: 'gh-pick', role: 'menu' },
     p.err ? h('div', { class: 'gh-pick-note err' }, p.err)
       : !p.labels ? h('div', { class: 'gh-pick-note' }, t('label_loading'))
-      : !offer.length ? h('div', { class: 'gh-pick-note' }, t('label_none'))
+      : !offer.length && !cols.length ? h('div', { class: 'gh-pick-note' }, t('label_none'))
       : null,
+    cols.length ? h('div', { class: 'gh-pick-note gh-pick-head' }, t('gl_move_to')) : null,
+    ...cols.map(c => h('button', { class: 'gh-pick-row gh-pick-col', type: 'button', role: 'menuitem', title: t('gl_move_title', { column: c }), onclick: () => setLabel(f, c, true) },
+      h('span', { class: 'gh-pick-name' }, c))),
+    cols.length && offer.length ? h('div', { class: 'gh-pick-note gh-pick-head' }, t('gl_labels_head')) : null,
     ...offer.map(l => h('button', { class: 'gh-pick-row', type: 'button', role: 'menuitem', title: l.description || l.name, onclick: () => setLabel(f, l.name, true) },
       h('span', { class: 'gh-pick-name' }, l.name), l.description ? h('span', { class: 'gh-pick-desc' }, l.description) : null)));
 }
@@ -2503,14 +2887,15 @@ function labelsEl(f: PublicThread) {
   const adding = edit ? [...S.labelBusy].filter(k => k.startsWith(`${f.id}|`)).map(k => k.slice(f.id.length + 1)).filter(l => !labels.some(x => sameLabel(x.name, l))) : [];
   return h('div', { class: 'gh-labels' }, ...chips, ...adding.map(l => h('span', { class: 'lb gh-label busy' }, l)),
     edit ? h('span', { class: 'gh-add-wrap' },
-      h('button', { class: 'gh-add', type: 'button', 'aria-expanded': S.labelPick?.thread === f.id ? 'true' : 'false', title: t('label_add_title'), onclick: () => openLabels(f) }, t('label_add')),
-      S.labelPick?.thread === f.id ? labelPicker(f) : null) : null);
+    h('button', { class: 'gh-add', type: 'button', 'aria-expanded': S.labelPick?.thread === f.id ? 'true' : 'false', title: t(f.board?.forge === 'gitlab' ? 'gl_label_add_title' : 'label_add_title'), onclick: () => openLabels(f) }, t('label_add')),
+    S.labelPick?.thread === f.id ? labelPicker(f) : null) : null,
+    asg().el(f, S.driver.get(f.space) === 'board'));
 }
 document.addEventListener('click', (e) => { if (S.labelPick && !(e.target as Element).closest?.('.gh-add-wrap')) { S.labelPick = null; render(); } });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && S.labelPick) { S.labelPick = null; render(); } });
 function vettingBanner(f: PublicThread) {
   if (!f.board?.vetting) return null;
-  return h('div', { class: 'queued' }, h('div', { class: 'aw-t' }, t('vetting_banner')), f.issue ? ghLink(f.issue.url, t('vetting_open')) : null);
+  return h('div', { class: 'queued' }, h('div', { class: 'aw-t' }, t(f.board.forge === 'gitlab' ? 'gl_vetting_banner' : 'vetting_banner')), f.issue ? issueLink(f, t('vetting_open')) : null);
 }
 // Merge button (issue in « To merge », unstrikeable `approved`: humans merge). Asked to GitHub through the hub when the
 // thread shows and whenever the board moves; exactly one open PR = the button. Two clicks (Merge, then Confirm) send the
@@ -2551,10 +2936,14 @@ function mergeBanner(f: PublicThread) {
   const again = h('button', { class: 'btn', type: 'button', onclick: () => { askMerge(f); render(); } }, t('merge_retry'));
   if (v.kind === 'checking') return bar('checking', [h('b', {}, t('merge_checking'))], null);
   if (v.kind === 'error') return bar('error', [h('b', {}, t('merge_failed')), ' · ', v.err], null, again);
-  const ref = `${v.pr.repo.split('/')[1]}#${v.pr.number}`, sha = () => h('code', {}, v.pr.sha.slice(0, 7));
-  const pr = h('span', {}, ghLink(v.pr.url, ref), ' · ', v.pr.title);
+  // GitLab: `project!N` (its own notation for an MR), the last path segment (subgroups).
+  const ref = `${repoShort(v.pr.repo)}${f.board?.forge === 'gitlab' ? '!' : '#'}${v.pr.number}`, sha = () => h('code', {}, v.pr.sha.slice(0, 7));
+  const gl = f.board?.forge === 'gitlab';
+  // GitLab: the MR page on the space's instance (the hub built or checked it), https only.
+  const mrUrl = gl ? commitUrl({ repo: v.pr.repo, sha: v.pr.sha, commit: v.pr.url }) : null;
+  const pr = h('span', {}, gl ? (mrUrl ? h('a', { href: mrUrl, target: '_blank', rel: 'noopener noreferrer' }, ref) : h('span', {}, ref)) : ghLink(v.pr.url, ref), ' · ', v.pr.title);
   if (v.kind === 'blocked' && v.blocked === 'merged') return bar('merged', [h('b', {}, t('merge_done', { ref }))], pr);
-  if (v.kind === 'blocked') return bar('blocked', [h('b', {}, t('merge_blocked')), ' · ', t(`merge_why_${v.blocked}` as Key)], pr, v.retry ? again : null);
+  if (v.kind === 'blocked') return bar('blocked', [h('b', {}, t('merge_blocked')), ' · ', t(gl && (v.blocked === 'unknown' || v.blocked === 'blocked') ? `gl_merge_why_${v.blocked}` as Key : `merge_why_${v.blocked}` as Key)], pr, v.retry ? again : null);
   if (e!.busy) return bar('busy', [h('span', { class: 'pulse' }), h('b', {}, t('merge_busy', { ref }))], pr);
   if (e!.confirm) return bar('confirm', [h('b', {}, t('merge_confirm_q', { ref })), ' ', t('merge_confirm_how1'), sha(), t('merge_confirm_how2')], pr,
     h('button', { class: 'btn', type: 'button', onclick: () => { e!.confirm = false; render(); } }, t('merge_cancel')),
@@ -2564,7 +2953,7 @@ function mergeBanner(f: PublicThread) {
 }
 // "→ Issue" button: only if the space has linked repos; the hub checks everything again (trust, repo).
 function issueEl(f: PublicThread) {
-  if (f.issue) return h('span', { class: 'issue-ok' }, ghLink(f.issue.url, `${f.issue.repo.split('/')[1]}#${f.issue.number}`));
+  if (f.issue) return h('span', { class: 'issue-ok' }, issueLink(f, `${repoShort(f.issue.repo)}#${f.issue.number}`));
   if (f.issuePending) return h('span', { class: 'issue-ok' }, t('issue_pending'));
   const repos = S.repos.get(f.space) ?? [];
   if (!repos.length) return null;
@@ -2587,8 +2976,11 @@ function labelClass(hex: string): string {
   if (!labelRules.has(hex)) { labelSheet.insertRule(`.lb.lc-${hex}{background:#${hex};color:#${labelInk(hex)}}`); labelRules.add(hex); }
   return `lc-${hex}`;
 }
+let glAsked = ''; // space whose GitLab board was asked on this entry of the Board ('' = left)
 function overview(space: string) {
   const gh = S.github.get(space);
+  if (gitlabReadDue(gh, glAsked, space)) { glAsked = space; send({ type: 'glboard.read', client_id: rand().slice(0, 20), space }); }
+  const gl = gh?.forge === 'gitlab';
   // Board-driven space: every open item, the title opens its thread (loaded on demand: history carries it).
   const ext = S.driver.get(space) === 'board';
   const groups = boardGroups(gh, [...S.threads.values()].filter(f => f.space === space && f.kind !== 'topic'), ext);
@@ -2598,10 +2990,10 @@ function overview(space: string) {
   type Item = GhSnapshot['items'][number];
   // Type only when it is not an issue (PR, draft PR, draft item).
   const kind = (i: Item) => i.kind === 'issue' ? null : h('span', { class: 'bk' },
-    i.kind === 'pr' ? (i.state === 'DRAFT' ? `${t('gh_pr')} · ${t('gh_draft_tag')}` : t('gh_pr')) : t('gh_draft'));
+    i.kind === 'pr' ? (i.state === 'DRAFT' ? `${t(gl ? 'gl_mr_card' : 'gh_pr')} · ${t('gh_draft_tag')}` : t(gl ? 'gl_mr' : 'gh_pr')) : t('gh_draft'));
   const title = (i: Item) => ext && i.thread ? h('a', { href: `#/${encodeURIComponent(space)}/${encodeURIComponent(i.thread)}`, class: 'ov-thread',
     onclick: (e: Event) => { e.preventDefault(); toThread(i.thread!); } }, i.title) : ghLink(i.url, i.title);
-  const ref = (i: Item) => i.repo && i.number ? h('span', { class: 'bref' }, ext ? ghLink(i.url, `${i.repo.split('/')[1]}#${i.number}`) : `${i.repo.split('/')[1]}#${i.number}`) : null;
+  const ref = (i: Item) => { const r = itemRef(i); return r ? h('span', { class: 'bref' }, ext || gl ? ghLink(i.url, r) : r) : null; };
   const labels = (i: Item, n: number) => {
     const ls = itemLabels(i);
     return [...ls.slice(0, n).map(l => h('span', { class: `lb${l.color ? ` ${labelClass(l.color)}` : ''}` }, l.name)),
@@ -2628,9 +3020,10 @@ function overview(space: string) {
       h('button', { class: mode === m ? 'on' : '', 'aria-pressed': String(mode === m), onclick: () => setMode(m) }, icon(ic, 14) as unknown as Node, t(k)))) : null;
   return h('section', { class: `overview board ${mode}` },
     h('header', {}, menuBtn(), h('div', {}, h('h2', {}, t('board_title', { space: spaceName(space) })),
-      h('p', {}, gh ? h('span', {}, t('gh_project'), ghLink(gh.project.url, gh.project.title), t('gh_read', { ago: ago(gh.at) }), ext ? ` · ${t('board_ext_sub')}` : '')
+      h('p', {}, gh ? h('span', {}, t(gl ? 'gl_board' : 'gh_project'), ghLink(gh.project.url, gh.project.title), t('gh_read', { ago: ago(gh.at) }), ext ? ` · ${t('board_ext_sub')}` : '')
         : t('gh_pending'))), seg),
     h('div', { class: 'scroll' }, ext ? flowBlock(space) : null,
+      gh?.error === 'gitlab' ? h('div', { class: 'err sp-err', role: 'status', 'data-k': 'gl-board-err' }, t('board_gitlab_err')) : null,
       ...(groups.length ? body
         : gh?.error === 'not_installed' ? [h('div', { class: 'empty' }, t('board_not_installed'))]
         : gh ? [h('div', { class: 'empty' }, t('board_all_linked'))] : [])));
@@ -2747,7 +3140,7 @@ function onSpaceUpdated(d: SpaceInfo & { member: boolean; humans?: Person[]; age
   if (d.member) {
     if (d.driver) S.driver.set(d.id, d.driver);
     if (d.memPending !== undefined) mem().pendingSet(d.id, d.memPending); // 0 = no longer a reviewer, or nothing waits
-    S.spaces = S.spaces?.map(s => s.id === d.id ? { id: d.id, name: d.name, ...(d.modules ? { modules: d.modules } : {}), ...(d.nontech ? { nontech: true as const } : {}), ...(d.admin ? { admin: true as const } : {}) } : s) ?? null;
+    S.spaces = S.spaces?.map(s => s.id === d.id ? { id: d.id, name: d.name, ...(d.icon ? { icon: d.icon } : {}), ...(d.modules ? { modules: d.modules } : {}), ...(d.nontech ? { nontech: true as const } : {}), ...(d.admin ? { admin: true as const } : {}) } : s) ?? null;
     // Member added or renamed, agent joined or removed: messages, the @ list and the Lounge stack follow at once.
     if (d.humans && S.people.has(d.id)) S.people.set(d.id, withAgents(d.humans, S.people.get(d.id)!, d.agents,
       a => ({ id: a, name: a[0].toUpperCase() + a.slice(1), kind: 'agent' as const }))
@@ -2756,10 +3149,10 @@ function onSpaceUpdated(d: SpaceInfo & { member: boolean; humans?: Person[]; age
   }
   S.spaces = S.spaces?.filter(s => s.id !== d.id) ?? null; S.mySpaces?.delete(d.id);
   for (const [k, f] of S.threads) if (f.space === d.id) S.threads.delete(k);
-  // Settings opened by the admin (they just archived it, or another tab did): spaces page, where the archived ones are.
+  // Settings opened by the admin (they just archived it, or another tab did): Platform › Spaces, where it is unarchived.
   // This `space.updated` arrives before `space.saved`: without this, the admin would end up on Now with no way back.
-  if (S.view.kind === 'settings' && S.view.id === d.id && S.admin) { S.view = { kind: 'newspace' }; return; } // global admin: the spaces page
-  if (S.view.kind !== 'now' && S.view.kind !== 'newspace' && S.view.id === d.id) { S.view = { kind: 'now' }; S.sel = null; }
+  if (S.view.kind === 'settings' && S.view.id === d.id && S.admin) { S.view = { kind: 'platform', tab: 'spaces' }; return; }
+  if ('id' in S.view && S.view.id === d.id) { S.view = { kind: 'now' }; S.sel = null; }
 }
 
 // "Summary": living summary written by the agent (protocol field `status`). Text rendering only (textContent).
@@ -2791,7 +3184,7 @@ function conv() {
   if (!f && S.view.kind === 'lounge') return newTopic(S.view.id);
   if (!f) return h('section', { class: 'conv' }, h('div', { class: 'blank' }, S.view.kind === 'closed' || S.view.kind === 'later' ? t('pick_shelved') : t('pick_thread')));
   if (f.kind === 'topic') return topicView(f);
-  const all = convOrder(S.msgs.get(f.id)?.values() ?? []);
+  const all = convOrder(S.msgs.get(f.id)?.values() ?? [], turnOn(f));
   const act = (kind: string, ic: string, key: Key) => iconBtn(ic, t(key), () => send({ type: 'action', thread: f.id, kind }));
   const ta = h('textarea', { placeholder: t(touchOnly() ? 'write_to_touch' : 'write_to', { agent: f.owner }), ...NO_AUTOFILL,
     // Phone: writing folds the Summary, so the keyboard leaves room for the messages.
@@ -2799,8 +3192,8 @@ function conv() {
   const sug = h('div', { class: 'suggest', hidden: true });
   attachMentions(ta, f.space, sug);
   const att = attachments(f.id, f.space, ta);
-  const go = () => { const text = msgText(cur(ta), att, go); if (text) notePosted(f); if (text && send({ type: 'post', client_id: rand().slice(0, 20), space: f.space, thread: f.id, text, ...att.payload() })) { noteMentions(f.space, text); cur(ta).value = ''; drafts.delete(f.id); att.clear(); toBottom(); } };
-  const composer = editableComposer(f, ta, sug, att, go, h('span', { class: 'grow' }, t('send_in'), h('span', { class: 'route' }, f.title)));
+  const go = () => { const text = msgText(cur(ta), att, go); if (text) notePosted(f); if (text && send({ type: 'post', client_id: rand().slice(0, 20), space: f.space, thread: f.id, text, ...att.payload(), ...rp().payload(f.id) })) { noteMentions(f.space, text); rp().sent(f.id); cur(ta).value = ''; drafts.delete(f.id); att.clear(); toBottom(); } };
+  const composer = editableComposer(f, ta, sug, att, go);
   const msgs = msgsEl(f, all);
   // `work`: a thread (not a topic nor an empty screen), the graph-paper background (style.css)
   return h('section', { class: 'conv work' },
@@ -2820,7 +3213,12 @@ const convHeads = (...kids: (Node | null)[]) => h('div', { class: 'heads' }, ...
 // Right column of a thread: Code (issue, repos, branch, PR, commits and their CI), Assets (files, shared resources),
 // Timeline. Asked on opening, on another thread, and again 1.5 s after the open thread moved (`updatedAt`).
 function setInfo(on: boolean) { S.info = on; try { localStorage.setItem('briefling.info', on ? '1' : '0'); } catch { /* private mode */ } render(); }
-const infoBtn = () => iconBtn('info', t('det_title'), () => setInfo(!S.info), { class: `btn ic info-btn ${S.info ? 'on' : ''}`, 'aria-pressed': String(S.info) });
+// A document open (client/src/documentsview.ts) holds the same column: the button then brings the info back in its place.
+const infoBtn = () => { const doc = !!S.sel && docs().isOpen(S.sel), on = S.info && !doc;
+  return iconBtn('info', t('det_title'), () => { docs().close(); setInfo(doc || !S.info); }, { class: `btn ic info-btn ${on ? 'on' : ''}`, 'aria-pressed': String(on) }); };
+// ---------------------------------------------------------------- agents' documents (client/src/documentsview.ts)
+let DOCS: ConvPaneModule | null = null;
+const docs = () => DOCS ??= documentsModule(kitOf(), { md: (text, space) => renderMarkdown(text, x => richText(x, space), { headings: 'doc' }), fmtSize, iconBtn, previewUrl: cfg.previewUrl });
 let detailsTimer: number | undefined;
 function askDetails(f: PublicThread) {
   const key = `${f.id}|${f.updatedAt}`, e = S.details.get(f.id);
@@ -2835,7 +3233,7 @@ function askDetails(f: PublicThread) {
 }
 /** Commit row of the panel: the short sha only (the repo is the row above), linked to GitHub. */
 const shaLink = (c: { repo: string; sha: string }) => { const u = commitUrl(c); return [u ? h('a', { class: 'det-sha', href: u, target: '_blank', rel: 'noopener noreferrer' }, h('code', {}, c.sha.slice(0, 7))) : h('code', { class: 'det-sha' }, c.sha.slice(0, 7))]; };
-const repoShort = (repo: string) => repo.split('/')[1] ?? repo;
+const repoShort = (repo: string) => repo.split('/').pop() || repo; // last segment: a GitLab path may have subgroups
 /** Day header of the timeline: Today, Yesterday, else « Mon 26 Oct ». */
 function detDay(ts: number) {
   const d = new Date(ts), now = new Date(), day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
@@ -2860,7 +3258,7 @@ function infoPane(f: PublicThread) {
   if (!d) return h('aside', { class: 'det', 'aria-label': t('det_title') }, head, h('div', { class: 'det-body' }, h('p', { class: 'det-muted' }, e.err || t('ex_loading'))));
   // Code
   const code: Child[] = [];
-  if (f.issue) code.push(detRow('issue', h('span', { class: 'v' }, ghLink(f.issue.url, t('det_issue', { ref: `${repoShort(f.issue.repo)}#${f.issue.number}` }))),
+  if (f.issue) code.push(detRow('issue', h('span', { class: 'v' }, issueLink(f, t('det_issue', { ref: `${repoShort(f.issue.repo)}#${f.issue.number}` }))),
     f.board ? detPill(f.board.state === 'OPEN' ? 'open' : 'done', t(f.board.state === 'OPEN' ? 'det_issue_open' : 'det_issue_closed')) : null));
   for (const b of codeBlocks(d, f.ci, e.prs)) {
     code.push(detRow('github', h('span', { class: 'v' }, ghLink(`https://github.com/${b.repo}`, b.repo))));
@@ -2879,9 +3277,9 @@ function infoPane(f: PublicThread) {
     return detRow('file', h('span', { class: 'v' }, u ? h('a', { href: u, target: '_blank', rel: 'noopener noreferrer' }, x.name) : x.name),
       h('span', { class: 'det-meta' }, `${personOf(x.by)} · ${since(x.at)}`));
   });
-  for (const r of S.resources.values()) {
-    if (r.space !== f.space || (r.holder !== f.id && !r.queue.includes(f.id))) continue;
-    assets.push(detRow('lock', h('code', { class: 'v' }, r.resource), r.holder === f.id ? detPill('open', t('det_res_held')) : detPill('wait', t('det_res_waiting'))));
+  for (const r of S.actions.values()) {
+    if (r.space !== f.space || (!r.holders.includes(f.id) && !r.queue.includes(f.id))) continue;
+    assets.push(detRow('lock', h('code', { class: 'v' }, r.action), r.holders.includes(f.id) ? detPill('open', t('det_res_held')) : detPill('wait', t('det_res_waiting'))));
   }
   if (!assets.length) assets.push(h('p', { class: 'det-muted' }, t('det_assets_none')));
   // Invited contributors (Thread.invited): a lead invites or removes them; everyone sees who is invited.
@@ -2898,7 +3296,7 @@ function infoPane(f: PublicThread) {
   const tl: Child[] = [];
   let day = '';
   const evEl = (r: TimelineRow) => {
-    const vars: Record<string, string> = { ...r.vars, who: personOf(r.who) };
+    const vars: Record<string, string> = { ...r.vars, who: personOf(r.who), ...(r.by ? { by: personOf(r.by) } : {}) };
     if (r.key === 'det_ci') vars.verdict = t(`ci_${r.vars.verdict}` as Key);
     if (r.key === 'det_opened_from') vars.title = quote(r.vars.title);
     return h('li', { class: `det-ev tone-${r.tone}` }, h('span', { class: 'det-t' }, hhmm(r.at)), h('span', { class: 'det-dot' }),
@@ -2944,7 +3342,7 @@ function ciBadge(f: PublicThread) {
     h('span', { class: `ci-dot ci-${tone}`, 'aria-hidden': 'true' }), t(CI_SHORT[tone]));
 }
 const CI_SHORT = { run: 'ci_short_run', green: 'ci_short_green', red: 'ci_short_red', grey: 'ci_short_grey' } as const;
-const commitLink = (p: { repo: string; sha: string }, cls = 'ci-ref') => {
+const commitLink = (p: { repo: string; sha: string; commit?: string }, cls = 'ci-ref') => {
   const url = commitUrl(p);
   return url ? h('a', { class: cls, href: url, target: '_blank', rel: 'noopener noreferrer' }, ciRef(p)) : h('code', { class: cls }, ciRef(p));
 };
@@ -2961,7 +3359,7 @@ function ciLineEl(r: CiReport) {
   const { before, after } = ciLineParts(r);
   const head = h('p', {}, before, commitLink(r), after);
   const list = r.failed.length ? h('ul', { class: 'ci-list' }, ...r.failed.map(c => {
-    const url = checkUrl(c.url);
+    const url = checkUrl(c.url, r.commit !== undefined);
     const name = h('code', {}, c.name);
     return h('li', {}, url ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, name) : name, ` ${c.conclusion.replace(/_/g, ' ')}`);
   })) : null;
@@ -2978,18 +3376,24 @@ function costEl(f: PublicThread, where: 'crumb' | 'bar') {
   return h('span', { class: `cost cost-${where}`, title, 'aria-label': title, tabindex: '0' }, costLabel(f.usage, lang()));
 }
 // ---------------------------------------------------------------- composer and the edit of the last message (client/src/composerview.ts)
+// ---------------------------------------------------------------- voice mode of the composer (client/src/voicemodeview.ts)
+const voiceMode = voiceModeModule(kitOf(), S, { urlFor });
 const { editableComposer, voiceAgentOf, sendBtn, startEdit, stepStop, editHint, NO_AUTOFILL, touchOnly, onEnterSend, drafts, bindDraft } = composerModule(kitOf(), S, {
-  rand, cap, iconBtn, keyed, costEl, openSecret, noteMentions, pendings, sendWait, pvOpen, openPreview, askVoice,
+  rand, cap, iconBtn, keyed, costEl, openSecret, noteMentions, pendings, sendWait, pvOpen, openPreview, askVoice, voiceMode,
+  replyBanner: f => rp().banner(f), replyCancel: th => rp().cancel(th),
   paletteOn: () => P.open, profileOn: () => lg().profileOn(), viewerOn: () => !!vw.viewer });
 /** Messages of a thread (keyed by id) and the "New messages ↓" pill, cleared once the reader reaches the bottom. */
 function msgsEl(f: PublicThread, all: Message[]) {
   const notice = noticeAfter(S.undelivered, f.id, all.map(m => m.id));
   const scrolled = (e: Event) => { const el = e.currentTarget as HTMLElement; if (S.below === f.id && atBottom(el.scrollTop, el.scrollHeight, el.clientHeight)) { S.below = ''; render(); } };
   const u = S.loaded.has(f.id) ? unreadOf(f.id, all) : null;
-  return h('div', { class: 'msgs', onscroll: scrolled, ...unreadAttrs(f.id, u) }, unreadPill(f.id, u),
-    ...(S.loaded.has(f.id) ? [hasOlder(S.older, f.id) ? h('div', { class: 'older', 'data-k': 'older', 'data-thread': f.id }, t('ex_loading')) : null, ...all.flatMap(m => [m.id === u?.first && !u.more ? unreadSep() : null, editMark(flashed(keyed(messageEl(m, all, f), `m:${m.id}`), m.id), m.id), notice?.after === m.id ? undeliveredEl(notice.agent) : null]),
+  const gap = isGeneral(f) ? GAP_LOUNGE : GAP_THREAD;
+  const strip = imageRuns(all, i => { const p = groupPrev(all, i); return !!p && groupsUnder({ ...p, lead: p.type === 'text' }, { ...all[i], lead: true }, gap) && !reactionsOf(all[i]).length; });
+  // `.sc-in`: the scrolled content in one box, which carries the texture (style.css), so it scrolls with the messages.
+  return h('div', { class: 'msgs', onscroll: scrolled, ...unreadAttrs(f.id, u) }, h('div', { class: 'sc-in' }, unreadPill(f.id, u),
+    ...(S.loaded.has(f.id) ? [hasOlder(S.older, f.id) ? h('div', { class: 'older', 'data-k': 'older', 'data-thread': f.id }, t('ex_loading')) : null, ...all.flatMap(m => [m.id === u?.first && !u.more ? unreadSep() : null, strip.hidden.has(m.id) ? null : editMark(flashed(keyed(messageEl(m, all, f, undefined, strip.heads.get(m.id)), `m:${m.id}`), m.id), m.id), notice?.after === m.id ? undeliveredEl(notice.agent) : null]),
       notice && notice.after === null ? undeliveredEl(notice.agent) : null, ...voiceDraftEls(f), workingEl(f), bgWorkingEl(f), ...activityEls(f), ...browserEls(f)] : [h('div', { class: 'blank', 'data-k': 'blank' }, t('ex_loading'))]),
-    S.below === f.id ? h('div', { class: 'pill-wrap down', 'data-k': 'pill:down' }, h('button', { class: 'btn pill', type: 'button', onclick: toBottom }, t('new_messages'), icon('arrowDown', 14) as unknown as Node)) : null);
+    S.below === f.id ? h('div', { class: 'pill-wrap down', 'data-k': 'pill:down' }, h('button', { class: 'btn pill', type: 'button', onclick: toBottom }, t('new_messages'), icon('arrowDown', 14) as unknown as Node)) : null));
 }
 /** The message being edited (or waiting for the agent's stop to be edited): highlighted in the list. */
 function editMark<T extends Element | null>(el: T, id: string): T { if (el && S.editing?.msg === id) el.classList.add('editing'); return el; }
@@ -3020,9 +3424,9 @@ function fabEl(gid: string, fab: ReturnType<typeof unreadFab>) {
 }
 /** After a render or a scroll: point the pill's arrow at its next target (rule: `fabDir`), swapping the icon alone. */
 function fabArrow(sc: HTMLElement) {
-  const el = sc.querySelector<HTMLElement>(':scope > [data-k="fab:unread"]'), btn = el?.querySelector('button');
+  const el = sc.querySelector<HTMLElement>(':scope > .sc-in > [data-k="fab:unread"]'), btn = el?.querySelector('button');
   if (!el || !btn) return;
-  const target = sc.querySelector<HTMLElement>(`:scope > [data-k="${el.dataset.next}"]`)?.getBoundingClientRect() ?? null;
+  const target = sc.querySelector<HTMLElement>(`:scope > .sc-in > [data-k="${el.dataset.next}"]`)?.getBoundingClientRect() ?? null;
   const dir = fabDir(target, sc.getBoundingClientRect());
   fabUp = dir === 'up';
   if (el.dataset.dir === dir) return;
@@ -3032,22 +3436,22 @@ function fabArrow(sc: HTMLElement) {
  *  history, or what the feed's top sentinel pages), and a marker in view retires its pill. */
 function unreadAfter(app: Element) {
   for (const sc of app.querySelectorAll<HTMLElement>('[data-uid]')) {
-    const id = sc.dataset.uid!, sep = sc.querySelector<HTMLElement>(':scope > [data-k="unread-sep"]'), top = sc.getBoundingClientRect().top;
-    const off = () => { pillOff.add(id); sc.querySelector(':scope > [data-k="pill:unread"]')?.remove(); };
+    const id = sc.dataset.uid!, sep = sc.querySelector<HTMLElement>(':scope > .sc-in > [data-k="unread-sep"]'), top = sc.getBoundingClientRect().top;
+    const off = () => { pillOff.add(id); sc.querySelector(':scope > .sc-in > [data-k="pill:unread"]')?.remove(); };
     if (unreadJump === id) {
       if (sep && sc.dataset.more !== '1') { unreadJump = ''; off(); sc.scrollTop += sep.getBoundingClientRect().top - top - 8; continue; }
       const feed = sc.classList.contains('feed-msgs');
       if (feed && feedLoad.space && (feedLoad.msgs || feedLoad.topics)) { if (feedLoad.topics) loadMore(feedLoad.space); if (feedLoad.msgs) loadOlder(id); }
       else if (!feed && hasOlder(S.older, id)) loadOlder(id);
       else { unreadJump = ''; off(); sc.scrollTop = 0; } // not found (deleted?): the top is the closest
-    } else if (sep && sc.querySelector(':scope > [data-k="pill:unread"]') && sepInView(sc, sep)) off();
+    } else if (sep && sc.querySelector(':scope > .sc-in > [data-k="pill:unread"]') && sepInView(sc, sep)) off();
   }
 }
 /** Unread topic cards fully on screen count as reached by the floating pill, like its « New messages » line (Blair,
  *  Nov 7: « 1 active topic ↓ » showed for a topic just opened under his eyes, the feed at the bottom). True = one added. */
 function fabSeen(sc: HTMLElement): boolean {
   const a = sc.getBoundingClientRect(); let added = false;
-  for (const c of sc.querySelectorAll<HTMLElement>(':scope > [data-k^="c:"]')) {
+  for (const c of sc.querySelectorAll<HTMLElement>(':scope > .sc-in > [data-k^="c:"]')) {
     const id = c.dataset.k!.slice(2), f = S.threads.get(id), r = c.querySelector(':scope > .fc-att')?.getBoundingClientRect();
     if (!f || !r || fabDone.has(id) || !topicCardWhen(f, unread).unread) continue;
     if (r.top >= a.top - 1 && r.bottom <= a.bottom + 1) { fabDone.add(id); added = true; }
@@ -3056,7 +3460,7 @@ function fabSeen(sc: HTMLElement): boolean {
 }
 /** Cards just seen: redraw the pill alone, not the page (a render would drop the `flash` of a card just jumped to). */
 function fabRefresh(sc: HTMLElement) {
-  const old = sc.querySelector(':scope > [data-k="fab:unread"]');
+  const old = sc.querySelector(':scope > .sc-in > [data-k="fab:unread"]');
   if (!old || !fabLast || !fabSeen(sc)) return;
   const el = fabEl(fabLast.gid, unreadFab(fabLast.u, pillOff.has(fabLast.gid), fabLast.topics, fabDone));
   if (el) old.replaceWith(el); else old.remove();
@@ -3069,7 +3473,7 @@ document.addEventListener('scroll', e => {
   const sc = e.target;
   if (sc instanceof HTMLElement && sc.matches('.list.feed .feed-msgs')) { fabRefresh(sc); fabArrow(sc); }
   if (!(sc instanceof HTMLElement) || !sc.dataset.uid || unreadJump === sc.dataset.uid) return;
-  const sep = sc.querySelector(':scope > [data-k="unread-sep"]'), pill = sc.querySelector(':scope > [data-k="pill:unread"]');
+  const sep = sc.querySelector(':scope > .sc-in > [data-k="unread-sep"]'), pill = sc.querySelector(':scope > .sc-in > [data-k="pill:unread"]');
   if (sep && pill && sepInView(sc, sep)) { pillOff.add(sc.dataset.uid); pill.remove(); }
   else if (sep && !pillOff.has(sc.dataset.uid) && sc.classList.contains('feed-msgs') && sepInView(sc, sep)) { pillOff.add(sc.dataset.uid); render(); }
 }, true);
@@ -3092,11 +3496,12 @@ function cardsOf(el: Element | null): [string, string][] { return [...(el?.query
 // synchronous navigation: test/ui-render.py asserts right after a click (its motion step lifts `webdriver`).
 let shownScreen: Screen | null = null, vtWait = false;
 const screenNow = (): Screen => {
-  const detail = mem().detail() || rd().detail() || ex().detail() || (S.info && S.sel ? 'info' : '');
+  const detail = mem().detail() || rd().detail() || ex().detail() || (S.sel && docs().isOpen(S.sel) ? 'doc' : '') || (S.info && S.sel ? 'info' : '');
   return { key: `${routeOf(S.view, S.sel)}|${detail}`, depth: S.sel || detail ? 1 : 0 };
 };
 function render() {
   if (vtWait) return;
+  voiceMode.leftIfNot(S.sel); // leaving the conversation leaves its voice mode
   const dir = lg().signingIn() ? null : vtDir(shownScreen, screenNow());
   const doc = document as Document & { startViewTransition?: (cb: () => void) => { finished: Promise<void> } };
   if (dir && doc.startViewTransition && !reduced() && !navigator.webdriver) {
@@ -3125,6 +3530,7 @@ function moved(ch: Change) {
 
 function draw() {
   syncWatch();
+  if (S.view.kind !== 'overview') glAsked = ''; // left the Board: the next entry reads the GitLab board again
   if (lg().signingIn()) { shownScreen = null; patch(document.getElementById('app')!, lg().loginView()); return; }
   freezeMarks();
   markSeen();
@@ -3133,12 +3539,14 @@ function draw() {
     S.view = { kind: 'space', id: S.view.id }; S.sel = null;
     lastRoute = routeOf(S.view, null); history.replaceState(null, '', lastRoute);
   }
-  // View of a module turned off (old link, open tab): the space's threads, without a history entry.
-  if (S.view.kind in VIEW_MODULE && 'id' in S.view && !viewOn(S.view.kind, modsOf(S.view.id))) {
-    S.view = { kind: 'space', id: S.view.id }; S.sel = null;
+  // View of a module turned off (old link, open tab): the space's threads, without a history entry. Unless the module
+  // keeps its entry off (the Reminders view for the routines: ClientModule.offShown).
+  const v0 = S.view;
+  if (v0.kind in VIEW_MODULE && 'id' in v0 && !viewOn(v0.kind, modsOf(v0.id)) && !mods().some(m => m.view === v0.kind && m.offShown?.(v0.id))) {
+    S.view = { kind: 'space', id: v0.id }; S.sel = null;
     lastRoute = routeOf(S.view, null); history.replaceState(null, '', lastRoute);
   }
-  syncUrl(); SC.seen(S.sel);
+  syncUrl(); SC.seen(S.sel, !('id' in S.view) ? null : S.view.id);
   const pv = pvOpen();
   if (pv && routeOf(S.view, S.sel) !== pv.route) closePreview(); else pvBar(); // navigated away (Back): the preview stops
   remember(lastConv, S.view, S.sel);
@@ -3175,7 +3583,8 @@ function draw() {
   S.shown = { thread: th, count };
   // Another conversation (or none) on screen: the edit is cancelled. The Comptoir feed has its own composer (General).
   if (S.editing && S.editing.thread !== th && S.editing.thread !== shownGeneral()?.id) S.editing = null;
-  if (vw.viewer && vw.viewer.thread !== th) vw.viewer = null;           // the viewer belongs to its conversation
+  // The viewer belongs to its conversation, or to the General shown in the Discussion feed beside it.
+  if (vw.viewer && vw.viewer.thread !== th && vw.viewer.thread !== shownGeneral()?.id) vw.viewer = null;
   if (S.editing?.phase === 'stopping') stepStop(S.editing);
   // Metrics: computed by the hub on demand, asked on every entry and period change (never polled).
   if (v.kind === 'metrics') mx().entered(v.id, ws?.readyState === WebSocket.OPEN);
@@ -3189,6 +3598,8 @@ function draw() {
   // Radar: listed by the hub on every entry, then kept up to date by `radar.updated` (never polled).
   if (v.kind === 'radar') rd().entered(v.id, ws?.readyState === WebSocket.OPEN, spaceAdmin(v.id));
   else rd().left();
+  if (v.kind === 'platform' && !pfShown) pf().reset();
+  pfShown = v.kind === 'platform';
   // Applets: listed on every entry (leads), then by the answer of each save, delete or run.
   if (v.kind === 'applets') ap().entered(v.id, ws?.readyState === WebSocket.OPEN, v.pin);
   else ap().left();
@@ -3202,28 +3613,29 @@ function draw() {
   const mv = modViewOf(v), shownMod = mv ? `${mv.kind}:${mv.id}` : '';
   if (modShown && modShown !== shownMod) mods().find(m => modShown.startsWith(`${m.view}:`))?.leave?.();
   modShown = shownMod;
-  const mid = pin && S.sel && v.kind === 'applets' ? keyed(ap().pinConv(v.id, pin, conv(), back), `v:${routeOf(v, S.sel)}`) : keyed(mv ? modView(mv.kind).el(mv.id) : v.kind === 'overview' ? overview(v.id) : v.kind === 'metrics' ? mx().el(v.id) : v.kind === 'lineage' ? lin().el(v.id) : v.kind === 'radar' ? rd().el(v.id) : v.kind === 'applets' ? ap().appletsView(v.id) : v.kind === 'exchanges' ? ex().el(v.id) : v.kind === 'workflow' ? wf().el(v.id) : v.kind === 'settings' || v.kind === 'newspace' ? st().el() : list(), paneKey);
+  const mid = pin && S.sel && v.kind === 'applets' ? keyed(ap().pinConv(v.id, pin, conv(), back), `v:${routeOf(v, S.sel)}`) : keyed(mv ? modView(mv.kind).el(mv.id) : v.kind === 'overview' ? overview(v.id) : v.kind === 'metrics' ? mx().el(v.id) : v.kind === 'lineage' ? lin().el(v.id) : v.kind === 'radar' ? rd().el(v.id) : v.kind === 'applets' ? ap().appletsView(v.id) : v.kind === 'exchanges' ? ex().el(v.id) : v.kind === 'workflow' ? wf().el(v.id) : v.kind === 'settings' || v.kind === 'newspace' ? st().el() : v.kind === 'platform' ? pf().page(v.tab ?? 'requests', v.item) : list(), paneKey);
   if (S.above !== paneKey) S.above = '';
   if (isList) { if (newAbove(seenCards, cardsOf(mid), firstSeen)) S.above = paneKey; listPill(mid, paneKey); }
   // Narrow screens (style.css @media): one pane at a time (`pane-*`), sidebar as a drawer over a scrim.
-  // Recents: a column on the right of a wide screen (the info pane steps aside meanwhile), a bottom sheet on a phone.
-  const rcSpace = v.kind === 'now' || v.kind === 'newspace' ? undefined : v.id, docked = rc().docked(rcSpace);
-  const infoOf = isList && S.info && S.sel && !docked ? S.threads.get(S.sel) : undefined, info = infoOf && infoOf.kind !== 'topic' ? infoOf : null;
+  // An open document (client/src/documentsview.ts) takes the info's column, topics included.
+  const docPane = isList && S.sel && S.threads.has(S.sel) ? docs().pane(S.sel) : null;
+  const infoOf = isList && S.info && S.sel && !docPane ? S.threads.get(S.sel) : undefined, info = infoOf && infoOf.kind !== 'topic' ? infoOf : null;
   // Lounge without a selection: the feed alone (full width above 700 px, the list pane on a phone), no right pane.
   const right = isList && !(v.kind === 'lounge' && !S.sel);
   // Resizable columns (client/src/panes.ts): a grip per column edge, widths as CSS variables on <html>.
-  const cols: PaneLayout = { lounge: loungeLayout(v, S.sel), list: isList, info: !!info, recents: docked };
-  const ch = patch(app, h('div', { class: pin ? 'shell pinapp' : `shell pane-${paneOf(isList, S.sel)} ${cols.lounge} ${S.drawer ? 'drawer' : ''} ${info ? 'info' : ''} ${docked ? 'recents' : ''}` },
-    ...(pin ? [mid] : [side(), mid, right ? keyed(conv(), `v:${routeOf(v, S.sel)}`) : null, info ? keyed(infoPane(info), `i:${info.id}`) : null, rc().pane(rcSpace), ...grips(cols, h)]),
-    S.drawer ? h('div', { class: 'scrim', 'data-k': 'scrim', onclick: () => { S.drawer = false; render(); } }) : null, sheet(), P.open ? paletteEl() : null, SC.el(), lg().profileOn() ? lg().profileDialog() : null, secretDlg ? secretDialog() : null, SU?.dialog() ?? null, vw.viewer ? viewerEl() : null, netbar() ?? updatebar() ?? SU?.bar() ?? agentbar(), askBanner()));
+  const cols: PaneLayout = { lounge: loungeLayout(v, S.sel), list: isList, info: !!info };
+  const ch = patch(app, h('div', { class: pin ? 'shell pinapp' : `shell pane-${paneOf(isList, S.sel)} ${cols.lounge} ${S.drawer ? 'drawer' : ''} ${info || docPane ? 'info' : ''} ${docPane ? 'docopen' : ''}` },
+    ...(pin ? [mid] : [side(), mid, right ? keyed(conv(), `v:${routeOf(v, S.sel)}`) : null, info ? keyed(infoPane(info), `i:${info.id}`) : docPane ? keyed(docPane, `d:${S.sel}`) : null, ...grips(cols, h)]),
+    S.drawer ? h('div', { class: 'scrim', 'data-k': 'scrim', onclick: () => { S.drawer = false; render(); } }) : null, sheet(), sg().el(), pcard().el(), P.open ? paletteEl() : null, SC.el(), acct().dialog(), lg().profileDialog(), secretDlg ? secretDialog() : null, NTR.dialog(), SU?.dialog() ?? null, nw().dialog(), nh().el(), vw.viewer ? viewerEl() : null, netbar() ?? updatebar() ?? SU?.bar() ?? agentbar(), askBanner()));
   shownScreen = screenNow();
   applyCols(cols);
   moved(ch);
+  segMotion(app);
   growAll(app); // composer height (no field-sizing): before the scroll restores below
   voiceDock(app);
   feedRestore(app.querySelector('.list.feed .feed-msgs'), feedA);
   if (feedJump) { // the card may be older than the loaded page: then the feed simply stays at the bottom
-    const el = app.querySelector(`.list.feed .feed-msgs > [data-k="c:${CSS.escape(feedJump)}"]`);
+    const el = app.querySelector(`.list.feed .feed-msgs > .sc-in > [data-k="c:${CSS.escape(feedJump)}"]`);
     feedJump = '';
     if (el) { el.scrollIntoView({ block: 'center' }); el.classList.add('flash'); window.setTimeout(() => el.classList.remove('flash'), 2600); }
   }
@@ -3351,6 +3763,9 @@ if (vv) {
 
 await handleCallback();
 applyRoute(location.hash);
-await takeNotifTarget();
+void trace('page', 'start', `${here()} vis=${document.visibilityState} sw=${navigator.serviceWorker?.controller ? 'controlled' : 'none'} expects rev=${SW_REV}`);
+NTR.refresh();
+void notifState('push state');
+void checkMissed(await takeNotifTarget('start'), 'start');
 bootTick(); // starts the hub TIMEOUT even if the token or the socket never gets to a render()
 await conn.start();

@@ -7,8 +7,19 @@ import { fold } from '../../protocol/search.ts';
 import { loungeTopics, topicName } from './lounge.ts';
 import { topicFamily, type RowMark } from './spawned.ts';
 
-export type RecentsFilter = 'all' | 'active' | 'unread';
-export const RECENTS_FILTERS: readonly RecentsFilter[] = ['all', 'active', 'unread'];
+/** The one filter bar of Recents, the Bar's Topics and Now: All / For me / Active / Unread. */
+export type RecentsFilter = 'all' | 'mine' | 'active' | 'unread';
+export const RECENTS_FILTERS: readonly RecentsFilter[] = ['all', 'mine', 'active', 'unread'];
+/** A stored filter (localStorage), anything else = `fallback`. */
+export const parseFilter = (s: string | null | undefined, fallback: RecentsFilter): RecentsFilter =>
+  RECENTS_FILTERS.find(x => x === s) ?? fallback;
+
+/** Who a conversation concerns, for « For me ». */
+export interface Me { id: string | null; turn(f: PublicThread): boolean }
+/** « For me »: my turn, a topic I started, a conversation I opened or wrote in (`people`), or where I was @mentioned
+ *  (`mentioned`). Not « someone else's turn », not a conversation I only read. */
+export const concernsMe = (f: PublicThread, me: Me): boolean =>
+  me.turn(f) || (!!me.id && (f.author === me.id && !f.authorAgent || !!f.people?.includes(me.id) || !!f.mentioned?.includes(me.id)));
 
 export interface RecentsOpts {
   filter: RecentsFilter;
@@ -17,6 +28,8 @@ export interface RecentsOpts {
   unread(f: PublicThread): boolean;
   /** Moving now as shown (in progress, my turn, waiting): « Active ». */
   active(f: PublicThread): boolean;
+  /** « For me » (`concernsMe`); none = nothing passes it. */
+  mine?(f: PublicThread): boolean;
 }
 
 export interface RecentRow {
@@ -95,7 +108,7 @@ export function toggleTag(q: string, tag: string): string {
 }
 
 /** Tags used in the space's branches, most used first then by name: the filter bar of the pane. */
-export function recentsTags(all: Iterable<PublicThread>, space: string): string[] {
+export function recentsTags(all: Iterable<PublicThread>, space: string | undefined): string[] {
   const n = new Map<string, number>();
   for (const b of branches(all, space)) for (const r of b.rows) for (const t of tagsOf(r.f)) n.set(t, (n.get(t) ?? 0) + 1);
   return [...n].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([t]) => t);
@@ -109,7 +122,7 @@ export function recentsTree(all: Iterable<PublicThread>, space: string | undefin
   const hits = (f: PublicThread) => { const n = fold(nameOf(f)); return ws.every(w => n.includes(w)); };
   // A `#tag` matches the row's own tags (a prefix, while it is being typed); its parents stay as context.
   const tagged = (f: PublicThread) => tags.every(t => tagsOf(f).some(x => x.startsWith(t)));
-  const pass = (f: PublicThread) => o.filter === 'all' || (o.filter === 'unread' ? o.unread(f) : o.active(f));
+  const pass = (f: PublicThread) => o.filter === 'all' || (o.filter === 'unread' ? o.unread(f) : o.filter === 'mine' ? !!o.mine?.(f) : o.active(f));
   const out: Omit<RecentRow, 'rails' | 'down'>[] = [];
   for (const b of branches(all, space)) {
     const keep = new Map<number, boolean>(); // row index -> matched itself (false = kept as context)
@@ -142,7 +155,7 @@ function lanes(rows: { depth: number }[], i: number): { rails: number[]; down: b
 }
 
 /** Unread conversations of the pane (its « Unread » count and the Recents button's badge). */
-export const recentsUnread = (all: Iterable<PublicThread>, space: string, unread: (f: PublicThread) => boolean): number =>
+export const recentsUnread = (all: Iterable<PublicThread>, space: string | undefined, unread: (f: PublicThread) => boolean): number =>
   branches(all, space).reduce((n, b) => n + b.rows.filter(r => unread(r.f)).length, 0);
 
 export interface FlatRecent { f: PublicThread; /** Rail conversation of its branch (a thread's topic), none for a rail row. */ root?: PublicThread }
@@ -153,11 +166,16 @@ export function recentsFlat(all: Iterable<PublicThread>, space: string | undefin
     .sort((a, b) => b.f.updatedAt - a.f.updatedAt || (a.f.id < b.f.id ? 1 : -1)).slice(0, limit);
 }
 
-/** « Now »: the Recents tree of every space, Active rows only (plus my turns, whatever their state),
- *  the branches holding one of my turns first, each group keeping its activity order. Same rows as the pane, so the
- *  view draws them the same way. A space I muted (`muted`, client/src/mute.ts) only brings my turns. */
-export function nowTree(all: Iterable<PublicThread>, o: Pick<RecentsOpts, 'unread' | 'active'>, mine: (f: PublicThread) => boolean, muted?: ReadonlySet<string>): RecentRow[] {
-  const rows = recentsTree(all, undefined, { filter: 'active', q: '', unread: o.unread, active: f => (o.active(f) && !muted?.has(f.space)) || mine(f) });
+/** « Now »: the Recents tree of every space under the filter bar (Active by default; All brings the past too), plus my
+ *  turns whatever their state and the filter, the branches holding one of my turns first, each group keeping its
+ *  activity order. Same rows as the pane, so the view draws them the same way. A space I muted (`muted`,
+ *  client/src/mute.ts) only brings my turns. */
+export function nowTree(all: Iterable<PublicThread>, o: Pick<RecentsOpts, 'unread' | 'active' | 'mine'> & Partial<Pick<RecentsOpts, 'filter' | 'q'>>,
+  mine: (f: PublicThread) => boolean, muted?: ReadonlySet<string>): RecentRow[] {
+  const filter = o.filter ?? 'active';
+  const by: Record<RecentsFilter, (f: PublicThread) => boolean> = { all: () => true, active: o.active, unread: o.unread, mine: o.mine ?? (() => false) };
+  // A muted space passes no filter, « All » included: only my turns (and the topic they hang from) come from it.
+  const rows = recentsTree(all, undefined, { filter: 'active', q: o.q ?? '', unread: o.unread, active: f => mine(f) || (!muted?.has(f.space) && by[filter](f)) });
   const bs: RecentRow[][] = [];
   for (const r of rows) if (r.depth === 0) bs.push([r]); else bs[bs.length - 1].push(r);
   const has = (b: RecentRow[]) => b.some(r => !r.ctx && mine(r.f));

@@ -1,9 +1,10 @@
 // Introspection (`space_threads`, `thread_read`, `space_metrics` agent tools): an agent reads back conversations of a
 // space it serves, read only. The router keeps the dispatch (behind the agent turn gate of fromInstance) and
 // readableSpace, shared with the project memory.
-import { LINEAGE_PERIODS, METRICS_MAX_THREADS, METRICS_PERIODS, THREAD_STATES, type HubFrame, type IntrospectMessage, type IntrospectRead, type IntrospectThread, type Message } from '../../protocol/frames.ts';
+import { LINEAGE_PERIODS, METRICS_MAX_THREADS, METRICS_PERIODS, THREAD_STATES, type HubFrame, type IntrospectMessage, type IntrospectRead, type IntrospectThread, type Message, type Thread } from '../../protocol/frames.ts';
 import { backstageAgent } from '../../protocol/memory.ts';
 import { threadDetails } from './details.ts';
+import { flowsTo } from './access.ts';
 import { lineageOf } from './lineage.ts';
 import { metricsOf } from './metrics.ts';
 import { METRICS_READS, byActivity, id, need, pool, publicThread, readableSpace, str, type Deps, type Instance, type StoredThread } from './router.ts';
@@ -11,10 +12,10 @@ import { METRICS_READS, byActivity, id, need, pool, publicThread, readableSpace,
 /** Introspection pages stay under API Gateway's 128 KB per message, like `history`. */
 export const INTROSPECT_PAGE = 30, INTROSPECT_MESSAGES = 60, INTROSPECT_MAX_BYTES = 100_000;
 const bytes = (x: unknown) => Buffer.byteLength(JSON.stringify(x));
-/** A message as the agent reads it back: file names only, no secret line detail, no preview session, no held GitHub card. */
+/** A message as the agent reads it back (a document card keeps its `doc`: the id document_write needs for a new version): file names only, no secret line detail, no preview session, no held GitHub card. */
 function introspectMessage(m: Message): IntrospectMessage {
   const out: IntrospectMessage = { id: m.id, at: m.at, author: m.author, type: m.type, text: m.text };
-  for (const k of ['ask', 'propose', 'ci', 'stop', 'deleted', 'edited', 'notice'] as const) if (m[k] !== undefined) (out as any)[k] = m[k];
+  for (const k of ['ask', 'propose', 'ci', 'stop', 'deleted', 'edited', 'notice', 'doc'] as const) if (m[k] !== undefined) (out as any)[k] = m[k];
   if (m.files?.length) out.files = m.files.map(x => x.name);
   return out;
 }
@@ -31,12 +32,15 @@ export async function introspect(deps: Deps, inst: Instance, cur: StoredThread, 
   need(!home || as !== backstageAgent(home), 'forbidden');
   const ok = (x: Omit<Extract<HubFrame, { type: 'introspect.result' }>, 'v' | 'type' | 'client_id'>) => reply({ v: 2, type: 'introspect.result', client_id: f.client_id, ...x });
   const ms = (x: unknown) => x === undefined || (Number.isSafeInteger(x) && (x as number) >= 0);
+  // A private conversation only reaches the agent from a conversation its readers all see (hub/src/access.ts): what it
+  // reads here, it may repeat where it works.
+  const keep = (x: Pick<Thread, 'access'>) => flowsTo(x, cur);
   if (f.type === 'space.threads') {
     need(ms(f.since) && ms(f.until) && ms(f.offset) && (f.offset ?? 0) <= METRICS_MAX_THREADS && (f.state === undefined || THREAD_STATES.includes(f.state))
       && (f.kind === undefined || f.kind === 'thread' || f.kind === 'topic') && (f.who === undefined || id(f.who)));
     const space = await readableSpace(deps, inst, cur, as, f.space);
     const all = (await deps.store.listThreads(space.id, f.since ?? 0))
-      .filter(x => (f.until === undefined || x.updatedAt <= f.until) && (f.state === undefined || x.state === f.state)
+      .filter(x => keep(x) && (f.until === undefined || x.updatedAt <= f.until) && (f.state === undefined || x.state === f.state)
         && (f.kind === undefined || (x.kind ?? 'thread') === f.kind) && (f.who === undefined || x.owner === f.who || x.author === f.who))
       .sort(byActivity);
     const offset = f.offset ?? 0, page = all.slice(offset, offset + INTROSPECT_PAGE);
@@ -57,7 +61,7 @@ export async function introspect(deps: Deps, inst: Instance, cur: StoredThread, 
     const target = await deps.store.getThread(f.target);
     // The target's own space goes through the same gate (another space: served by the agent, the human a member).
     const space = await readableSpace(deps, inst, cur, as, target?.space ?? cur.space);
-    need(!!target && !target.memoryReview && !target.titleFor, 'not_found');
+    need(!!target && !target.memoryReview && !target.titleFor && keep(target), 'not_found');
     const raw = await deps.store.lastMessages(target!.id, INTROSPECT_MESSAGES, f.before);
     const messages = raw.filter(m => !m.gh?.held).map(introspectMessage);
     const first = f.before === undefined;
@@ -77,7 +81,7 @@ export async function introspect(deps: Deps, inst: Instance, cur: StoredThread, 
   need((f.view === 'metrics' && METRICS_PERIODS.includes(f.period)) || (f.view === 'lineage' && LINEAGE_PERIODS.includes(f.period)));
   need(f.tz === undefined || (typeof f.tz === 'string' && f.tz.length <= 64));
   const space = await readableSpace(deps, inst, cur, as, f.space);
-  const out = f.view === 'metrics' ? { metrics: await metricsOf(deps, space, f.period, f.tz) } : { lineage: await lineageOf(deps, space, f.period) };
+  const out = f.view === 'metrics' ? { metrics: await metricsOf(deps, space, f.period, keep, f.tz) } : { lineage: await lineageOf(deps, space, f.period, keep) };
   need(bytes(out) <= INTROSPECT_MAX_BYTES, 'too_big');
   await ok({ space: space.id, ...out });
 }

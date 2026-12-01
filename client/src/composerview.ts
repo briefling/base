@@ -6,7 +6,7 @@
 import type { FileRef, HubFrame, Message, Person, PublicThread } from '../../protocol/frames.ts';
 import { INLINE_IMAGE_MIME, INLINE_VIDEO_MIME, maxFileBytes } from '../../protocol/frames.ts';
 import { canTalk, type Presence } from '../../protocol/presence.ts';
-import { isAudio, baseMime, fmtDur } from './audio.ts';
+import { isAudio, baseMime, fmtDur, LIVE_BARS } from './audio.ts';
 import { afterStop, editOf, isEditKey, onUp, saveAction, type Editing } from './edit.ts';
 import { hasKey, lang } from './i18n.ts';
 import { on, cur } from './patch.ts';
@@ -14,7 +14,10 @@ import { voiceAction, voiceAgent } from './preview.ts';
 import { bump, mentionedIds, parseRecent, rankPeople, recentKey } from './recent.ts';
 import { recorder } from './recorder.ts';
 import { opensViewer } from './viewer.ts';
+import { STRIP_MIN } from './imagestrip.ts';
+import { insertAt, isLongPaste, pasteName, previewOf, PREVIEW_MAX_BYTES } from './paste.ts';
 import { typersOf, typingFrame, typingWho, type Typing } from './typing.ts';
+import { sentVoice } from './voicemode.ts';
 import type { UiKit } from './modules.ts';
 
 /** The part of main.ts' app state the autocompletion and the attachments read or write. */
@@ -30,6 +33,8 @@ export interface AttachDeps {
   openViewer(thread: string, fid: string): void;
   /** Re-sticks a tracked scroller that was at the bottom before a late growth; false if the scroller is not tracked. */
   keepAtEnd(el: Element): boolean;
+  /** Voice mode (client/src/voicemodeview.ts): the mic tap unlocks the audio outputs, its note may turn the mode on. */
+  unlock(): void;
 }
 
 export function attachmentsModule(k: UiKit, S: AttachShared, d: AttachDeps) {
@@ -94,7 +99,8 @@ export function attachmentsModule(k: UiKit, S: AttachShared, d: AttachDeps) {
   const { rec, recStart, recStop } = recorder(k, S, { addFiles, sendReady });
   // Direct upload browser -> S3 with a form presigned by the hub (type and size enforced). The hub never sees the bytes.
   const MAX_COUNT = 10;
-  type Pending = { cid: string; file: File; preview: string | null; status: 'up' | 'ok' | 'err'; err?: string; ref?: FileRef };
+  /** `pasted`: the text of a long paste turned into this file (client/src/paste.ts), offered back as text. */
+  type Pending = { cid: string; file: File; preview: string | null; status: 'up' | 'ok' | 'err'; err?: string; ref?: FileRef; pasted?: string };
   const pendings = new Map<string, Pending[]>();   // per draft (same key as drafts)
   const byCid = new Map<string, { key: string; p: Pending }>();
   const fileUrls = new Map<string, { url: string; exp: number }>();
@@ -103,11 +109,11 @@ export function attachmentsModule(k: UiKit, S: AttachShared, d: AttachDeps) {
   const isImg = (mime: string) => INLINE_IMAGE_MIME.includes(mime);
   const isVideo = (mime: string) => INLINE_VIDEO_MIME.includes(mime);
 
-  function addFiles(key: string, space: string, list: File[]) {
+  function addFiles(key: string, space: string, list: File[], pasted?: string) {
     const cur = pendings.get(key) ?? [];
     for (const file of list) {
       if (cur.length >= MAX_COUNT) { S.err = t('err_max_files', { n: MAX_COUNT }); break; }
-      const p: Pending = { cid: rand().slice(0, 20), file, preview: isImg(file.type) ? URL.createObjectURL(file) : null, status: 'up' };
+      const p: Pending = { cid: rand().slice(0, 20), file, preview: isImg(file.type) ? URL.createObjectURL(file) : null, status: 'up', ...(pasted !== undefined ? { pasted } : {}) };
       const max = maxFileBytes(baseMime(file.type));
       if (file.size > max) { p.status = 'err'; p.err = t('att_too_large', { n: max / 1048576 }); }
       else if (!file.size) { p.status = 'err'; p.err = t('att_empty'); }
@@ -144,6 +150,10 @@ export function attachmentsModule(k: UiKit, S: AttachShared, d: AttachDeps) {
    * once every upload is done; '' meanwhile. A successful send clears the error line.
    */
   const sendWait = new Map<string, () => void>();   // draft key -> its send, run once the uploads are done
+  /** « Reply by voice » of the recording panel, remembered on this device (off by default: a text answer only). */
+  const VR_KEY = 'briefling.voiceReply';
+  const voiceReplyOn = () => { try { return localStorage.getItem(VR_KEY) === '1'; } catch { return false; } };
+  const setVoiceReply = (on: boolean) => { try { if (on) localStorage.setItem(VR_KEY, '1'); else localStorage.removeItem(VR_KEY); } catch { /* private mode */ } };
   const recording = (key: string) => rec.mr !== null && rec.key === key;
   const uploading = (key: string) => (pendings.get(key) ?? []).some(p => p.status === 'up');
   function msgText(ta: HTMLTextAreaElement, att: ReturnType<typeof attachments>, go: () => void) {
@@ -161,37 +171,87 @@ export function attachmentsModule(k: UiKit, S: AttachShared, d: AttachDeps) {
       if ((pendings.get(key) ?? []).some(p => p.status === 'err')) S.err = t('err_not_sent'); else go();
     }
   }
+  /** Under this, a press on the mic is a tap: the recording panel stays open (Send / Cancel). */
+  const HOLD_MS = 400;
+  /**
+   * Push to talk: the press starts recording at once; released after HOLD_MS it sends
+   * (the composer's Send: stop, upload, post), released sooner it was a tap and the panel stays. Listened on the
+   * window: the mic leaves the bar as soon as the panel shows, under the finger. A cancelled pointer (the system took
+   * the gesture) drops a held recording. A keyboard click (detail 0) only opens the panel.
+   */
+  function holdToTalk(key: string, space: string, send: () => void) {
+    if (rec.mr) return;
+    const t0 = Date.now();
+    d.unlock(); void recStart(key, space);
+    const end = (e: Event) => {
+      window.removeEventListener('pointerup', end); window.removeEventListener('pointercancel', end);
+      if (Date.now() - t0 < HOLD_MS) return;
+      if (e.type === 'pointercancel') recStop(true); else send();
+    };
+    window.addEventListener('pointerup', end); window.addEventListener('pointercancel', end);
+  }
   function attachments(key: string, space: string, ta: HTMLTextAreaElement) {
     const list = () => pendings.get(key) ?? [];
     on(ta, 'paste', (e: ClipboardEvent) => {
       const fs = [...(e.clipboardData?.files ?? [])];
-      if (fs.length) { e.preventDefault(); addFiles(key, space, fs); }
+      if (fs.length) { e.preventDefault(); addFiles(key, space, fs); return; }
+      // A long text goes up as a .txt (its chip puts it back as text): the message stays readable, the agent gets the file.
+      const text = e.clipboardData?.getData('text/plain') ?? '';
+      if (!isLongPaste(text)) return;
+      e.preventDefault();
+      addFiles(key, space, [new File([text], pasteName(new Date()), { type: 'text/plain' })], text);
     });
     const input = h('input', { type: 'file', multiple: true, hidden: true, onchange: (e: Event) => { const el = e.target as HTMLInputElement; addFiles(key, space, [...(el.files ?? [])]); el.value = ''; } }) as HTMLInputElement;
     const remove = (p: Pending) => { if (p.preview) URL.revokeObjectURL(p.preview); byCid.delete(p.cid); pendings.set(key, list().filter(x => x !== p)); render(); };
-    const chips = list().length ? h('div', { class: 'att-list' }, ...list().map(p => h('div', { class: `att ${p.status}`, title: p.err ?? p.file.name },
+    /** « Back to text »: the paste goes into the composer at the caret, its attachment is dropped. */
+    const unpaste = (p: Pending) => {
+      const el = cur(ta), len = el.value.length;
+      const r = insertAt(el.value, el.selectionStart ?? len, el.selectionEnd ?? len, p.pasted ?? '');
+      el.value = r.value; el.setSelectionRange(r.caret, r.caret); el.dispatchEvent(new Event('input')); el.focus();
+      remove(p);
+    };
+    const chips = list().length ? h('div', { class: 'att-list' }, ...list().map(p => h('div', { class: `att ${p.status}${p.pasted !== undefined ? ' pasted' : ''}`, title: p.err ?? p.file.name },
       p.preview ? h('img', { src: p.preview, alt: '' }) : h('span', { class: 'att-ico' }, icon(isAudio(baseMime(p.file.type)) ? 'audio' : 'file') as unknown as Node),
       h('span', { class: 'att-name' }, p.file.name || t('image')),
       h('span', { class: 'att-meta' }, p.status === 'up' ? t('att_uploading') : p.status === 'err' ? p.err! : fmtSize(p.file.size)),
+      p.pasted !== undefined ? h('button', { class: 'att-unpaste', type: 'button', onclick: () => unpaste(p) }, t('att_unpaste')) : null,
       h('button', { class: 'att-x', title: t('remove'), 'aria-label': t('remove'), onclick: () => remove(p) }, '×')))) : null;
     const recHere = rec.mr !== null && rec.key === key;
-    // Recording bar above the text: pulsing dot, elapsed time (ticked in place by the recorder), Cancel. Stop is the mic button.
-    const recBar = recHere ? h('div', { class: 'rec-bar', role: 'status' }, h('span', { class: 'rec-dot' }), t('recording'),
-      h('span', { class: 'rec-time' }, fmtDur((Date.now() - rec.start) / 1000)), h('span', { class: 'grow' }),
-      h('button', { class: 'btn ghost', type: 'button', onclick: () => recStop(true) }, t('rec_cancel'))) : null;
+    // Recording panel above the field (a real voice mode, no red button next to the field): a big mic,
+    // live level bars (moved in place by the recorder), the time (ticked in place), « Reply by voice », Cancel. Sending is
+    // the composer's own Send below (a second Send in the panel was a duplicate).
+    const recPanel = recHere ? h('div', { class: 'rec-panel', role: 'status', 'data-k': `rec-panel:${key}` },
+      h('div', { class: 'rec-row' },
+        h('span', { class: 'rec-mic', 'aria-hidden': 'true' }, icon('mic', 22) as unknown as Node),
+        h('span', { class: 'rec-lvl', 'aria-hidden': 'true' }, ...Array.from({ length: LIVE_BARS }, () => h('i', {}))),
+        h('span', { class: 'rec-time', 'aria-label': t('recording') }, fmtDur((Date.now() - rec.start) / 1000))),
+      h('div', { class: 'rec-row' },
+        h('label', { class: 'rec-vr' }, h('input', { type: 'checkbox', checked: voiceReplyOn(), 'data-k': `rec-vr:${key}`,
+          onchange: (e: Event) => setVoiceReply((e.target as HTMLInputElement).checked) }), t('rec_voice_reply')),
+        h('span', { class: 'grow' }),
+        h('button', { class: 'btn ghost', type: 'button', 'data-k': `rec-cancel:${key}`, onclick: () => recStop(true) }, t('rec_cancel')))) : null;
     const canRec = !!navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined';
     return {
-      chips: recBar || chips ? h('div', {}, recBar, chips) : null,
-      clip: h('span', { class: 'att-btns' }, input, iconBtn('paperclip', t('attach'), () => cur(input).click()),
-        !canRec ? null : recHere ? iconBtn('stop', t('rec_stop'), () => recStop(false), { class: 'btn ic rec-on' })
-          : iconBtn('mic', t('record'), () => recStart(key, space), rec.mr ? { disabled: true } : {})),
+      chips: recPanel || chips ? h('div', {}, recPanel, chips) : null,
+      /** Attach + the mic. The mic opens the recording panel; the composer's Send then stops the recording, attaches
+       *  it and posts once uploaded (msgText). A lead's voice note then has the reply read aloud
+       *  (client/src/voicemodeview.ts); the mic tap unlocks the audio outputs and stops a reading. */
+      clip: (send: () => void) => h('span', { class: 'att-btns' }, input, iconBtn('paperclip', t('attach'), () => cur(input).click()),
+        !canRec || recHere ? null : iconBtn('mic', t('record'), (e: Event) => { if ((e as MouseEvent).detail === 0) { d.unlock(); recStart(key, space); } }, {
+          class: 'btn ic rec-go', disabled: !!rec.mr, 'data-k': `rec-go:${key}`, oncontextmenu: (e: Event) => e.preventDefault(),
+          onpointerdown: (e: PointerEvent) => { if (e.button === 0) holdToTalk(key, space, send); } })),
       key,
       drop: {
         ondragover: (e: DragEvent) => { e.preventDefault(); (e.currentTarget as HTMLElement).classList.add('dropping'); },
         ondragleave: (e: DragEvent) => (e.currentTarget as HTMLElement).classList.remove('dropping'),
         ondrop: (e: DragEvent) => { e.preventDefault(); (e.currentTarget as HTMLElement).classList.remove('dropping'); addFiles(key, space, [...(e.dataTransfer?.files ?? [])]); },
       },
-      payload: (): { files?: string[] } => { const ids = list().filter(p => p.status === 'ok').map(p => p.ref!.id); return ids.length ? { files: ids } : {}; },
+      /** Files of the post; `voiceReply` when one is a recording and « Reply by voice » is ticked (Message.voiceReply). */
+      payload: (): { files?: string[]; voiceReply?: true } => {
+        const ok = list().filter(p => p.status === 'ok');
+        if (!ok.length) return {};
+        return { files: ok.map(p => p.ref!.id), ...(voiceReplyOn() && sentVoice(ok.map(p => p.file)) ? { voiceReply: true as const } : {}) };
+      },
       clear: () => { for (const p of list()) if (p.preview) URL.revokeObjectURL(p.preview); pendings.delete(key); },
     };
   }
@@ -216,26 +276,74 @@ export function attachmentsModule(k: UiKit, S: AttachShared, d: AttachDeps) {
     const c = (e.target as HTMLElement).closest('.msgs, .feed-msgs');
     if (c && !d.keepAtEnd(c) && c.scrollHeight - c.scrollTop - c.clientHeight < 500) c.scrollTop = c.scrollHeight;
   };
-  function filesEl(m: Message) {
+  // Image strip (client/src/imagestrip.ts): where each band is scrolled to, kept across renders (morphdom resets the
+  // classes the scroll handler sets). `end`: nothing more to the right (no fade, no ›), also when it all fits.
+  const strips = new Map<string, { start: boolean; end: boolean }>();
+  function syncStrip(row: HTMLElement) {
+    const box = row.parentElement, id = box?.dataset.strip;
+    if (!box || !id) return;
+    const st = { start: row.scrollLeft <= 2, end: row.scrollLeft + row.clientWidth >= row.scrollWidth - 2 };
+    strips.set(id, st);
+    box.classList.toggle('at-start', st.start); box.classList.toggle('at-end', st.end);
+  }
+  function stripStep(e: MouseEvent, dir: -1 | 1) {
+    const row = (e.currentTarget as HTMLElement).parentElement?.querySelector<HTMLElement>('.strip-row');
+    row?.scrollBy({ left: dir * Math.max(170, row.clientWidth * 0.8), behavior: 'smooth' });
+  }
+  /** `run`: every image of a run of image messages folded into `m` (imageRuns); else `m`'s own. */
+  function filesEl(m: Message, run?: FileRef[]) {
     if (!m.files?.length) return null;
-    const imgs = m.files.filter(f => isImg(f.mime)), vids = m.files.filter(f => isVideo(f.mime)), auds = m.files.filter(f => isAudio(f.mime));
+    const imgs = run ?? m.files.filter(f => isImg(f.mime)), vids = m.files.filter(f => isVideo(f.mime)), auds = m.files.filter(f => isAudio(f.mime));
     const docs = m.files.filter(f => !isImg(f.mime) && !isVideo(f.mime) && !isAudio(f.mime));
+    const loaded = (e: Event) => { stickToBottom(e); const row = (e.target as HTMLElement).closest<HTMLElement>('.strip-row'); if (row) syncStrip(row); };
+    const medias = imgs.map(f => {
+      const u = urlFor(f.id);
+      return u ? h('div', { class: 'media', 'data-fid': f.id },
+          h('a', { href: u, target: '_blank', rel: 'noopener noreferrer', title: f.name,
+            // Plain click: in-app viewer; Cmd/Ctrl/Shift/middle click keep the link's new tab or window.
+            onclick: (e: MouseEvent) => { if (opensViewer(e)) { e.preventDefault(); openViewer(m.thread, f.id); } } }, h('img', { src: u, alt: f.name, loading: 'lazy', onload: loaded })), dlButton(f))
+        : h('div', { class: 'img-ph' }, f.name);
+    });
+    const st = strips.get(m.id) ?? { start: true, end: false };
+    const strip = imgs.length >= STRIP_MIN ? h('div', { class: `strip${st.start ? ' at-start' : ''}${st.end ? ' at-end' : ''}`, 'data-strip': m.id },
+      h('div', { class: 'imgs strip-row', onscroll: (e: Event) => syncStrip(e.currentTarget as HTMLElement) }, ...medias),
+      h('button', { class: 'strip-nav prev', type: 'button', 'aria-label': t('strip_prev'), onclick: (e: MouseEvent) => stripStep(e, -1) }, icon('chevronLeft', 18) as unknown as Node),
+      h('button', { class: 'strip-nav next', type: 'button', 'aria-label': t('strip_next'), onclick: (e: MouseEvent) => stripStep(e, 1) }, icon('chevronRight', 18) as unknown as Node),
+      h('div', { class: 'strip-n' }, k.tn('strip_count', imgs.length))) : null;
     return h('div', { class: 'files' },
-      imgs.length ? h('div', { class: 'imgs' }, ...imgs.map(f => {
-        const u = urlFor(f.id);
-        return u ? h('div', { class: 'media', 'data-fid': f.id },
-            h('a', { href: u, target: '_blank', rel: 'noopener noreferrer', title: f.name,
-              // Plain click: in-app viewer; Cmd/Ctrl/Shift/middle click keep the link's new tab or window.
-              onclick: (e: MouseEvent) => { if (opensViewer(e)) { e.preventDefault(); openViewer(m.thread, f.id); } } }, h('img', { src: u, alt: f.name, loading: 'lazy', onload: stickToBottom })), dlButton(f))
-          : h('div', { class: 'img-ph' }, f.name);
-      })) : null,
+      strip ?? (imgs.length ? h('div', { class: 'imgs' }, ...medias) : null),
       ...vids.map(videoEl),
       ...auds.map(audioEl),
       ...docs.map(f => {
         const u = urlFor(f.id);
-        return h(u ? 'a' : 'span', { class: 'doc', ...(u ? { href: u, rel: 'noopener noreferrer' } : {}) },
+        const chip = h(u ? 'a' : 'span', { class: 'doc', ...(u ? { href: u, rel: 'noopener noreferrer' } : {}) },
           h('span', { class: 'att-ico' }, icon('file') as unknown as Node), h('span', { class: 'att-name' }, f.name), h('span', { class: 'att-meta' }, fmtSize(f.size)));
+        return baseMime(f.mime) === 'text/plain' ? textDoc(f, u, chip) : chip;
       }));
+  }
+  // Text attachments (a long paste): the first lines under the chip, a click shows it all. Read once per file
+  // (CORS GET on the files bucket, like the audio waveform); unreadable or too big: the chip alone.
+  const texts = new Map<string, string | null>();
+  const openTexts = new Set<string>();
+  async function loadText(fid: string, url: string) {
+    texts.set(fid, null);
+    try { const r = await fetch(url); if (!r.ok) throw new Error(String(r.status)); texts.set(fid, await r.text()); }
+    catch { return; }
+    render();
+    requestAnimationFrame(() => document.querySelectorAll('.msgs, .feed-msgs').forEach(c => d.keepAtEnd(c)));
+  }
+  function textDoc(f: FileRef, u: string | null, chip: HTMLElement) {
+    if (u && !texts.has(f.id) && f.size <= PREVIEW_MAX_BYTES) void loadText(f.id, u);
+    const body = texts.get(f.id);
+    if (typeof body !== 'string' || !body.trim()) return chip;
+    const open = openTexts.has(f.id), p = previewOf(body);
+    const toggle = () => { if (open) openTexts.delete(f.id); else openTexts.add(f.id); render(); };
+    return h('div', { class: 'txt-doc', 'data-fid': f.id }, chip,
+      h('pre', { class: `txt-body${open ? ' open' : ''}${p.more ? ' more' : ''}`, // Unfolded, a click selects text to copy: only the button folds it back.
+        ...(p.more && !open ? { onclick: toggle, title: t('txt_show_all') } : {}) },
+        open ? body : p.head),
+      p.more ? h('button', { class: 'pb-more txt-more', type: 'button', 'aria-expanded': String(open), onclick: toggle },
+        h('span', {}, t(open ? 'txt_fold' : 'txt_show_all')), icon(open ? 'chevronUp' : 'chevronDown', 14) as unknown as Node) : null);
   }
   return { noteMentions, attachMentions, pendings, fileUrls, fmtSize, addFiles, onUploadReady, uploadFailed, sendWait, msgText, attachments, urlFor, stickToBottom, filesEl };
 }
@@ -257,12 +365,20 @@ export interface ComposerDeps {
   noteMentions(space: string, text: string): void;
   pendings: Map<string, unknown[]>;
   sendWait: Map<string, () => void>;
+  /** Voice mode of the composer (client/src/voicemodeview.ts). */
+  voiceMode: {
+    playerEl(f: PublicThread): HTMLElement | null;
+    typed(thread: string, text: string): void;
+  };
   /** Voice channel (client/src/previewview.ts). */
   pvOpen(): { voice?: unknown; thread: string } | null;
   openPreview(line: Message): void;
   askVoice(f: PublicThread): void;
   /** Another layer holds Esc and Enter: search palette, profile dialog, image viewer. */
   paletteOn(): boolean;
+  /** « Replying to X » banner of the conversation's composer (client/src/replyview.ts), and its Esc. */
+  replyBanner(f: PublicThread): HTMLElement | null;
+  replyCancel(thread: string): boolean;
   profileOn(): boolean;
   viewerOn(): boolean;
 }
@@ -294,18 +410,19 @@ export function composerModule(k: UiKit, S: ComposerShared, d: ComposerDeps) {
    * Keys carry the conversation id: the Lounge feed and its open topic render a composer each in the same page, and
    * patch() looks keys up page-wide, so a shared key made morphdom reuse the wrong one and leave a second composer.
    */
-  function editableComposer(f: PublicThread, ta: HTMLTextAreaElement, sug: HTMLElement, att: Attachments, post: () => void, grow: Node) {
+  function editableComposer(f: PublicThread, ta: HTMLTextAreaElement, sug: HTMLElement, att: Attachments, post: () => void) {
     // Voice channel open on this conversation: its panel takes the composer's place (voiceDock), the messages stay visible.
     if (pvOpen()?.voice && pvOpen()!.thread === f.id) return h('div', { class: 'vc-host', 'data-k': `vc-host:${f.id}`, 'data-keep': '' });
     const ed = S.editing?.thread === f.id ? S.editing : null, agent = cap(f.owner);
     if (ed?.phase === 'edit') { ta.value = ed.text; on(ta, 'input', (e: Event) => { if (S.editing === ed) ed.text = (e.currentTarget as HTMLTextAreaElement).value; }); }
-    else { bindDraft(ta, f.id); on(ta, 'input', (e: Event) => typed(f.id, (e.currentTarget as HTMLTextAreaElement).value)); }
+    else { bindDraft(ta, f.id); on(ta, 'input', (e: Event) => { const v = (e.currentTarget as HTMLTextAreaElement).value; typed(f.id, v); d.voiceMode.typed(f.id, v); }); }
     if (ed && ed.phase !== 'edit') ta.disabled = true; // confirm: Enter goes to « Stop and edit »; stopping: nothing to type yet
     const submit = () => { const e = S.editing?.thread === f.id ? S.editing : null; if (!e) { post(); typed(f.id, cur(ta).value); } else if (e.phase === 'edit') saveEdit(f, ta); else if (e.phase === 'confirm') confirmStop(f); };
     onEnterSend(ta, submit);
     on(ta, 'keydown', (e: KeyboardEvent) => {
       if (e.defaultPrevented) return; // handled by the @ suggestions
       if (e.key === 'Escape' && S.editing?.thread === f.id) { e.preventDefault(); cancelEdit(); return; }
+      if (e.key === 'Escape' && d.replyCancel(f.id)) { e.preventDefault(); return; }
       if (!isEditKey(e, cur(ta).value, !cur(sug).hidden, !!S.editing) || pendings.get(f.id)?.length) return;
       if (startEdit(f)) e.preventDefault();
     });
@@ -317,9 +434,9 @@ export function composerModule(k: UiKit, S: ComposerShared, d: ComposerDeps) {
     const bar = ed?.phase === 'edit'
       ? h('div', { class: 'bar' }, h('span', { class: 'grow edit-lbl' }, icon('pencil', 13) as unknown as Node, h('b', {}, t('edit_label')), touchOnly() ? null : h('span', { class: 'edit-keys' }, t('edit_keys'))),
         h('button', { class: 'btn ghost', onclick: cancelEdit }, t('cancel')), h('button', { class: 'btn pri', onclick: submit }, t('save')))
-      : h('div', { class: 'bar' }, att.clip, S.trusted.has(f.space) ? iconBtn('key', t('secret_btn', { agent }), () => openSecret(f), { 'data-k': `secret-btn:${f.id}` }) : null, grow, costEl(f, 'bar'), voiceBtn(f), sendBtn(f.id, submit, t('send')));
-    return h('div', { class: 'foot' }, S.err ? h('div', { class: 'err', 'data-k': `err:${f.id}` }, S.err) : null, keyed(above, `ask:${f.id}`), typingEl(f),
-      h('div', { class: `composer${ed?.phase === 'edit' ? ' editing' : ''}`, 'data-k': `composer:${f.id}`, 'data-th': f.id, ...(ed ? {} : att.drop) }, sug, ed ? null : att.chips, ta, bar));
+      : h('div', { class: 'bar' }, att.clip(submit), S.trusted.has(f.space) ? iconBtn('key', t('secret_btn', { agent }), () => openSecret(f), { 'data-k': `secret-btn:${f.id}` }) : null, h('span', { class: 'grow' }), costEl(f, 'bar'), voiceBtn(f), sendBtn(f.id, submit, t('send')));
+    return h('div', { class: 'foot' }, S.err ? h('div', { class: 'err', 'data-k': `err:${f.id}` }, S.err) : null, keyed(above, `ask:${f.id}`), typingEl(f), d.voiceMode.playerEl(f),
+      h('div', { class: `composer${ed?.phase === 'edit' ? ' editing' : ''}`, 'data-k': `composer:${f.id}`, 'data-th': f.id, ...(ed ? {} : att.drop) }, sug, ed ? null : d.replyBanner(f), ed ? null : att.chips, ta, bar));
   }
   /** An agent shares its voice in this conversation (a lead only, like the card's button): « Voice » switches the composer
    *  to the voice mode (voiceDock). The tap closes the keyboard first: the textarea leaves with it anyway. */

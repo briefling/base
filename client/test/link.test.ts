@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { msgRoute, splitMsg, linkUrl } from '../src/link.ts';
+import { msgRoute, splitMsg, linkUrl, internalRoute } from '../src/link.ts';
 
 test('msgRoute: thread route + /m/<msg>, id encoded', () => {
   assert.equal(msgRoute('#/e2e/t205', 'm3005'), '#/e2e/t205/m/m3005');
@@ -35,4 +35,22 @@ test('splitMsg: malformed or empty message id dropped, thread kept', () => {
 
 test('linkUrl: origin + path + route', () => {
   assert.equal(linkUrl({ origin: 'https://app.test', pathname: '/' }, '#/e2e/t205'), 'https://app.test/#/e2e/t205');
+});
+
+test('internalRoute: a link to this app gives its route, anything else null', () => {
+  const loc = { origin: 'https://app.test', pathname: '/' };
+  assert.equal(internalRoute('https://app.test/#/e2e/t205', loc), '#/e2e/t205');
+  assert.equal(internalRoute('https://app.test/#/e2e/t205/m/m3005', loc), '#/e2e/t205/m/m3005');
+  assert.equal(internalRoute(linkUrl(loc, '#/now'), loc), '#/now'); // what « Copy link » produces
+  for (const href of [
+    'https://app.test/tour', 'https://app.test/tour#/x', // other page
+    'https://app.test/', 'https://app.test/#', 'https://app.test/#top', // no route
+    'https://app.test/?x=1#/e2e/t205', // query: a reload anyway
+    'http://app.test/#/e2e/t205', 'https://app.test:8443/#/e2e', 'https://other.test/#/e2e/t205', // other origin
+    'not a url', '',
+  ]) assert.equal(internalRoute(href, loc), null, href);
+  assert.equal(internalRoute('https://app.test/#/e2e', null), null); // no browser
+  // App served under a path (self-hosted behind a prefix): that path is the app.
+  assert.equal(internalRoute('https://h.test/bf/#/e2e', { origin: 'https://h.test', pathname: '/bf/' }), '#/e2e');
+  assert.equal(internalRoute('https://h.test/#/e2e', { origin: 'https://h.test', pathname: '/bf/' }), null);
 });

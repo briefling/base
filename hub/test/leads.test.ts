@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { leadMatch, leadWords, recallLeads, leadId, stepKind, type Lead } from '../../protocol/leads.ts';
+import { leadMatch, leadWords, recallLeads, offerLeads, leadId, stepKind, type Lead } from '../../protocol/leads.ts';
 
 // Real lines and conversation starts from prod (docs/project-status.md « Pending leads »): the ones recalled, and the near misses kept out.
 test('leadMatch: the prod recalls pass, the near misses stay out', () => {
@@ -33,6 +33,20 @@ test('recallLeads: never a recalled lead nor one of this conversation, best firs
     l('f', 'Payer Apple et Google'),
   ], text, 'self');
   assert.deepEqual(got.map(x => x.id), ['d', 'a']);
+});
+
+test('offerLeads: a recalled lead stays offerable, never one of this thread nor one already given, best first', () => {
+  const l = (id: string, what: string, extra: Partial<Lead> = {}): Lead => ({ id, space: 's', from: 'o', fromTitle: 'O', agent: 'a', who: 'Agent', what, at: 1, version: 1, ...extra });
+  const text = 'préparer le fichier QGIS de Barbaroux, parcours témoin, export GeoJSON';
+  const got = offerLeads([
+    l('a', 'Préparer le fichier QGIS de Barbaroux'),
+    l('b', 'Préparer le fichier QGIS de Barbaroux', { recalled: { thread: 'x', at: 2 } }),
+    l('c', 'Préparer le fichier QGIS de Barbaroux', { from: 'self' }),
+    l('d', 'Export GeoJSON du parcours témoin de Barbaroux et fichier QGIS'),
+    l('e', 'Préparer le fichier QGIS de Barbaroux'),
+    l('f', 'Payer Apple et Google'),
+  ], text, 'self', new Set(['e']));
+  assert.deepEqual(got.map(x => x.id), ['d', 'a', 'b']);
 });
 
 test('leadId: stable per line, differs per line and per origin', () => {

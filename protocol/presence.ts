@@ -7,12 +7,13 @@
 // switch to away (one write, no counter, no polling); the client turns it into relative text each minute (`presLine`).
 
 import type { PluginStuck } from './plugin.ts';
+import type { AgentFeature } from './agentcaps.ts';
 
 export type PresenceState = 'active' | 'away';
 /** One connected principal of a space: a human (best state of their connections) or an agent whose gateway is up. */
 // voice: an agent whose gateway announces a voice daemon (`subscribe.plugin.voice`): the « Voice » button can ask it.
 // stuck: an agent behind the latest plugin release that will not update by itself (protocol/plugin.ts stuckOf): leads get a banner.
-export interface Presence { id: string; state: PresenceState; since?: number; voice?: true; stuck?: PluginStuck } // since: away only, the last input (ms)
+export interface Presence { id: string; state: PresenceState; since?: number; voice?: true; stuck?: PluginStuck; caps?: AgentFeature[] } // caps: an agent's features (protocol/agentcaps.ts), missing = unknown // since: away only, the last input (ms)
 /** Last time each principal of the space was seen (ms), for those not connected: `synced.lastSeen`, `presence.changed`. */
 export type LastSeen = Record<string, number>;
 /** No input for that long: the tab reports itself away. */
@@ -20,12 +21,12 @@ export const AWAY_MS = 15 * 60_000;
 
 /** Hub: one entry per principal, sorted by id; several tabs or devices: the best state wins (active over away), and
  *  between away ones the latest input (`idle`). */
-export function mergePresence(conns: { id: string; away?: boolean; idle?: number; voice?: boolean; stuck?: PluginStuck }[]): Presence[] {
+export function mergePresence(conns: { id: string; away?: boolean; idle?: number; voice?: boolean; stuck?: PluginStuck; caps?: AgentFeature[] }[]): Presence[] {
   const m = new Map<string, Presence>();
   for (const c of conns) {
     const cur = m.get(c.id);
-    if (cur?.state === 'active') { if (c.voice) cur.voice = true; if (c.stuck && !cur.stuck) cur.stuck = c.stuck; continue; }
-    if (!c.away) { m.set(c.id, { id: c.id, state: 'active', ...(c.voice ? { voice: true as const } : {}), ...(c.stuck ? { stuck: c.stuck } : {}) }); continue; }
+    if (cur?.state === 'active') { if (c.voice) cur.voice = true; if (c.stuck && !cur.stuck) cur.stuck = c.stuck; if (c.caps) cur.caps = [...new Set([...(cur.caps ?? []), ...c.caps])]; continue; }
+    if (!c.away) { m.set(c.id, { id: c.id, state: 'active', ...(c.voice ? { voice: true as const } : {}), ...(c.stuck ? { stuck: c.stuck } : {}), ...(c.caps ? { caps: c.caps } : {}) }); continue; }
     const since = Math.max(cur?.since ?? 0, c.idle ?? 0);
     m.set(c.id, { id: c.id, state: 'away', ...(since ? { since } : {}) });
   }
@@ -39,6 +40,9 @@ export const localState = (lastInput: number, now: number): PresenceState => now
 
 /** Client: the agent is connected and its gateway can open a voice channel on request. */
 export const canTalk = (agent: string, list: Presence[] | undefined): boolean => !!list?.some(x => x.id === agent && x.voice);
+
+/** Client: an agent's features as its presence says (protocol/agentcaps.ts); null = not connected or never announced. */
+export const capsOf = (agent: string, list: Presence[] | undefined): AgentFeature[] | null => list?.find(x => x.id === agent)?.caps ?? null;
 
 /** Client: the connected agents of a space that will not update their plugin by themselves (banner for its leads). */
 export const stuckAgents = (list: Presence[] | undefined): { id: string; stuck: PluginStuck }[] =>

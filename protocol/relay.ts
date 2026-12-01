@@ -14,8 +14,10 @@ export const relayMaxOf = (s: { relayMax?: number }): number => validRelayMax(s.
  * ('' = none yet): a newer human message starts a fresh count, so no write is needed on the human side. `n`: wakes of
  * each agent since then. `seen`: the last message of each agent already relayed (a replayed turn end, or the turn end
  * and the late write of its message, relay it once). `capped`: the limit notice is posted.
+ * `woke`: when another agent's mention (or poll) last woke each agent here, kept across counts: such a turn is no human
+ * go for an action (hub/src/actions.ts humanGo).
  */
-export interface RelayState { since: string; n: Record<string, number>; seen: Record<string, string>; capped?: true }
+export interface RelayState { since: string; n: Record<string, number>; seen: Record<string, string>; capped?: true; woke?: Record<string, number> }
 
 export type RelayStep = { wake: string[]; next: RelayState; notice: boolean };
 

@@ -1,9 +1,10 @@
 // Flow view of a space, computed on demand (frame `lineage.get`): pure, so the router tests drive it through the fake store.
-import { LINEAGE_IDLE_MS, LINEAGE_MAX_SEGMENTS, isGeneralId, type LineageNode, type LineagePeriod, type LineageSeg, type PublicThread, type SpaceLineage } from '../../protocol/frames.ts';
+import { LINEAGE_IDLE_MS, LINEAGE_MAX_SEGMENTS, isGeneralId, type LineageNode, type LineagePeriod, type LineageSeg, type PublicThread, type SpaceLineage, type Thread } from '../../protocol/frames.ts';
 import { bucketOf, initiator, type ThreadActivity } from './metrics.ts';
 import { LINEAGE_MAX_THREADS, LINEAGE_PERIODS } from '../../protocol/frames.ts';
 import { byActivity, id, memberSpace, METRICS_READS, need, pool, Refused, type Deps, type Space } from './router.ts';
 import type { HubModule } from './modules.ts';
+import { visibleTo } from './access.ts';
 
 export const LINEAGE_PERIOD_MS: Record<LineagePeriod, number | null> = { '3d': 3 * 86_400_000, '7d': 7 * 86_400_000, '30d': 30 * 86_400_000 };
 
@@ -72,18 +73,19 @@ export function missingParents(threads: PublicThread[], have: Set<string>): stri
 }
 
 /** Flow view of a space (humans: `lineage.get`; agents: `space_metrics`). */
-export async function lineageOf(deps: Deps, space: Space, period: LineagePeriod): Promise<SpaceLineage> {
+/** `keep`: the conversations this reader may see (private ones: hub/src/access.ts), decided by the caller. */
+export async function lineageOf(deps: Deps, space: Space, period: LineagePeriod, keep: (t: Pick<Thread, 'access'>) => boolean): Promise<SpaceLineage> {
   const now = deps.now(), span = LINEAGE_PERIOD_MS[period], since = span === null ? null : now - span;
   // Same bounded read as metrics.get, fewer threads: past LINEAGE_MAX_THREADS the least recently active are left out.
   // General is not in the view: dropped before its (long) activity is read and before it takes a slot.
-  const all = (await deps.store.listThreads(space.id, since ?? 0)).filter(x => !isGeneralId(x.id)).sort(byActivity);
+  const all = (await deps.store.listThreads(space.id, since ?? 0)).filter(x => !isGeneralId(x.id) && keep(x)).sort(byActivity);
   const threads = all.slice(0, LINEAGE_MAX_THREADS);
   const rows = await pool(threads, METRICS_READS, async thread => ({ thread, activity: await deps.store.threadActivity(thread.id) }));
   // Ancestors outside the period (a topic of last month whose thread is active today): public view only, 5 levels.
   const have = new Set(threads.map(x => x.id)), ancestors: PublicThread[] = [];
   let want = missingParents(threads, have);
   for (let depth = 0; depth < 5 && want.length; depth++) {
-    const got = await deps.store.threadsByIds(space.id, want.slice(0, 100));
+    const got = (await deps.store.threadsByIds(space.id, want.slice(0, 100))).filter(keep);
     for (const x of got) { have.add(x.id); ancestors.push(x); }
     want = missingParents(got, have);
   }
@@ -98,7 +100,7 @@ export const lineage: HubModule = {
     if (f.type === 'lineage.get') {
       need(id(f.space) && LINEAGE_PERIODS.includes(f.period));
       const space = await memberSpace(deps, who, f.space);
-      await reply({ v: 2, type: 'lineage', space: space.id, lineage: await lineageOf(deps, space, f.period) });
+      await reply({ v: 2, type: 'lineage', space: space.id, lineage: await lineageOf(deps, space, f.period, t => visibleTo(t, who.id)) });
       return;
     }
     throw new Refused('unknown_type');

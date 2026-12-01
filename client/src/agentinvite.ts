@@ -4,6 +4,11 @@ import { AGENT_RE, type AgentInvite } from '../../protocol/frames.ts';
 /** Link the admin pastes to the agent (or its operator): the static setup page, with the one-time code. */
 export const agentLink = (origin: string, code: string) => `${origin.replace(/\/+$/, '')}/agent.md?code=${encodeURIComponent(code)}`;
 
+/** One-line setup of an ACP agent on the operator's machine (hub/src/install.sh), the link inside. Single quotes:
+ *  the link is URL characters + a base64url code, never a quote. */
+export const installCommand = (origin: string, link: string) =>
+  `curl -fsSL ${origin.replace(/\/+$/, '')}/install.sh | sh -s -- '${link.replace(/'/g, '')}'`;
+
 /** Agent name typed by the admin: trimmed, lowercased; null when the hub would refuse it (AGENT_RE). */
 export const normAgent = (text: string): string | null => { const a = text.trim().toLowerCase(); return AGENT_RE.test(a) ? a : null; };
 

@@ -10,9 +10,17 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { flowFiles, type FlowDef } from '../protocol/flowcfg.ts';
 import { FLOW_TEMPLATES } from '../protocol/flow-templates.ts';
 import { bundleFiles, type BundleTarget, type FlowTeam } from '../protocol/flowteam.ts';
+import { defaultBundle } from '../hub/src/flowdefault.ts';
 
 export const FIXTURES_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'hermes-plugin', 'tests', 'flow', 'data', 'editor');
 export const BUNDLE_DIR = join(FIXTURES_DIR, '..', 'bundle');
+// Third set: data/bundle-gitlab-default/ = the default flow's bundle (v0) of a GitLab board with lists status::todo /
+// doing / review (hub/src/flowdefault.ts); hermes-plugin/tests/flow/test_gitlab.py checks an issue in status::todo is
+// ready. hub/test/flowgitlab.test.ts keeps it in sync.
+export const GITLAB_DEFAULT_DIR = join(FIXTURES_DIR, '..', 'bundle-gitlab-default');
+export const GITLAB_DEFAULT_LISTS = ['status::todo', 'status::doing', 'status::review'];
+export const gitlabDefaultFixtures = (): { path: string; text: string }[] =>
+  defaultBundle(['kevin'], { space: 'civic', board: { type: 'gitlab' }, repos: ['acme/sub/app'] }, GITLAB_DEFAULT_LISTS);
 
 /** YAML traps in the team too: a space `yes`, agents `on` / `null`, a trusted human `yes`, decimals, an idle agent. */
 export const BUNDLE_TARGET: BundleTarget = { space: 'yes', board: { owner: 'acme', number: 4 }, repos: ['acme/on', 'acme/x.y'] };
@@ -69,7 +77,7 @@ export function fixtures(): { path: string; text: string }[] {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  for (const [dir, files] of [[FIXTURES_DIR, fixtures()], [BUNDLE_DIR, bundleFixtures()]] as const) {
+  for (const [dir, files] of [[FIXTURES_DIR, fixtures()], [BUNDLE_DIR, bundleFixtures()], [GITLAB_DEFAULT_DIR, gitlabDefaultFixtures()]] as const) {
     for (const f of files) {
       const p = join(dir, f.path);
       mkdirSync(dirname(p), { recursive: true });

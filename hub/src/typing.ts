@@ -4,6 +4,7 @@
 // through hub/src/modules.ts.
 import type { HubFrame, Principal } from '../../protocol/frames.ts';
 import { canSee, id, memberSpace, need, sendOne, type Deps } from './router.ts';
+import { visibleTo } from './access.ts';
 import type { HubModule } from './modules.ts';
 
 async function human(deps: Deps, who: Principal, f: any) {
@@ -14,7 +15,7 @@ async function human(deps: Deps, who: Principal, f: any) {
   const space = await memberSpace(deps, who, th!.space); // a non-member learns nothing, not even that the thread exists
   const ev: HubFrame = { v: 2, type: 'event', event: 'typing.updated', data: { space: space.id, thread: th!.id, who: who.id, ...(f.off ? { off: true as const } : {}) } };
   for (const sub of await deps.store.listSubs(space.id)) {
-    if (sub.kind !== 'human' || sub.principal === who.id || !canSee(space, sub.principal)) continue;
+    if (sub.kind !== 'human' || sub.principal === who.id || !canSee(space, sub.principal) || !visibleTo(th!, sub.principal)) continue;
     if ((await sendOne(deps, sub.connId, ev)) === false) await deps.store.deleteSub(space.id, sub.connId);
   }
 }

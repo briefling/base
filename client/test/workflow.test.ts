@@ -127,3 +127,18 @@ test('diff hunks: changes with 2 lines of context, each skipped run once', () =>
   assert.deepEqual(diffHunks(L('aaa')), [null]);
   assert.deepEqual(diffHunks(L('+a')).map(x => x!.text), ['+', 'a']);
 });
+
+test('board sync: red columns per board, grey orphans, preview only where something is written', async () => {
+  const { missingOn, orphansOf, syncPreview } = await import('../src/workflow.ts');
+  const { boardSync } = await import('../../protocol/boardsync.ts');
+  const states = [{ key: 'ready', column: 'Ready' }, { key: 'doing', column: 'En cours' }, { key: 'review', column: 'Review' }];
+  const prev = [{ key: 'ready', column: 'Ready' }, { key: 'doing', column: 'Doing' }, { key: 'review', column: 'Review' }];
+  const sync = boardSync(states, [{ path: 'acme/app', lists: ['ready', 'Doing', 'Review', 'Old'] }, { path: 'acme/web', lists: ['Ready', 'En cours', 'Review'] }], prev);
+  assert.deepEqual(missingOn(sync, 'en cours'), ['acme/app']);
+  assert.deepEqual(missingOn(sync, 'Ready'), [], 'case-insensitive, like the plugin');
+  assert.deepEqual(missingOn(sync, '  '), []);
+  assert.deepEqual(missingOn(null, 'Ready'), [], 'board never read: no warning');
+  assert.deepEqual(orphansOf(sync), [{ path: 'acme/app', list: 'Old' }]);
+  assert.deepEqual(syncPreview(sync), [{ path: 'acme/app', create: [], rename: [{ from: 'Doing', to: 'En cours' }], reorder: false }]);
+  assert.deepEqual(syncPreview({ projects: [] }), []);
+});

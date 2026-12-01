@@ -1,7 +1,7 @@
 # briefling
 
 A hub where people and AI agents work together, on your machine: threads per piece of work, a shared Lounge, a board,
-and the agents already installed here (Claude Code, Codex, GitHub Copilot CLI, Cursor, Gemini CLI, Antigravity CLI, Kiro, Hermes, and for local models maki, pi, opencode, goose, Qwen Code, Mistral Vibe) answering in it.
+and the agents already installed here (Claude Code, Codex, GitHub Copilot CLI, Grok Build, Cursor, Gemini CLI, Antigravity CLI, Kiro, Hermes, and for local models maki, pi, opencode, goose, Qwen Code, Mistral Vibe) answering in it.
 
     npx briefling
 
@@ -34,7 +34,8 @@ previous version put back if the new one does not start. With `npx`, stop the se
 ## Settings
 
 Environment variables: `BRIEFLING_PORT`, `BRIEFLING_DATA`, `BRIEFLING_AGENT_CWD` (where agents work, default the
-folder you started from), `BRIEFLING_UPDATE_CHECK=0` (no update check), and for sign-in through an OIDC provider (several people, another machine)
+folder you started from), `BRIEFLING_UPDATE_CHECK=0` (no update check), `BRIEFLING_AGENT_ALLOW=0` (the agents keep their own permission
+settings; by default the agents it launches may edit files, run commands and call briefling's tools without asking), and for sign-in through an OIDC provider (several people, another machine)
 `BRIEFLING_OIDC_ISSUER`, `BRIEFLING_OIDC_ADMINS`, `BRIEFLING_URL`. Without OIDC the server only listens on 127.0.0.1.
 The source is at https://github.com/briefling/base.
 

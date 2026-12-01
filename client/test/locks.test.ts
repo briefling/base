@@ -1,29 +1,21 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { upsertVersioned, lockKey, resourceKey, normalizeLock, posIn, parkedOn, heldWithQueue, keepsPlace, placeOf, waitOrder } from '../src/locks.ts';
-import type { AgentLock, ResourceLock } from '../../protocol/frames.ts';
+import { upsertVersioned, lockKey, actionKey, posIn, parkedOn, heldWithQueue, keepsPlace, placeOf, waitOrder } from '../src/locks.ts';
+import type { AgentLock, ActionLock } from '../../protocol/frames.ts';
 
-const res = (resource: string, holder: string | null, queue: string[], version = 1, space = 'briefling'): ResourceLock =>
-  ({ space, resource, holder, agent: holder ? 'milan' : null, queue, since: 0, version });
+const res = (action: string, holder: string | null, queue: string[], version = 1, space = 'briefling'): ActionLock =>
+  ({ space, action, holders: holder ? [holder] : [], agents: holder ? ['milan'] : [], queue, since: 0, version });
 
 test('the highest version wins, whatever the arrival order', () => {
-  const m = new Map<string, ResourceLock>();
+  const m = new Map<string, ActionLock>();
   const a = res('emulator', 't1', [], 2), b = res('emulator', 't2', [], 1), c = res('emulator', null, [], 3);
-  assert.equal(upsertVersioned(m, resourceKey(a), a), true);
-  assert.equal(upsertVersioned(m, resourceKey(b), b), false);
-  assert.equal(m.get('briefling|emulator')!.holder, 't1');
-  assert.equal(upsertVersioned(m, resourceKey(a), a), false); // same version again: unchanged
-  assert.equal(upsertVersioned(m, resourceKey(c), c), true);
-  assert.equal(m.get('briefling|emulator')!.holder, null);
+  assert.equal(upsertVersioned(m, actionKey(a), a), true);
+  assert.equal(upsertVersioned(m, actionKey(b), b), false);
+  assert.deepEqual(m.get('briefling|emulator')!.holders, ['t1']);
+  assert.equal(upsertVersioned(m, actionKey(a), a), false); // same version again: unchanged
+  assert.equal(upsertVersioned(m, actionKey(c), c), true);
+  assert.deepEqual(m.get('briefling|emulator')!.holders, []);
   assert.equal(lockKey({ space: 's', agent: 'milan' }), 's|milan');
-});
-
-test('a lock from an older hub (holder) reads as a holders list', () => {
-  const old = { space: 's', agent: 'milan', holder: 't1', queue: ['t2'], since: 0, version: 4 } as unknown as AgentLock;
-  assert.deepEqual(normalizeLock(old).holders, ['t1']);
-  assert.deepEqual(normalizeLock({ ...old, holder: null } as unknown as AgentLock).holders, []);
-  const cur: AgentLock = { space: 's', agent: 'milan', holders: ['t1', 't3'], queue: [], since: 0, version: 5 };
-  assert.equal(normalizeLock(cur), cur);
 });
 
 test('queue position: 1 = the next one, null when not queued', () => {
@@ -35,7 +27,7 @@ test('queue position: 1 = the next one, null when not queued', () => {
 test('parked thread: found through the resource whose queue holds it, same space only, never a topic', () => {
   const rs = [res('emulator', 't9', ['t1']), res('stack:briefling-dev', 't1', ['t2', 't3']), res('gateway', 'x', ['t3'], 1, 'other')];
   const p = parkedOn(rs, { id: 't3', space: 'briefling', kind: 'thread' });
-  assert.deepEqual([p?.lock.resource, p?.pos, p?.lock.holder], ['stack:briefling-dev', 2, 't1']);
+  assert.deepEqual([p?.lock.action, p?.pos, p?.lock.holders], ['stack:briefling-dev', 2, ['t1']]);
   assert.equal(parkedOn(rs, { id: 't4', space: 'briefling', kind: 'thread' }), null);
   assert.equal(parkedOn(rs, { id: 't3', space: 'nope', kind: 'thread' }), null);
   assert.equal(parkedOn(rs, { id: 't3', space: 'briefling', kind: 'topic' }), null);
@@ -45,7 +37,7 @@ test('place: parked on a resource first, else in the agent queue, never a topic'
   const l: AgentLock = { space: 'briefling', agent: 'milan', holders: ['t0'], queue: ['t1', 't2'], since: 0, version: 1 };
   const rs = [res('emulator', 't0', ['t2'])];
   assert.deepEqual(placeOf(l, rs, { id: 't1', space: 'briefling', kind: 'thread' }), { on: 'agent', name: 'milan', pos: 1 });
-  assert.deepEqual(placeOf(l, rs, { id: 't2', space: 'briefling', kind: 'thread' }), { on: 'resource', name: 'emulator', pos: 1 });
+  assert.deepEqual(placeOf(l, rs, { id: 't2', space: 'briefling', kind: 'thread' }), { on: 'action', name: 'emulator', pos: 1 });
   assert.equal(placeOf(l, rs, { id: 't0', space: 'briefling', kind: 'thread' }), null);
   assert.equal(placeOf(null, [], { id: 't1', space: 'briefling', kind: 'thread' }), null);
   assert.equal(placeOf(l, rs, { id: 't1', space: 'briefling', kind: 'topic' }), null);
@@ -65,7 +57,7 @@ test('Waiting order: queued threads in order of passage (the next on top), then 
 
 test('held resources shown only when other threads wait for them', () => {
   const rs = [res('stack:x', 't1', ['t2']), res('emulator', 't1', ['t3', 't4']), res('gateway', 't1', []), res('stack:y', 't1', ['t5'], 1, 'other')];
-  assert.deepEqual(heldWithQueue(rs, { id: 't1', space: 'briefling' }).map(r => r.resource), ['emulator', 'stack:x']);
+  assert.deepEqual(heldWithQueue(rs, { id: 't1', space: 'briefling' }).map(r => r.action), ['emulator', 'stack:x']);
   assert.deepEqual(heldWithQueue(rs, { id: 't2', space: 'briefling' }), []);
 });
 

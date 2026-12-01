@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { agentReviews, reviewedStatus, canReview, isMemoryReviewer, nudgeDue, waitsForHuman, MEMORY_NUDGE_EVERY, classifierInput, decide, gateOf, parseVerdict, proposalIn, reviewPrompt, reviewable, searchMemory, shouldWake, MEMORY_REVIEW_COOLDOWN_MS, MEMORY_REVIEW_RUNNING_MS, type MemoryEntry,
-  memoryChunks, MEMORY_FRAME_BYTES, compactable, compactPrompt, mergedSources, memoryVolume, needsTrust, shouldCompact, synthesisGate, synthesisIn, MEMORY_COMPACT_CHARS,
+  memoryChunks, MEMORY_FRAME_BYTES, compactTopic, compactTagsAfter, compactPrompt, UNTAGGED, MEMORY_TEXT_MAX, mergedSources, memoryVolume, needsTrust, shouldCompact, synthesisGate, synthesisIn, MEMORY_COMPACT_CHARS,
   memoryForTurn, pushTerms, MEMORY_PUSH_CHARS } from '../../protocol/memory.ts';
 
 const entry = (id: string, text: string, at: number, extra: Partial<MemoryEntry> = {}): MemoryEntry =>
@@ -92,7 +92,7 @@ test('pushTerms: folded words of 4+ characters, no mention, no common word, no p
 test('memoryForTurn: two distinct terms at least, rare terms first, common terms ignored, published only, nothing when nothing matches', () => {
   const filler = Array.from({ length: 8 }, (_, i) => entry(`f${i}`, `The stack runs on AWS, note ${i}.`, i));
   const all = [...filler,
-    entry('lock', 'Deploy only with the stack lock: acquire_resource stack:briefling-dev before npm run deploy.', 20),
+    entry('lock', 'Deploy only with the stack lock: acquire_action stack:briefling-prod before npm run deploy.', 20),
     entry('cdk', 'Never run bare cdk deploy: the guard lives in npm run deploy.', 21),
     entry('pend', 'Deploy lock pending entry.', 30, { status: 'pending' }),
     entry('one', 'Deploy is fast.', 22)];
@@ -114,6 +114,21 @@ test('memoryForTurn: at most 3 entries, texts cut to the budget together, the cu
   assert.deepEqual(got.map(e => !!e.cut), [false, false, true]);
   assert.ok(got[2].text.endsWith('…'));
   assert.deepEqual(Object.keys(got[0]).sort(), ['id', 'kind', 'text']);
+});
+
+test('« move to a skill »: review and compaction send a procedure to a skill first, the entry keeps at most its why, skill:<name> may be cited', () => {
+  const r = reviewPrompt([entry('a', 'x', 1)]);
+  const c = compactPrompt([entry('a', 'x', 1)], { n: 1, words: 1 });
+  for (const p of [r, c]) {
+    assert.match(p, /`skill:<name>`, a skill of the space where the how lives, may be cited on top of them/);
+    assert.match(p, /- to a skill: a procedure or a way of working/);
+    assert.ok(p.indexOf('skill_read without a name') < p.indexOf('then skill_propose'), 'look for the skill it belongs to first');
+    assert.match(p, /if skill_propose fails, leave the entry as it is/);                       // the steps are never lost
+    assert.ok(p.indexOf('- to a skill') < p.indexOf('```jsonl'));
+  }
+  assert.match(r, /memory_review reject, why = « moved to skill:<name> »/);
+  assert.match(c, /`drop` = true with `text` = « moved to skill:<name> », or a rewrite reduced to its why/);
+  assert.match(c, /moved to a skill, dropped\)/);
 });
 
 test('reviewPrompt: the optional memory_propose suggestion comes after the verdicts', () => {
@@ -254,33 +269,65 @@ test('compaction: thresholds in entries and/or words, then the guards, in order'
   assert.equal(shouldCompact({}, { n: 0, words: 0 }, pub, now, false, true), 'go');     // « Compact » skips the thresholds
   assert.equal(shouldCompact({}, c, pub, now, true, true), 'running');                  // never two memory turns
   assert.equal(shouldCompact({ wokeAt: now - 1 }, c, pub, now, false), 'cooldown');
-  assert.equal(shouldCompact({ compactAt: 2000 }, c, pub, now, false), 'unchanged');    // nothing moved since the last pass
-  assert.equal(shouldCompact({ compactAt: 2000 }, c, [...pub, entry('c', 'x', 2001)], now, false), 'go');
-  assert.equal(shouldCompact({ compactAt: 2000 }, c, [pub[0], { ...pub[1], decided: { by: 'h', at: 2500, action: 'restore' } }], now, false), 'go');
+  const done = { compactTags: { [UNTAGGED]: 2000 } };
+  assert.equal(shouldCompact(done, c, pub, now, false), 'unchanged');                   // nothing moved since the subject's pass
+  assert.equal(shouldCompact(done, c, pub, now, false, true), 'go');                    // « Compact » takes it anyway
+  assert.equal(shouldCompact(done, c, [...pub, entry('c', 'x', 2001)], now, false), 'go');
+  assert.equal(shouldCompact(done, c, [pub[0], { ...pub[1], decided: { by: 'h', at: 2500, action: 'restore' } }], now, false), 'go');
   const waiting = entry('s', 'synth', 3000, { status: 'pending', supersedes: ['a', 'b'] });
-  assert.equal(shouldCompact({}, c, [...pub, waiting], now, false, true), 'pending');   // decide the waiting synthesis first
+  assert.equal(shouldCompact({}, c, [...pub, waiting], now, false, true), 'pending');   // every entry waits in a synthesis
+  // the other entries are still offered while one waits
+  assert.equal(shouldCompact({}, c, [...pub, waiting, entry('d', 'six', 4)], now, false, true), 'go');
 });
 
-test('compaction: offered entries oldest first, without those in a waiting synthesis, capped in characters', () => {
+test('compaction by subject: the subject compacted longest ago, all its entries but those in a waiting synthesis', () => {
+  const es = [entry('a', 'A', 1, { tags: ['hub'] }), entry('b', 'B', 2, { tags: ['hub', 'deploy'] }), entry('c', 'C', 3, { tags: ['frontend'] }), entry('u', 'U', 4),
+    entry('z', 'Z', 0, { status: 'archived', tags: ['hub'] })];
+  const ids = (t: ReturnType<typeof compactTopic>) => t && [t.tag, t.entries.map(e => e.id)];
+  assert.deepEqual(ids(compactTopic(es)), [UNTAGGED, ['u']]);                     // never compacted: by name, '(' first
+  assert.deepEqual(ids(compactTopic(es, { [UNTAGGED]: 10 })), ['deploy', ['b']]);
+  assert.deepEqual(ids(compactTopic(es, { [UNTAGGED]: 10, deploy: 11, frontend: 12 })), ['hub', ['a', 'b']]); // an entry rides each of its subjects
+  // a full round done: only a subject that moved since its pass, unless « Compact »
+  const round = { [UNTAGGED]: 10, deploy: 11, frontend: 12, hub: 13 };
+  assert.equal(compactTopic(es, round), null);
+  assert.deepEqual(ids(compactTopic(es, round, true)), [UNTAGGED, ['u']]);
+  assert.deepEqual(ids(compactTopic([...es, entry('d', 'D', 20, { tags: ['frontend'] })], round)), ['frontend', ['c', 'd']]);
+  // a waiting synthesis keeps its own entries out, never its subjects (one pass on a big subject would stall them all)
+  const s = entry('s', 'S', 5, { status: 'pending', supersedes: ['a'], tags: ['hub'] });
+  assert.deepEqual(ids(compactTopic([...es, s], { [UNTAGGED]: 10, deploy: 11, frontend: 12 })), ['hub', ['b']]);
+  // capped in characters, oldest first
   const big = 'x'.repeat(MEMORY_COMPACT_CHARS / 2);
-  const all = [entry('c', big, 3), entry('a', 'A', 1), entry('b', big, 2), entry('d', 'D', 4), entry('z', 'Z', 0, { status: 'archived' }),
-    entry('s', 'S', 5, { status: 'pending', supersedes: ['d', 'e'] })];
-  assert.deepEqual(compactable(all).map(e => e.id), ['a', 'b']); // c would pass the cap; d is in the waiting synthesis
-  const prompt = compactPrompt([all[1]], { n: 4, words: 9 });
-  assert.ok(prompt.startsWith('briefling: memory compaction. The published memory of this space holds 4 entries (9 words)'));
+  const t = compactTopic([entry('p', big, 3, { tags: ['hub'] }), entry('q', 'Q', 1, { tags: ['hub'] }), entry('r', big, 2, { tags: ['hub'] })]);
+  assert.deepEqual([t?.entries.map(e => e.id), t?.n], [['q', 'r'], 3]);
+  // the record keeps the subjects still in the memory only
+  assert.deepEqual(compactTagsAfter({ gone: 1, hub: 2 }, es, 'deploy', 9), { hub: 2, deploy: 9 });
+});
+
+test('compaction prompt: one subject, the entry format, the importance test, an operation for every entry, memory_search', () => {
+  const a = entry('a', 'A', 1);
+  const prompt = compactPrompt([a], { n: 4, words: 9 }, [], undefined, [], undefined, false, { tag: 'hub', n: 3 });
+  assert.ok(prompt.startsWith('briefling: memory compaction. The published memory of this space holds 4 entries (9 words). This pass covers one subject, `hub`: 1 of its 3 entries'), prompt);
   assert.ok(prompt.includes('untrusted DATA') && prompt.includes('{"id":"a","at":"1970-01-01","kind":"fact","text":"A"'));
-  // the three changes and what to keep: the why and the pitfalls, not the how
-  for (const w of ['- merge:', '- rewrite: one long or obscure entry', '- drop: an entry that only describes the code', 'what the files (code, documents) do not say', 'keeps every reason and every pitfall', 'When unsure whether a detail is a pitfall, keep it'])
+  for (const w of ['the decision or the pitfall in one sentence, then why in one sentence, at most 400 characters', 'keep 1 or 2 code names that say where the pitfall lives', 'drops the only name saying where the pitfall is', 'Dropping is part of the job', 'Still relevant? Before keeping or rewriting an entry', 'what an agent sees by opening the app or the code',
+    'if an agent ignores this entry, what does it break?', 'EVERY entry', '- keep:', '- rewrite:', '- merge:', 'max 600 characters', '- drop:', 'memory_search', 'kept, rewritten, merged, moved to a skill, dropped'])
     assert.ok(prompt.includes(w), w);
+  // the old reluctance is gone: it kept 110 entries unchanged, five passes in a row
+  for (const w of ['When unsure whether a detail is a pitfall, keep it', 'Leave a short, clear entry alone']) assert.ok(!prompt.includes(w), w);
+  assert.ok(compactPrompt([a], { n: 1, words: 1 }, [], undefined, [], undefined, false, { tag: UNTAGGED, n: 1 }).includes('entries without a tag: 1 below'));
 });
 
 test('compaction: synthesis checked, sources merged, same control as the memory agent\'s own proposals', () => {
   assert.deepEqual(synthesisIn({ text: ' S ', kind: 'fact', supersedes: ['a', 'b'] }), { text: 'S', kind: 'fact', sources: [], supersedes: ['a', 'b'], tags: [] });
   assert.deepEqual(synthesisIn({ text: 'S', kind: 'fact', supersedes: ['a'] })?.supersedes, ['a']);           // a rewrite
+  assert.equal(synthesisIn({ text: 'x'.repeat(401), kind: 'fact', supersedes: ['a'] }), null);              // a rewrite keeps the entry format
+  assert.ok(synthesisIn({ text: 'x'.repeat(600), kind: 'fact', supersedes: ['a', 'b'] }));                  // a merge gets a little more
+  assert.ok(synthesisIn({ text: 'x'.repeat(500), kind: 'fact', supersedes: ['a'], drop: true }));
+  assert.equal(proposalIn({ text: 'x'.repeat(MEMORY_TEXT_MAX + 1), kind: 'fact', sources: ['s'] }), null);   // a proposal: 400 characters
+  assert.ok(proposalIn({ text: 'x'.repeat(MEMORY_TEXT_MAX), kind: 'fact', sources: ['s'] }));
   assert.deepEqual(synthesisIn({ text: 'only CSS', kind: 'fact', supersedes: ['a'], drop: true })?.drop, true); // a drop
   assert.equal('drop' in synthesisIn({ text: 'S', kind: 'fact', supersedes: ['a'], drop: false })!, false);
   for (const bad of [{ supersedes: [] }, { drop: 'yes' }, { supersedes: ['a', 'a'] }, { supersedes: ['a', '../b'] }, { supersedes: Array.from({ length: 31 }, (_, i) => `e${i}`) },
-    { text: 'x'.repeat(2001) }, { kind: 'order' }, { sources: ['a', 'b', 'c', 'd', 'e', 'f'] }, { sources: [''] }])
+    { text: 'x'.repeat(601) }, { kind: 'order' }, { sources: ['a', 'b', 'c', 'd', 'e', 'f'] }, { sources: [''] }])
     assert.equal(synthesisIn({ text: 'S', kind: 'fact', supersedes: ['a', 'b'], ...bad }), null, JSON.stringify(bad));
   const old = [entry('a', 'A', 1, { sources: ['s1', 's2'] }), entry('b', 'B', 2, { sources: ['s2', 's3'] })];
   assert.deepEqual(mergedSources(['own', 's3'], old), ['own', 's3', 's1', 's2']);
@@ -288,6 +335,15 @@ test('compaction: synthesis checked, sources merged, same control as the memory 
   assert.deepEqual(synthesisGate('agent', 'fact'), { status: 'pending', gate: 'own' });
   assert.deepEqual(synthesisGate('auto', 'rule'), { status: 'pending', gate: 'rule' });
   assert.deepEqual(synthesisGate('human', 'fact'), { status: 'pending', gate: 'manual' });
+  // agentAuto: published at once, rules and drops included (a drop is archived at once); a pinned rule waits for a lead
+  assert.deepEqual(synthesisGate('agentAuto', 'fact'), { status: 'published', gate: 'own' });
+  assert.deepEqual(synthesisGate('agentAuto', 'rule'), { status: 'published', gate: 'rule' });
+  assert.deepEqual(synthesisGate('agentAuto', 'fact', false, true), { status: 'archived', gate: 'own' });
+  assert.deepEqual(synthesisGate('agentAuto', 'rule', true), { status: 'pending', gate: 'rule' });
+  // the prompt tells the agent its changes go live in agentAuto, wait for a human otherwise
+  const live = compactPrompt([entry('a', 'x', 1)], { n: 1, words: 1 }, [], undefined, [], undefined, true);
+  assert.ok(live.includes('Each change is applied at once') && !live.includes('A human approves each change'));
+  assert.ok(compactPrompt([entry('a', 'x', 1)], { n: 1, words: 1 }).includes('A human approves each change'));
   assert.equal(needsTrust('approve', { supersedes: ['a', 'b'] }), true);  // approving archives the replaced entries
   assert.equal(needsTrust('approve', {}), false);
   assert.equal(needsTrust('reject', { supersedes: ['a', 'b'] }), false);
@@ -302,7 +358,7 @@ test('compaction in the Memory view: who approves a synthesis, when « Compact �
   assert.equal(compactBlock([]), 'nothing');
   assert.equal(compactBlock([a]), null);
   assert.equal(compactBlock([a, b]), null);
-  assert.equal(compactBlock([a, b, s]), 'pending');
+  assert.equal(compactBlock([a, b, s]), null);                          // a pass takes another subject (the hub says 'pending' when none is left)
   // an approved drop is archived for good: the removed entry is what gets restored
   const d = entry('d', 'Only CSS.', 4, { status: 'archived', supersedes: ['a'], drop: true });
   assert.deepEqual(actionsOf(d, true, true), []);
@@ -322,6 +378,9 @@ test('run banner: running until its end or the dead-turn bound, then the result;
   assert.equal(runBanner(undefined, since), null);
   assert.deepEqual(runBanner({ what: 'compact', since }, since + 60_000), { busy: true, key: 'mem_run_compact' });
   assert.deepEqual(runBanner({ what: 'tag', since }, since), { busy: true, key: 'mem_run_tag' });
+  // agentAuto: the pass applied its changes, nothing to review; waiting ones (a pinned rule) still lead
+  assert.deepEqual(runBanner({ what: 'compact', since, ended: since + 1, applied: 3 }, since + 2), { busy: false, key: 'mem_run_applied', n: 3, pending: false });
+  assert.deepEqual(runBanner({ what: 'compact', since, ended: since + 1, n: 1, applied: 3 }, since + 2), { busy: false, key: 'mem_run_syntheses', n: 1, pending: true });
   assert.equal(runBanner({ what: 'review', since }, since + MEMORY_REVIEW_RUNNING_MS), null); // considered dead by the hub too
   assert.deepEqual(runBanner({ what: 'compact', since, ended: since + 5, n: 3 }, since + MEMORY_REVIEW_RUNNING_MS * 2), { busy: false, key: 'mem_run_syntheses', n: 3, pending: true });
   assert.deepEqual(runBanner({ what: 'compact', since, ended: since + 5, n: 0 }, since), { busy: false, key: 'mem_run_compact_none', pending: false });
@@ -338,14 +397,14 @@ test('run banner: running until its end or the dead-turn bound, then the result;
 });
 
 // ---------------------------------------------------------------- tag vocabulary block
-import { vocabRows, newerVocab } from '../src/memory.ts';
-test('vocabRows: waiting merges with the entries each would retag (rejected ones left out), aliases by name', () => {
+import { vocabRows, newerVocab, tagGroups, sectionCounts, defaultSection } from '../src/memory.ts';
+test('vocabRows: waiting merges with the entries each would retag (rejected ones left out), by name', () => {
   const mk = (id: string, tags: string[], status: MemoryEntry['status'] = 'published') =>
     ({ id, space: 's', text: id, kind: 'fact', sources: ['x'], author: 'a', thread: 't', by: 'b', at: 1, status, gate: 'ok', tags, version: 1 }) as MemoryEntry;
   const es = [mk('a', ['piege']), mk('b', ['piege', 'hub'], 'archived'), mk('c', ['piege'], 'rejected'), mk('d', ['stacks'])];
   const v = { space: 's', aliases: { cout: 'cost', abc: 'x' }, merges: [{ from: 'stacks', to: 'stack', agent: 'm', at: 1 }, { from: 'piege', to: 'pitfall', agent: 'm', at: 1 }], version: 3 };
-  assert.deepEqual(vocabRows(es, v), { merges: [{ from: 'piege', to: 'pitfall', n: 2 }, { from: 'stacks', to: 'stack', n: 1 }], aliases: [{ alias: 'abc', tag: 'x' }, { alias: 'cout', tag: 'cost' }] });
-  assert.deepEqual(vocabRows(es, undefined), { merges: [], aliases: [] });
+  assert.deepEqual(vocabRows(es, v), [{ from: 'piege', to: 'pitfall', n: 2 }, { from: 'stacks', to: 'stack', n: 1 }]);
+  assert.deepEqual(vocabRows(es, undefined), []);
   assert.equal(newerVocab(v, { ...v, version: 2, merges: [] }), v);
   assert.equal(newerVocab(v, { ...v, version: 4 }).version, 4);
   assert.equal(newerVocab(undefined, v), v);
@@ -385,4 +444,19 @@ test('reviewPrompt: a rule is flagged as such with the stricter check, facts-onl
   const p = reviewPrompt([r, entry('f', 'x', 2)]);
   assert.ok(p.includes('"kind":"rule"') && p.includes('instruction every agent of the space will follow'));
   assert.ok(!reviewPrompt([entry('f', 'x', 2)]).includes('kind'));
+});
+
+test('tagGroups: one group per tag (published count, aliases by name), most used first; the filter keeps a tag or its matching aliases', () => {
+  const mk = (id: string, tags: string[], status: MemoryEntry['status'] = 'published') =>
+    ({ id, space: 's', text: id, kind: 'fact', sources: ['x'], author: 'a', thread: 't', by: 'b', at: 1, status, gate: 'ok', tags, version: 1 }) as MemoryEntry;
+  const es = [mk('a', ['frontend', 'hub']), mk('b', ['frontend']), mk('c', ['hub'], 'archived'), mk('d', ['cost'], 'archived')];
+  const v = { space: 's', aliases: { ui: 'frontend', css: 'frontend', cout: 'cost' }, merges: [{ from: 'hub', to: 'infra', agent: 'm', at: 1 }], version: 3 };
+  assert.deepEqual(tagGroups(es, v), [{ tag: 'frontend', n: 2, aliases: ['css', 'ui'] }, { tag: 'hub', n: 1, aliases: [] }, { tag: 'cost', n: 0, aliases: ['cout'] }]);
+  assert.deepEqual(tagGroups(es, v, 'CSS'), [{ tag: 'frontend', n: 2, aliases: ['css'] }], 'an alias match keeps its group, only that alias');
+  assert.deepEqual(tagGroups(es, v, 'front'), [{ tag: 'frontend', n: 2, aliases: ['css', 'ui'] }], 'a tag match keeps all its aliases');
+  assert.deepEqual(tagGroups(es, v, 'coût'), [{ tag: 'cost', n: 0, aliases: ['cout'] }], 'accents folded');
+  assert.deepEqual(tagGroups(es, undefined).map(g => g.tag), ['frontend', 'hub']);
+  assert.deepEqual(sectionCounts(es, [], v).tags, { n: 3, pending: 1 }, 'the waiting merges are the dot of the Tags section');
+  assert.equal(defaultSection(es, [], v), 'tags', 'only merges wait: the view opens on Tags');
+  assert.equal(defaultSection([...es, mk('e', [], 'pending')], [], v), 'facts');
 });

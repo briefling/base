@@ -2,7 +2,9 @@
 // issue in a board-driven space), opened one after the other as the previous one finishes (`advancePlan`).
 import { MAX_BRIEF, type Plan, PLAN_STEPS_MAX, PLAN_TITLE_MAX, PLAN_STEP_TITLE_MAX, type HubFrame, type Message, type Principal } from '../../protocol/frames.ts';
 import { type Deps, type Space, type StoredThread, agentsOf, boardDriven, broadcast, modOn, id, inTurn, kickoff, memberSpace, mutateThread, need, publicThread, reposOf, str, take, turnAuthor, exchangeOf } from './router.ts';
-import { cardContext, supersedeOpenCard } from './cards.ts';
+import { cardContext, cardLeft, cardPosted, supersedeOpenCard } from './cards.ts';
+import { markFirstStep } from './firststeps.ts';
+import { signalToThread } from './radar.ts';
 
 /** Steps of a `plan.propose` frame, trimmed: 2 to PLAN_STEPS_MAX, each a one-line title and a brief. Null = malformed. */
 function planSteps(x: unknown): { title: string; brief: string }[] | null {
@@ -41,6 +43,7 @@ export async function proposePlan(deps: Deps, src: StoredThread, as: string, f: 
     plan: { title: f.title.trim(), ...(why ? { why } : {}), ...(cardContext(f.context) && f.repo === undefined ? { context: cardContext(f.context)! } : {}), steps: steps!, by: as, status: 'open', ...(f.repo !== undefined ? { repo: f.repo } : {}) }, at: deps.now(), rev: 0 };
   await deps.store.upsertMessage(card);
   await broadcast(deps, space!.id, { v: 2, type: 'event', event: 'message.created', data: card });
+  await cardPosted(deps, src.id, card.id);
   await reply({ v: 2, type: 'ack', client_id: f.client_id, thread: src.id, msg_id: card.id });
 }
 
@@ -78,6 +81,7 @@ export async function planAction(deps: Deps, who: Principal, f: any) {
     need(!!deps.queueGithub, 'github_off');
     const { error, ...rest } = p!;
     need(!!(await writePlan(deps, space.id, card!, { ...rest, status: 'pending', approver: who.id, claimed: false })), 'stale');
+    await cardLeft(deps, cur!.id, card!.id);
     await deps.queueGithub!({ kind: 'newplan', thread: cur!.id, msg: card!.id, by: who.id });
     return;
   }
@@ -87,8 +91,10 @@ export async function planAction(deps: Deps, who: Principal, f: any) {
   const threadId = deps.newId();
   const started = await writePlan(deps, space.id, card!, { ...p!, status: 'running', approver: who.id, current: 0, steps: p!.steps.map((s, k) => k === 0 ? { ...s, thread: threadId } : s) });
   need(!!started, 'stale');
+  await cardLeft(deps, cur!.id, card!.id);
   const before = cur!.kind === 'topic' ? (await deps.store.lastMessages(cur!.id, 100)).filter(m => m.id < card!.id) : [];
   await openPlanStep(deps, space, cur!, started!, 0, threadId, who.id, before);
+  await markFirstStep(deps, space.id, 'plan');
 }
 
 /**
@@ -108,6 +114,7 @@ async function openPlanStep(deps: Deps, space: Space, parent: StoredThread, card
     await broadcast(deps, space.id, { v: 2, type: 'event', event: 'thread.upserted', data: publicThread(thread) });
     await broadcast(deps, space.id, { v: 2, type: 'event', event: 'thread.upserted', data: publicThread(t2) });
     await broadcast(deps, space.id, { v: 2, type: 'event', event: 'message.created', data: first });
+    await signalToThread(deps, space.id, parent, threadId, by); // a topic opened on a Radar signal: the signal follows
   } catch (e) {
     console.error('plan_step_failed', card.id, i, (e as Error)?.message?.slice(0, 200));
     const now = await deps.store.getMessage(card.thread, card.id);

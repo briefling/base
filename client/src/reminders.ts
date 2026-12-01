@@ -7,8 +7,8 @@ import {
 } from '../../protocol/reminders.ts';
 
 export interface SpaceReminders { lists: ReminderList[]; items: Map<string, Reminder> }
-/** What is selected in the view: a smart list, or a list by id (INBOX included). */
-export type RmSel = Smart | `list:${string}`;
+/** What is selected in the view: a smart list, a list by id (INBOX included), or the routines (client/src/routinesview.ts). */
+export type RmSel = Smart | `list:${string}` | 'routines';
 export const listSel = (id: string): RmSel => `list:${id}`;
 export const selList = (s: RmSel): string | null => s.startsWith('list:') ? s.slice(5) : null;
 

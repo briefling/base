@@ -40,7 +40,7 @@ export function memoryTags(s: SpaceCap, tags: string[], all: MemoryEntry[], voca
  * vocabulary, or `closed` asked). Under the threshold a new tag is recorded in the vocabulary first (MEMTAGS, optimistic,
  * retried on a concurrent write), so the next check counts it.
  */
-async function checked(deps: Deps, s: SpaceCap, x: unknown): Promise<string[]> {
+export async function checkedTags(deps: Deps, s: SpaceCap, x: unknown): Promise<string[]> {
   const space = s.id;
   for (let tries = 0; ; tries++) {
     const v = await vocabulary(deps, s), r = threadTagsIn(x, v.aliases, v.known, v.room);
@@ -64,7 +64,7 @@ async function checked(deps: Deps, s: SpaceCap, x: unknown): Promise<string[]> {
  */
 export async function agentTags(deps: Deps, space: SpaceCap, x: unknown): Promise<string[] | undefined> {
   if (x === undefined || x === null) return undefined;
-  const list = await checked(deps, space, x);
+  const list = await checkedTags(deps, space, x);
   return list.length ? list : undefined;
 }
 
@@ -84,7 +84,8 @@ export async function tagVocabFor(deps: Deps, space: SpaceCap): Promise<TagChoic
  * them) and how many conversations carry each tag (the created tags have no memory use to count).
  */
 export async function conversationTags(deps: Deps, space: string): Promise<{ untagged: UntaggedConversation[]; uses: Map<string, number> }> {
-  const all = (await deps.store.listThreads(space, 0)).filter(t => !t.archived && !isGeneralId(t.id));
+  // A private conversation never reaches the memory agent (hub/src/access.ts): neither offered nor counted.
+  const all = (await deps.store.listThreads(space, 0)).filter(t => !t.archived && !t.access && !isGeneralId(t.id));
   const uses = new Map<string, number>();
   for (const t of all) for (const x of t.tags?.list ?? []) uses.set(x, (uses.get(x) ?? 0) + 1);
   const untagged = all.filter(t => !t.tags).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, UNTAGGED_OFFERED_MAX)
@@ -104,7 +105,7 @@ export async function tagConversations(deps: Deps, s: SpaceCap, agent: string, i
     const r = threadTagsIn(it.tags, v.aliases, v.known);
     const list = 'ok' in r ? r.ok : [];
     const cur = list.length ? await deps.store.getThread(it.id) : null;
-    if (!cur || cur.space !== space || cur.memoryReview || cur.general || cur.archived || cur.tags) { skipped.push(it.id); continue }
+    if (!cur || cur.space !== space || cur.memoryReview || cur.general || cur.archived || cur.access || cur.tags) { skipped.push(it.id); continue }
     let wrote = false;
     const next = await mutateThread(deps, cur.id, { type: 'noop' }, undefined, undefined, x => {
       if (x.tags) return x;
@@ -140,7 +141,7 @@ async function setTags(deps: Deps, who: Principal, f: any, reply: Reply) {
   need(!!cur && !cur.memoryReview && !cur.general, 'forbidden');
   const space = await memberSpace(deps, who, cur!.space);
   need(space.trusted.includes(who.id) && !space.archived, 'forbidden');
-  const list = await checked(deps, space, f.tags);
+  const list = await checkedTags(deps, space, f.tags);
   const thread = await mutateThread(deps, cur!.id, { type: 'noop' }, undefined, undefined, x => {
     const { tags, ...rest } = x;
     return list.length ? { ...rest, tags: { list, by: { kind: 'human', id: who.id }, at: deps.now() } } : rest;

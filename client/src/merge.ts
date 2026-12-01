@@ -5,6 +5,7 @@ import { canEditLabels } from './labels.ts';
 
 /** A trusted human, in an issue thread whose issue is OPEN in the merge column (`synced.mergeColumn`, else MERGE_COLUMN). */
 export function canMerge(f: Pick<PublicThread, 'kind' | 'issue' | 'board'>, boardDriven: boolean, trusted: boolean, column: string = MERGE_COLUMN): boolean {
+  // GitLab too (hub/src/gitlabmerge.ts): the MR that closes the issue, merged by the hub with the space's token.
   return canEditLabels(f, boardDriven, trusted) && f.board!.state === 'OPEN' && (f.board!.column ?? '').toLowerCase() === column.toLowerCase();
 }
 

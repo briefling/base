@@ -43,8 +43,9 @@ export interface Reminder extends Omit<ReminderDraft, 'due'> {
   version: number;
 }
 /** Reminder card posted by an agent (`reminder.propose`): its draft (no list nor recipient: the member who adds it
- *  picks them, prefilled with the default list and the human of the turn), and once added, `added`. */
-export interface ReminderCard { title: string; notes?: string; date?: string; time?: string; tz?: string; by: string; why?: string; to?: string;
+ *  picks them, prefilled with the human of the turn and `list`, the list of the routine whose run proposed it, else
+ *  the default list; set by the hub, never by the agent), and once added, `added`. */
+export interface ReminderCard { title: string; notes?: string; date?: string; time?: string; tz?: string; by: string; why?: string; to?: string; list?: string;
   added?: { id: string; by: string; at: number } }
 
 const line = (x: unknown, max: number): x is string => typeof x === 'string' && x.trim().length > 0 && x.trim().length <= max && !LINE_CTRL.test(x);

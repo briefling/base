@@ -5,15 +5,16 @@
 // never writes one: `reminder.propose` posts a card, a member adds it (`reminder.accept`). Records: `SPACE#<s>` /
 // `RLIST#<id>` and `REMINDER#<id>` (JSON `data` + `version`, conditional writes), through the store's module items.
 import type { HubFrame, Message, Principal, PushPayload } from '../../protocol/frames.ts';
-import { ROUTINE_TZ } from '../../protocol/routines.ts';
+import { ROUTINE_TZ, routineList } from '../../protocol/routines.ts';
 import {
   INBOX, REMINDERS_MAX, REMINDER_LISTS_MAX, cardIn, dueAt, listIn, okId, reminderAt, reminderIn, reminderSchedule, sourceIn,
   type Reminder, type ReminderCard, type ReminderFire, type ReminderList, type ReminderSource,
 } from '../../protocol/reminders.ts';
 import { translate } from '../../client/src/i18n.ts';
-import { broadcast, canSee, inTurn, modOn, need, turnAuthor, type Deps, type Space, type StoredThread } from './router.ts';
-import { badgeCounter, pushExcerpt, pushTopic, type PushDeps } from './push.ts';
+import { afterSpaceChange, broadcast, canSee, inTurn, isSpaceAdmin, modOn, need, turnAuthor, type Deps, type Space, type StoredThread } from './router.ts';
+import { badgeCounter, pushExcerpt, pushTopic, type PushDeps, type PushOut } from './push.ts';
 import type { HubModule } from './modules.ts';
+import { logNotif } from './notiflog.ts';
 
 type Reply = (f: HubFrame) => Promise<boolean>;
 const LIST = 'RLIST', ITEM = 'REMINDER';
@@ -32,6 +33,8 @@ async function spaceOf(deps: Deps, id: unknown, who: string): Promise<Space> {
   return space!;
 }
 const lists = (deps: Deps, space: string) => deps.store.listItems<ReminderList>(space, LIST);
+/** Ids of the space's lists, the default one first (a routine's `list` is checked against them). */
+export const listIds = async (deps: Deps, space: string) => [INBOX, ...(await lists(deps, space)).map(l => l.id)];
 const items = (deps: Deps, space: string) => deps.store.listItems<Reminder>(space, ITEM);
 const changed = (deps: Deps, space: string, data: { lists?: ReminderList[]; reminders?: Reminder[]; removed?: string[]; removedLists?: string[] }) =>
   broadcast(deps, space, { v: 2, type: 'event', event: 'reminder.updated', data: { space, ...data } });
@@ -149,7 +152,9 @@ async function accept(deps: Deps, who: Principal, f: any, reply: Reply) {
   const c = card!.reminder!;
   need(!c.added, 'closed');
   const pick = (k: string, dflt: unknown) => f[k] === undefined ? dflt : f[k];
-  const d = await draftOf(deps, space, { title: pick('title', c.title), notes: pick('notes', c.notes), list: pick('list', INBOX), for: pick('for', c.to ?? who.id),
+  // Default list: the card's (its routine's), unless deleted since.
+  const dflt = c.list && (await listIds(deps, space.id)).includes(c.list) ? c.list : INBOX;
+  const d = await draftOf(deps, space, { title: pick('title', c.title), notes: pick('notes', c.notes), list: pick('list', dflt), for: pick('for', c.to ?? who.id),
     date: pick('date', c.date), time: pick('time', c.time), tz: pick('tz', c.tz ?? ROUTINE_TZ) });
   need((await items(deps, space.id)).length < REMINDERS_MAX, 'too_many');
   const id = deps.newId();
@@ -182,7 +187,10 @@ async function propose(deps: Deps, cur: StoredThread, as: string, f: any, reply:
   need(modOn(space!, 'reminders'), 'module_off');
   const by = await turnAuthor(deps, space!, cur);
   need(!!by, 'no_turn');
-  const reminder: ReminderCard = { ...d!, by: as, to: by! };
+  // A routine's run: the card goes to the routine's list by default (the member still picks and clicks Add).
+  const rt = cur.routine ? (await deps.store.listRoutines(space!.id)).find(r => r.id === cur.routine!.id) : undefined;
+  const list = rt ? routineList(rt, await listIds(deps, space!.id)) : INBOX;
+  const reminder: ReminderCard = { ...d!, by: as, to: by!, ...(list !== INBOX ? { list } : {}) };
   const msg: Message = { id: deps.newId(), thread: cur.id, author: { kind: 'agent', id: as }, type: 'reminder', text: `Reminder: ${d!.title}`, reminder, at: deps.now() };
   await deps.store.upsertMessage(msg);
   await broadcast(deps, space!.id, { v: 2, type: 'event', event: 'message.created', data: msg });
@@ -208,7 +216,7 @@ export const reminderPushPayload = (space: string, spaceName: string, r: Pick<Re
 
 /** Push to every device of the reminder's recipient, re-read at send time (same per-device handling as sendPushes). */
 async function sendReminderPush(deps: PushDeps, job: ReminderPushJob) {
-  const out = { sent: 0, gone: 0, failed: 0 };
+  const out: PushOut = { sent: 0, gone: 0, failed: 0 };
   const space = await deps.store.getSpace(job.space);
   if (!space || space.archived) return { ...out, skipped: 'no_space' };
   const r = await deps.store.getItem<Reminder>(space.id, ITEM, job.reminder);
@@ -217,6 +225,8 @@ async function sendReminderPush(deps: PushDeps, job: ReminderPushJob) {
   // Its source conversation only while it still exists in this space (else the notification opens Reminders).
   const src = r.source ? await deps.store.getThread(r.source.thread) : null;
   if (r.source && (!src || src.space !== space.id)) delete r.source;
+  await logNotif(deps.store, [r.for], (deps.now ?? Date.now)(), JSON.stringify(job), { kind: 'reminder', space: space.id, ref: r.id,
+    ...(r.source ? { thread: r.source.thread, ...(r.source.msg ? { msg: r.source.msg } : {}) } : {}) });
   const subs = await deps.store.listPushes(r.for);
   const badge = subs.length ? await badgeCounter(deps.store)(r.for) : undefined;
   for (const sub of subs) {

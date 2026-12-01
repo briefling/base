@@ -1,6 +1,8 @@
 // Live state of a flow agent (docs/design-flow.md § 4.6): the plugin's `flow.state` report, checked field by field
 // before the hub stores and broadcasts it. Everything the humans see comes from here: unknown keys are dropped, texts
 // lose their control characters and are cut, numbers are bounded, a malformed report is refused whole.
+import { BOARD_REF_RE } from '../../protocol/flowboard.ts';
+import { GITLAB_PATH_RE } from '../../protocol/gitlab.ts';
 import { FLOW_ALERTS_MAX, FLOW_ALERT_MAX, FLOW_REASON_MAX, FLOW_REF_RE, FLOW_TRIGGER_RE, type FlowCost, type FlowStateReport } from '../../protocol/frames.ts';
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -26,7 +28,7 @@ export function parseFlowState(x: unknown): FlowStateReport | null {
   let current: FlowStateReport['current'] = null;
   if (x.current !== null) {
     const c = x.current;
-    if (!obj(c) || typeof c.ref !== 'string' || !FLOW_REF_RE.test(c.ref) || typeof c.trigger !== 'string' || !FLOW_TRIGGER_RE.test(c.trigger)
+    if (!obj(c) || typeof c.ref !== 'string' || !(FLOW_REF_RE.test(c.ref) || (BOARD_REF_RE.test(c.ref) && GITLAB_PATH_RE.test(BOARD_REF_RE.exec(c.ref)![1]))) || typeof c.trigger !== 'string' || !FLOW_TRIGGER_RE.test(c.trigger)
       || !(c.thread === null || (typeof c.thread === 'string' && ID_RE.test(c.thread))) || !sec(c.since) || typeof c.running !== 'boolean'
       || !(c.alive === null || sec(c.alive))) return null;
     current = { ref: c.ref, trigger: c.trigger, thread: c.thread as string | null, since: c.since, running: c.running, alive: c.alive as number | null };
@@ -42,5 +44,11 @@ export function parseFlowState(x: unknown): FlowStateReport | null {
     if (!obj(a) || !sec(a.at) || ref === null || t === null) return null;
     alerts.push({ at: a.at, ref, text: t });
   }
-  return { paused, current, usage: { task, discussion }, caps: { day: c.day as number | null, month: c.month as number | null }, alerts };
+  let perm: FlowStateReport['perm'];
+  if (x.perm !== undefined) {
+    const p = x.perm, ref = obj(p) ? text(p.ref, 120) : null, what = obj(p) ? text(p.what, 80) : null, fix = obj(p) ? text(p.fix, FLOW_ALERT_MAX) : null;
+    if (!obj(p) || !sec(p.at) || ref === null || !what || !fix) return null;
+    perm = { at: p.at, ref, what, fix };
+  }
+  return { paused, current, usage: { task, discussion }, caps: { day: c.day as number | null, month: c.month as number | null }, alerts, ...(perm ? { perm } : {}) };
 }

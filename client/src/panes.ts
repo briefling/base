@@ -70,23 +70,23 @@ export function colVars(cols: Cols): Record<string, string | null> {
   return { '--w-side': px('side'), '--w-list': px('list'), '--w-info': px('info'), '--split': s === undefined ? null : `${+(s / (1 - s)).toFixed(4)}fr` };
 }
 
-export type PaneLayout = { lounge: '' | 'lounge-full' | 'lounge-split'; list: boolean; info: boolean; recents: boolean };
+export type PaneLayout = { lounge: '' | 'lounge-full' | 'lounge-split'; list: boolean; info: boolean };
 
-/** Grips of a layout: the sidebar always; the list, or the Lounge split; the right column (info or Recents). */
+/** Grips of a layout: the sidebar always; the list, or the Lounge split; the info column. */
 export function gripsOf(l: PaneLayout): Col[] {
   return ['side', ...(l.lounge === 'lounge-split' ? ['split' as const] : l.list && !l.lounge ? ['list' as const] : []),
-    ...(l.info || l.recents ? ['info' as const] : [])];
+    ...(l.info ? ['info' as const] : [])];
 }
 
 // ---- DOM: stored widths, applied on every render and window resize, grips dragged without a render ----
 
-let stored: Cols | null = null, layout: PaneLayout = { lounge: '', list: true, info: false, recents: false }, listening = false;
+let stored: Cols | null = null, layout: PaneLayout = { lounge: '', list: true, info: false }, listening = false;
 const load = () => stored ??= parseCols(safe(() => localStorage.getItem(COLS_KEY)) ?? null);
 const save = () => safe(() => localStorage.setItem(COLS_KEY, JSON.stringify(stored)));
 function safe<T>(f: () => T): T | undefined { try { return f(); } catch { return undefined; } }
 
 function present(l: PaneLayout): Col[] {
-  return ['side', ...(l.list && !l.lounge ? ['list' as const] : []), ...(l.recents || (l.info && innerWidth > 1100) ? ['info' as const] : [])];
+  return ['side', ...(l.list && !l.lounge ? ['list' as const] : []), ...(l.info && innerWidth > 1100 ? ['info' as const] : [])];
 }
 
 function show(cols: Cols) {
@@ -111,9 +111,8 @@ function start(c: Col, e: PointerEvent) {
   e.preventDefault();
   const grip = e.currentTarget as HTMLElement, shell = grip.parentElement!;
   const w = getComputedStyle(shell).gridTemplateColumns.split(' ').map(parseFloat);
-  const aside = shell.querySelector('aside.recents');
   const total = c === 'split' ? w[1] + w[2] : 0;
-  const from = c === 'side' ? w[0] : c === 'list' ? w[1] : c === 'split' ? w[2] / total : aside ? aside.getBoundingClientRect().width : w[w.length - 1];
+  const from = c === 'side' ? w[0] : c === 'list' ? w[1] : c === 'split' ? w[2] / total : w[w.length - 1];
   const x0 = e.clientX;
   let now: number | undefined;
   grip.setPointerCapture(e.pointerId);

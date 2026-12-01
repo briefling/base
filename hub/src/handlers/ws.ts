@@ -2,7 +2,7 @@ import { bodyKind } from '../throttle.ts';
 import type { APIGatewayProxyWebsocketEventV2 } from 'aws-lambda';
 import { PROTOCOL, type Principal } from '../../../protocol/frames.ts';
 import { handle, presenceLeft } from '../router.ts';
-import { store, newId, makeSender, putConnection, getConnection, dropConnection, queueSummary, queueGithub, queuePush, pushKey, files, site, users, agentClients, previewIce, makeSchedules, elevation } from '../aws.ts';
+import { store, newId, makeSender, putConnection, getConnection, dropConnection, queueSummary, queueGithub, queuePush, queueExport, pushKey, files, site, users, agentClients, previewIce, makeSchedules, elevation, readLogs } from '../aws.ts';
 
 const schedules = makeSchedules();
 import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
@@ -43,7 +43,7 @@ export const message = async (event: Ev) => {
   // The principal comes from the connection recorded at $connect, never from the frame.
   const who = await getConnection(connectionId);
   if (!who) return { statusCode: 403 };
-  const deps = { store, sender: makeSender(domainName, stage), now: () => Date.now(), newId, queueSummary, queueGithub, queuePush, pushKey, files, site, users, agentClients, classifyMemory, previewIce, schedules, elevation };
+  const deps = { store, sender: makeSender(domainName, stage), now: () => Date.now(), newId, queueSummary, queueGithub, queuePush, queueExport, pushKey, files, site, users, agentClients, classifyMemory, previewIce, schedules, elevation, readLogs };
   try {
     await handle(deps, connectionId, who, event.body ?? '');
   } catch (e) {

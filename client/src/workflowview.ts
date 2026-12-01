@@ -2,15 +2,17 @@
 // summary of Settings › Work. The form edits a FlowDef (client/src/workflow.ts); the YAML shown is emitted from it
 // (protocol/flowcfg.ts), never typed. Admin only, like the Settings: the playbooks are prompts the agents follow.
 // Not a sidebar module (no entry, no badge, admin route): main.ts calls it from the frames, the route and Settings.
-import type { FlowAgentStatus, FlowVersion, FlowVersionMeta, HubFrame } from '../../protocol/frames.ts';
+import type { FlowAgentStatus, FlowVersion, FlowVersionMeta, FlowWhy, HubFrame } from '../../protocol/frames.ts';
 import type { UiKit } from './modules.ts';
+import type { BoardSync, BoardWrite } from '../../protocol/boardsync.ts';
 import { flowPipe, pipeNotes, type PipeActor } from './flowpipe.ts';
 import { routeOf } from './route.ts';
+import { BRIDGE_FLOW_SINCE, FLOW_AUTO_SINCE } from '../../protocol/plugin.ts';
 import { lang, type Key } from './i18n.ts';
 import { FLOW_TRIGGERS, flowYaml, validateFlow, type FlowDef, type FlowIssueCode, type FlowRole, type FlowTrigger, type RoleAssign } from '../../protocol/flowcfg.ts';
 import { addPlaybook, addRole, addState, diffHunks, fromTemplate, issuesAt, moveRole, moveState, parseKinds, removePlaybook, removeRole, removeState, roleLabel,
   sameFlow, setAssign, setColor, setColumn, setPlaybookBody, setPlaybookFile, setPlaybookOf, setRoleName, setStateKey, toggleTrigger, usedTriggers, type FlowTemplate,
-  agentOf, setAgent as setTeamAgent, toggleAgentRole, setLimit, addAuthor, setAuthor, removeAuthor, parseBots, renameTeamRole, configDiff } from './workflow.ts';
+  agentOf, setAgent as setTeamAgent, toggleAgentRole, setLimit, addAuthor, setAuthor, removeAuthor, parseBots, renameTeamRole, configDiff, missingOn, orphansOf, syncPreview } from './workflow.ts';
 import { EMPTY_TEAM, LIMIT_KEYS, LIMIT_BOUNDS, bundleFiles, bundleIssues, configYaml, sameSource, sourceOk, validateTeam, type BundleTarget, type FlowSource, type FlowTeam, type LimitKey, type TeamIssueCode } from '../../protocol/flowteam.ts';
 
 const b64url = (b: Uint8Array) => btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -35,8 +37,10 @@ export function workflowEditor(k: UiKit, admin: (space: string) => boolean, open
   const { h, t, render, send, since, withIcon, personName, menuBtn, spaceName, errText } = k;
   type WfState = { space: string; ready: boolean; history: FlowVersionMeta[]; loaded: FlowVersion | null; draft: FlowDef | null;
     versions: Map<number, FlowVersion>; cid: string; err: string; notice: string; show: number; load: number; open: Set<string>; kindsText: string | null;
-    team: FlowTeam; botsText: string | null; status: FlowAgentStatus[]; target: BundleTarget | null; agents: string[];
-    source: FlowSource | null; head: string | null; gitErr: string; headCid: string };
+    team: FlowTeam; botsText: string | null; status: FlowAgentStatus[]; why: FlowWhy[]; target: BundleTarget | null; agents: string[]; sources: string[];
+    source: FlowSource | null; head: string | null; gitErr: string; headCid: string; acp: string[];
+    // Board sync (protocol/boardsync.ts): the hub's diff of the draft's columns against the board, the last write at a save.
+    sync: BoardSync | null; syncCid: string; syncKey: string; syncTimer: ReturnType<typeof setTimeout> | null; write: BoardWrite | null };
   let WF: WfState | null = null;
   let wfFor = '';
   const wfAsk = (space: string, version?: number) => send({ type: 'flowcfg.get', client_id: newCid(), space, ...(version ? { version } : {}) });
@@ -47,6 +51,8 @@ export function workflowEditor(k: UiKit, admin: (space: string) => boolean, open
     file_unused: 'fc_file_unused', artifact: 'fc_artifact', text: 'fc_text', too_big: 'fc_too_big', secret: 'fc_secret' };
   const WF_ASSIGN: Record<RoleAssign, [Key, Key]> = { all: ['wf_assign_all', 'wf_assign_all_desc'], label: ['wf_assign_label', 'wf_assign_label_desc'],
     auto: ['wf_assign_auto', 'wf_assign_auto_desc'], human: ['wf_assign_human', 'wf_assign_human_desc'] };
+  /** Board write refusals the hub sends (hub/src/glboardsync.ts, hub/src/ghboardsync.ts); any other code is shown raw. */
+  const WERR = new Set(['gitlab_scope', 'gitlab_token', 'gitlab_gone', 'gitlab_group_label', 'gitlab', 'github_scope', 'github_no_status', 'not_installed', 'github_gone', 'github']);
   const wfTrigger = (tr: FlowTrigger) => t(`wf_tr_${tr}` as Key);
   const WF_TEAM_ISSUE: Record<TeamIssueCode, Key> = { shape: 'tc_shape', agent: 'tc_agent', agent_dup: 'tc_agent_dup', agent_space: 'tc_agent_space', role_unknown: 'tc_role_unknown',
     role_dup: 'tc_role_dup', identity: 'tc_identity', limit: 'tc_limit', login: 'tc_login', login_dup: 'tc_login_dup', login_machine: 'tc_login_machine', route: 'tc_route',
@@ -59,9 +65,18 @@ export function workflowEditor(k: UiKit, admin: (space: string) => boolean, open
   }
   /** Git source picked or changed: read its branch head (the base of the save). The latest version's source is read by flowcfg.get. */
   function wfHead(W: WfState) {
-    if (!W.source || !sourceOk(W.source, W.target?.repos ?? [])) return;
+    if (!W.source || !sourceOk(W.source, W.sources)) return;
     W.headCid = newCid(); W.head = null; W.gitErr = '';
     send({ type: 'flowcfg.head', client_id: W.headCid, space: W.space, source: W.source });
+  }
+  /** The draft's columns changed (or the board was written): ask the hub's diff again, once typing pauses. */
+  function wfSyncAsk(W: WfState, d: FlowDef) {
+    const states = d.states.map(({ key, column }) => ({ key, column }));
+    const key = JSON.stringify(states);
+    if (key === W.syncKey) return;
+    W.syncKey = key;
+    if (W.syncTimer) clearTimeout(W.syncTimer);
+    W.syncTimer = setTimeout(() => { W.syncTimer = null; if (WF !== W) return; W.syncCid = newCid(); send({ type: 'flowcfg.boardSync', client_id: W.syncCid, space: W.space, states }); }, 300);
   }
   function onFlowcfgGit(f: Extract<HubFrame, { type: 'flowcfg.git' }>) {
     if (!WF || WF.space !== f.space || !WF.source) return;
@@ -70,7 +85,8 @@ export function workflowEditor(k: UiKit, admin: (space: string) => boolean, open
   }
   function onFlowcfg(f: Extract<HubFrame, { type: 'flowcfg' }>) {
     if (!WF || WF.space !== f.space) return;
-    WF.history = f.history; WF.status = f.status ?? []; WF.target = f.target ?? null; WF.agents = f.agents ?? [];
+    WF.write = f.boardWrite ?? WF.write; WF.syncKey = '';
+    WF.history = f.history; WF.status = f.status ?? []; WF.why = f.why ?? []; WF.target = f.target ?? null; WF.sources = f.sources ?? f.target?.repos ?? []; WF.agents = f.agents ?? []; WF.acp = f.acp ?? [];
     if (f.version) WF.versions.set(f.version.version, f.version);
     if (!WF.ready) { WF.ready = true; WF.loaded = f.version; WF.source = f.version?.source ?? null; WF.headCid = WF.source ? f.client_id : ''; wfPut(WF, f.version); }
     if (WF.load && WF.versions.has(WF.load)) { wfPut(WF, WF.versions.get(WF.load)!); WF.notice = t('wf_loaded', { n: WF.load }); WF.load = 0; }
@@ -102,10 +118,14 @@ export function workflowEditor(k: UiKit, admin: (space: string) => boolean, open
       : h('div', { class: `ab-${x.op === '+' ? 'ins' : x.op === '-' ? 'del' : 'eq'}` }, h('span', { class: 'ab-op', 'aria-hidden': 'true' }, x.op === '+' ? '+' : x.op === '-' ? '−' : ' '), x.text || ' '))));
   }
   const wfNew = (space: string): WfState => ({ space, ready: false, history: [], loaded: null, draft: null, versions: new Map(), cid: '', err: '', notice: '', show: 0, load: 0,
-    open: new Set(), kindsText: null, team: structuredClone(EMPTY_TEAM), botsText: null, status: [], target: null, agents: [], source: null, head: null, gitErr: '', headCid: '' });
+    open: new Set(), kindsText: null, team: structuredClone(EMPTY_TEAM), botsText: null, status: [], why: [], target: null, agents: [], sources: [], source: null, head: null, gitErr: '', headCid: '', acp: [],
+    sync: null, syncCid: '', syncKey: '', syncTimer: null, write: null });
   /** Status line of one flow agent: what its plugin made of the versions pushed to it (editor and Settings summary). */
-  function wfStatusText(ag: string, st: FlowAgentStatus | undefined, latest: number) {
-    return (!st ? t('wf_st_none', { agent: cap(ag) }) : (!st.ok ? t('wf_st_err', { agent: cap(ag), n: st.version, error: st.error ?? '' })
+  function wfStatusText(ag: string, st: FlowAgentStatus | undefined, latest: number, why?: FlowWhy) {
+    // No answer: the cause the hub sees (plugin too old, out of the team, unstrikeable, offline), else « no answer yet ».
+    if (why?.cause === 'permission') return t('wf_why_permission', { agent: cap(ag), what: why.what ?? '?', fix: why.fix ?? '' });
+    if (!st && why) return t(`wf_why_${why.cause}` as Key, { agent: cap(ag), v: why.version ?? '?', min: why.cause === 'acp' ? BRIDGE_FLOW_SINCE : FLOW_AUTO_SINCE });
+    return (!st ? t('wf_st_none', { agent: cap(ag) }) : st.version === 0 && st.ok && !latest ? t('wf_st_default', { agent: cap(ag) }) : (!st.ok ? t('wf_st_err', { agent: cap(ag), n: st.version, error: st.error ?? '' })
       : st.version === latest ? t('wf_st_ok', { agent: cap(ag), n: st.version }) : t('wf_st_old', { agent: cap(ag), n: st.version }))) + (st?.commit ? ` (${st.commit.slice(0, 7)})` : '');
   }
   /**
@@ -118,7 +138,10 @@ export function workflowEditor(k: UiKit, admin: (space: string) => boolean, open
     const v = W?.loaded ?? null;
     const sub = !W?.ready ? t('ex_loading') : v ? t('wf_version', { n: v.version, who: v.by === k.me() ? t('you') : personName(v.by) ?? v.by.slice(0, 6), when: since(v.at) }) : t('wf_none');
     const block = (...kids: (Node | null)[]) => h('section', { class: 'ov-block wf-sum', 'data-k': 'wf-sum' }, h('div', { class: 'group label' }, t('wf_section')), h('div', { class: 'sp-hint', 'data-k': 'wf-sum-version' }, sub), ...kids, edit);
-    if (!W || !v) return block();
+    // A refused permission shows even over a status (the agent applied the config, then got paused by it).
+    const whyOf = (ag: string, st?: FlowAgentStatus) => W?.why.find(x => x.agent === ag && (!st || x.cause === 'permission'));
+    // No flow saved: only the agents that cannot run the default one, with the cause.
+    if (!W || !v) return block(...(W?.why ?? []).map(x => h('div', { class: 'wf-st err', 'data-k': `wf-sum-st-${x.agent}` }, wfStatusText(x.agent, undefined, 0, x))));
     const actor = (a: PipeActor) => h('div', { class: 'wf-p-actor' },
       h('span', { class: 'wf-p-chip' }, h('b', {}, a.role), ' · ', a.agents.length ? a.agents.map(cap).join(', ') : h('span', { class: 'wf-p-none', title: t('wf_p_none'), 'aria-label': t('wf_p_none') }, '—')),
       h('div', { class: 'wf-p-tr' }, a.triggers.map(wfTrigger).join(' / ')));
@@ -127,9 +150,9 @@ export function workflowEditor(k: UiKit, admin: (space: string) => boolean, open
     const notes = pipeNotes(v.def, v.team).map(n => h('div', { class: 'sp-hint wf-p-note', 'data-k': `wf-p-note-${n.role}` },
       n.kind === 'label' ? t('wf_p_label', { role: n.role, label: `${n.role}:<agent>` }) : t('wf_p_unstaffed', { role: n.role, columns: n.columns.join(', ') })));
     const latest = W.history[0]?.version ?? 0;
-    const agents = [...new Set([...v.team.agents.filter(a => a.roles.length).map(a => a.name), ...W.status.map(x => x.agent)])];
-    const status = agents.map(ag => { const st = W.status.find(x => x.agent === ag);
-      return h('div', { class: `wf-st ${st && !st.ok ? 'err' : ''}`, 'data-k': `wf-sum-st-${ag}`, title: st ? new Date(st.at).toLocaleString(lang()) : '' }, wfStatusText(ag, st, latest)); });
+    const agents = [...new Set([...v.team.agents.filter(a => a.roles.length).map(a => a.name), ...W.status.map(x => x.agent), ...W.why.map(x => x.agent)])];
+    const status = agents.map(ag => { const st = W.status.find(x => x.agent === ag), why = whyOf(ag, st);
+      return h('div', { class: `wf-st ${(st && !st.ok) || why ? 'err' : ''}`, 'data-k': `wf-sum-st-${ag}`, title: st ? new Date(st.at).toLocaleString(lang()) : '' }, wfStatusText(ag, st, latest, why)); });
     return block(pipe, ...notes, ...status);
   }
   function workflowView(space: string) {
@@ -163,12 +186,22 @@ export function workflowEditor(k: UiKit, admin: (space: string) => boolean, open
     const nameEl = h('section', { class: 'ov-block' }, h('div', { class: 'sp-field' }, h('label', { class: 'label' }, t('wf_name')),
       h('input', { class: `wf-mono ${bad('name')}`, value: d.name, maxlength: 40, 'data-k': 'wf-name', 'aria-label': t('wf_name'), spellcheck: 'false', oninput: (e: Event) => set({ ...d, name: val(e) }) }),
       h('div', { class: 'sp-hint' }, t('wf_name_hint', { file: `flows/${d.name}.yml` }))));
-    // Columns
+    // Columns: red when the board lacks it (created or renamed at the save), the board's lists no column names in grey
+    wfSyncAsk(W, d);
+    const renameOf = (column: string) => W.sync?.projects.flatMap(p => p.rename.filter(r => r.to.trim().toLowerCase() === column.trim().toLowerCase())).at(0);
+    const missEl = (column: string, i: number) => {
+      const on = missingOn(W.sync, column);
+      if (!on.length) return null;
+      const r = renameOf(column);
+      return h('div', { class: 'wf-miss', 'data-k': `wf-st-${i}-miss` }, r ? t('wf_miss_rename', { from: r.from, where: on.join(', ') }) : t('wf_miss', { where: on.join(', ') }));
+    };
+    const orphans = orphansOf(W.sync);
     const columns = h('section', { class: 'ov-block' }, h('div', { class: 'group label' }, t('wf_columns')), h('div', { class: 'sp-hint' }, t('wf_columns_hint')),
-      ...d.states.map((s, i) => h('div', { class: 'wf-row', 'data-k': `wf-st-${i}` },
+      ...d.states.flatMap((s, i) => [h('div', { class: `wf-row ${missingOn(W.sync, s.column).length ? 'wf-missing' : ''}`, 'data-k': `wf-st-${i}` },
         h('input', { class: `wf-mono wf-key ${bad(`states.${i}.key`)}`, value: s.key, maxlength: 40, spellcheck: 'false', 'aria-label': t('wf_key'), placeholder: t('wf_key'), oninput: (e: Event) => set(setStateKey(d, i, val(e))) }),
         h('input', { class: `wf-col ${bad(`states.${i}.column`)}`, value: s.column, maxlength: 60, 'aria-label': t('wf_column'), placeholder: t('wf_column'), oninput: (e: Event) => set(setColumn(d, i, val(e))) }),
-        tools(`wf-st-${i}`, i, d.states.length, () => set(moveState(d, i, -1)), () => set(moveState(d, i, 1)), () => set(removeState(d, i))))),
+        tools(`wf-st-${i}`, i, d.states.length, () => set(moveState(d, i, -1)), () => set(moveState(d, i, 1)), () => set(removeState(d, i)))), missEl(s.column, i)]),
+      ...orphans.map((o, i) => h('div', { class: 'wf-orphan', 'data-k': `wf-orphan-${i}` }, h('span', { class: 'wf-orphan-name' }, t('wf_q', { s: o.list })), h('span', {}, t('wf_orphan', { where: o.path })))),
       h('div', { class: 'sp-actions' }, h('button', { class: 'btn', type: 'button', 'data-k': 'wf-add-state', onclick: () => set(addState(d)) }, t('wf_add_column'))));
     // Roles: assignment, label colour, triggers per column (closed list), playbook per trigger
     const roleEl = (r: FlowRole, i: number) => {
@@ -224,6 +257,8 @@ export function workflowEditor(k: UiKit, admin: (space: string) => boolean, open
     // Team (slice 3): the space's agents, their roles, App login, limits and sheet; trusted authors and bots; culture
     const order = W.agents;
     const staffRoles = d.roles.filter(r => r.assign !== 'human').map(r => r.name);
+    // ACP bridge: no cost reported, so its caps are in tasks (per day) and runs; a cost cap already set stays editable.
+    const limitKeys = (name: string, set: Partial<Record<LimitKey, number>>) => W.acp.includes(name) ? LIMIT_KEYS.filter(lk => !lk.startsWith('max_cost_') || set[lk] !== undefined) : LIMIT_KEYS;
     const agentEl = (name: string) => {
       const a = agentOf(team, name), i = team.agents.findIndex(x => x.name === name), p = `team.agents.${i}`;
       const k = `sheet:${name}`;
@@ -237,10 +272,11 @@ export function workflowEditor(k: UiKit, admin: (space: string) => boolean, open
         h('div', { class: 'wf-row' }, h('span', { class: 'wf-pb-for' }, t('wf_identity')),
           h('input', { class: `wf-mono ${i >= 0 ? badT(`${p}.identity`) : ''}`, value: a.identity, maxlength: 39, spellcheck: 'false', placeholder: `${name}-app`, 'data-k': `wf-id-${name}`, 'aria-label': t('wf_identity'),
             oninput: (e: Event) => setTeam(setTeamAgent(team, name, { identity: val(e).trim().toLowerCase().replace(/\[bot\]$/, '') }, order)) })),
-        h('div', { class: 'wf-limits' }, ...LIMIT_KEYS.map((lk: LimitKey) => h('label', { class: 'wf-limit' }, h('span', {}, t(`wf_lim_${lk}` as Key)),
+        h('div', { class: 'wf-limits' }, ...limitKeys(name, a.limits).map((lk: LimitKey) => h('label', { class: 'wf-limit' }, h('span', {}, t(`wf_lim_${lk}` as Key)),
           h('input', { type: 'number', min: LIMIT_BOUNDS[lk].min, max: LIMIT_BOUNDS[lk].max, step: LIMIT_BOUNDS[lk].int ? 1 : 0.5, class: i >= 0 ? badT(`${p}.limits.${lk}`) : '',
             value: a.limits[lk] === undefined || Number.isNaN(a.limits[lk]) ? '' : String(a.limits[lk]), placeholder: t('wf_default'), 'data-k': `wf-lim-${name}-${lk}`,
             onchange: (e: Event) => setTeam(setLimit(team, name, lk, val(e), order)) })))),
+        W.acp.includes(name) ? h('div', { class: 'sp-hint', 'data-k': `wf-lim-acp-${name}` }, t('wf_lim_acp')) : null,
         h('details', { class: 'wf-book', open: W.open.has(k) || !!a.sheet, ontoggle: (e: Event) => { if ((e.target as HTMLDetailsElement).open) W.open.add(k); else W.open.delete(k); } },
           h('summary', {}, t('wf_sheet')), sheet));
     };
@@ -263,8 +299,8 @@ export function workflowEditor(k: UiKit, admin: (space: string) => boolean, open
       h('div', { class: 'sp-actions' }, h('button', { class: 'btn', type: 'button', 'data-k': 'wf-add-ta', onclick: () => setTeam(addAuthor(team)) }, t('wf_add_trusted'))),
       h('div', { class: 'sp-field' }, h('label', { class: 'label' }, t('wf_bots')), bots, h('div', { class: 'sp-hint' }, t('wf_bots_hint'))),
       h('div', { class: 'sp-field' }, h('label', { class: 'label' }, t('wf_culture')), culture, h('div', { class: 'sp-hint' }, t('wf_culture_hint'))));
-    // Where the config lives: briefling, or a git repo (one of the attached repos) the hub reads and commits to
-    const repos = W.target?.repos ?? [];
+    // Where the config lives: briefling, or a git repo (an attached GitHub repo or a GitLab project of the space) the hub reads and commits to
+    const repos = W.sources;
     const setSrc = (x: FlowSource | null, read: boolean) => { W.source = x; W.notice = ''; W.err = ''; if (read) wfHead(W); render(); };
     const gitState = !W.source ? null : W.gitErr ? h('div', { class: 'err sp-err', 'data-k': 'wf-git-state' }, t('wf_git_err', { error: W.gitErr }))
       : h('div', { class: 'sp-hint', 'data-k': 'wf-git-state' }, W.head ? t('wf_git_head', { sha: W.head.slice(0, 7) }) : t('wf_git_reading'));
@@ -285,11 +321,11 @@ export function workflowEditor(k: UiKit, admin: (space: string) => boolean, open
     // What each flow agent's plugin made of the versions pushed to it
     const latestV = W.history[0]?.version ?? 0;
     const staffed = team.agents.filter(a => a.roles.length).map(a => a.name);
-    const statusEl = W.loaded && (staffed.length || W.status.length) ? h('section', { class: 'ov-block', 'data-k': 'wf-status' }, h('div', { class: 'group label' }, t('wf_status')),
-      ...[...new Set([...staffed, ...W.status.map(x => x.agent)])].map(ag => {
-        const st = W.status.find(x => x.agent === ag);
-        const text = wfStatusText(ag, st, latestV);
-        return h('div', { class: `wf-st ${st && !st.ok ? 'err' : ''}`, 'data-k': `wf-st-${ag}`, title: st ? new Date(st.at).toLocaleString(lang()) : '' }, text);
+    const statusEl = (W.loaded && (staffed.length || W.status.length)) || W.why.length ? h('section', { class: 'ov-block', 'data-k': 'wf-status' }, h('div', { class: 'group label' }, t('wf_status')),
+      ...[...new Set([...(W.loaded ? staffed : []), ...W.status.map(x => x.agent), ...W.why.map(x => x.agent)])].map(ag => {
+        const st = W.status.find(x => x.agent === ag), why = W.why.find(x => x.agent === ag && (!st || x.cause === 'permission'));
+        const text = wfStatusText(ag, st, latestV, why);
+        return h('div', { class: `wf-st ${(st && !st.ok) || why ? 'err' : ''}`, 'data-k': `wf-st-${ag}`, title: st ? new Date(st.at).toLocaleString(lang()) : '' }, text);
       }),
       h('div', { class: 'sp-actions' }, h('button', { class: 'btn', type: 'button', 'data-k': 'wf-st-refresh', onclick: () => wfAsk(space) }, t('wf_st_refresh')))) : null;
     // Generated YAML (read only)
@@ -299,15 +335,31 @@ export function workflowEditor(k: UiKit, admin: (space: string) => boolean, open
       h('div', { class: 'sp-hint' }, t('wf_yaml_hint', { file: `flows/${d.name}.yml`, n: d.playbooks.length })),
       h('pre', { class: 'wf-yaml', 'data-k': 'wf-yaml' }, yaml),
       W.target ? h('div', { class: 'group label' }, t('wf_config_yaml')) : null,
-      W.target ? h('div', { class: 'sp-hint' }, W.target.board ? t('wf_config_hint', { space: W.target.space, board: `${W.target.board.owner} #${W.target.board.number}` }) : t('wf_config_no_board')) : null,
+      W.target ? h('div', { class: 'sp-hint' }, W.target.board ? t('wf_config_hint', { space: W.target.space, board: 'type' in W.target.board ? 'GitLab' : `${W.target.board.owner} #${W.target.board.number}` }) : t('wf_config_no_board')) : null,
       W.target ? h('pre', { class: 'wf-yaml', 'data-k': 'wf-config-yaml' }, configYaml(d, team, W.target)) : null);
     // Save: issues first, then the changes against the loaded version
     const srcMoved = !sameSource(W.source, W.loaded?.source ?? null);
     const dirty = !sameFlow(d, W.loaded?.def ?? null) || JSON.stringify(team) !== JSON.stringify(W.loaded?.team ?? EMPTY_TEAM) || srcMoved;
-    const srcBad = !!W.source && !sourceOk(W.source, W.target?.repos ?? []);
+    const srcBad = !!W.source && !sourceOk(W.source, W.sources);
     const noHead = !!W.source && !W.head;
     const next = (W.history[0]?.version ?? 0) + 1;
     const save = () => { const cid = newCid(); if (send({ type: 'flowcfg.save', client_id: cid, space, base: W.history[0]?.version ?? 0, def: d, team, source: W.source, ...(W.source && W.head ? { head: W.head } : {}) })) { W.cid = cid; W.err = ''; W.notice = ''; render(); } };
+    // What the save will write on the board(s), per project (protocol/boardsync.ts)
+    const q = (s: string) => t('wf_q', { s });
+    const wfPreviewEl = () => {
+      const rows = syncPreview(W.sync);
+      if (!rows.length) return null;
+      return h('div', { class: 'sp-hint wf-sync', 'data-k': 'wf-sync' }, ...rows.map(r => h('div', { 'data-k': `wf-sync-${r.path}` }, t('wf_sync_on', { where: r.path }), ' ',
+        [r.create.length ? t('wf_sync_create', { list: r.create.map(q).join(', ') }) : '', r.rename.length ? t('wf_sync_rename', { list: r.rename.map(x => `${q(x.from)} → ${q(x.to)}`).join(', ') }) : '',
+          r.reorder ? t('wf_sync_order') : ''].filter(Boolean).join(' ; ') + '.')));
+    };
+    // The last board write failed on a project: its cause, until a later save writes it.
+    const wfWriteErrEl = () => {
+      const failed = (W.write?.version === (W.history[0]?.version ?? 0) ? W.write.projects : []).filter(p => p.error);
+      if (!failed.length) return null;
+      return h('div', { class: 'err sp-err', role: 'status', 'data-k': 'wf-write-err' }, ...failed.map(p => h('div', {},
+        t('wf_write_err', { where: p.path, n: W.write!.version, cause: WERR.has(p.error!) ? t(`wf_werr_${p.error}` as Key) : t('wf_werr_code', { code: p.error! }) }))));
+    };
     const allIssues = issues.length + teamIssues.length + bundle.length + (srcBad ? 1 : 0);
     const teamWhere = (path: string) => { const [, area, i] = path.split('.'), n = Number(i);
       if (area === 'agents' && team.agents[n]) return t('wf_at_agent', { name: cap(team.agents[n].name) });
@@ -322,6 +374,8 @@ export function workflowEditor(k: UiKit, admin: (space: string) => boolean, open
       srcMoved ? h('div', { class: 'sp-hint', 'data-k': 'wf-src-moved' }, W.source ? t('wf_src_to_git', { where: `${W.source.repo} · ${W.source.branch}${W.source.dir ? ` · ${W.source.dir}/` : ''}` }) : t('wf_src_to_briefling')) : null,
       dirty ? h('div', { class: 'group label' }, W.loaded ? t('wf_changes', { n: W.loaded.version }) : t('wf_changes_new')) : null,
       dirty && W.loaded ? wfDiffEl(W.loaded, { def: d, team }, 'wf-changes') : null,
+      dirty && !W.source?.readonly ? wfPreviewEl() : null,
+      wfWriteErrEl(),
       W.err ? h('div', { class: 'err sp-err', role: 'alert' }, W.err) : null,
       W.notice ? h('div', { class: 'sp-notice', role: 'status' }, W.notice) : null,
       h('div', { class: 'sp-actions' },
@@ -350,6 +404,9 @@ export function workflowEditor(k: UiKit, admin: (space: string) => boolean, open
     if (f.type === 'flowcfg') { onFlowcfg(f); }
     else if (f.type === 'flowcfg.saved') { onFlowcfgSaved(f); }
     else if (f.type === 'flowcfg.git') { onFlowcfgGit(f); }
+    else if (f.type === 'flowcfg.boardSync') { if (WF && WF.space === f.space && f.client_id === WF.syncCid) WF.sync = f.sync; }
+    // The board written at a save: the cause of a failure shows, and the diff is read again (the hub re-read the board).
+    else if (f.type === 'flowcfg.boardWritten') { if (WF && WF.space === f.space) { WF.write = f.write; WF.syncKey = ''; } }
     else if (f.type === 'error' && f.ref && WF && f.ref === WF.cid) { WF.cid = ''; WF.err = f.code === 'changed_meanwhile' ? t('err_changed_meanwhile', { detail: f.detail ?? '' }) : errText(f.code); }
     else if (f.type === 'error' && f.ref && WF && f.ref === WF.headCid) { WF.gitErr = errText(f.code); }
     else return false;
