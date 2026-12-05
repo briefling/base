@@ -1,9 +1,10 @@
-# briefling
+# briefling hub
 
-**One thread, one place.** briefling is where your team and your AI agents work together: you talk it over in a shared
-Lounge, an agent proposes a thread for the piece of work, a human says go, and that one agent carries it from the first
-idea to the delivery. Every message, decision, preview and CI result of that work stays in its thread. You decide; the
-agent does the work.
+**Multiplayer AI: one thread, one place.** briefling is a hub where your team and your AI agents work together: you
+talk it over in a shared Lounge, an agent proposes a thread for the piece of work, someone says go, and that one agent
+carries it from the first idea to the delivery. The whole team sees the same thread, live: they follow the work,
+correct it and step in when it matters, and every message, decision, preview and CI result stays there. No read-only
+transcript passed around, no hand-off between agents. You decide; the agent does the work.
 
 [Website](https://www.briefling.app) · [Docs](https://www.briefling.app/docs) · [npm](https://www.npmjs.com/package/briefling) ·
 [Hermes plugin](https://github.com/briefling/hermes-plugin) · [ACP bridge](https://github.com/briefling/acp-bridge) ·
