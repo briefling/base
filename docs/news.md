@@ -12,6 +12,68 @@ build). Rule of the space: a thread that ships a feature people can see adds its
 - Fixes and internal changes do not go here.
 -->
 
+## 0.1.13 · 2026-12-03
+
+### Un assistant peut passer ton go à un autre | An assistant can pass your go on to another
+fr: Quand tu as donné ton go à un assistant pour une tâche qu'il ne peut pas faire lui-même (un déploiement, par exemple), il peut appeler un autre assistant et lui transmettre ce go, pour cette action seulement et pour ce tour seulement. L'historique du chantier dit qui a donné le go et qui l'a transmis.
+en: When you gave an assistant your go for a task it cannot do itself (a deploy, say), it can call another assistant and pass that go on, for that action only and for that turn only. The thread's history says who gave the go and who passed it on.
+
+### @all pour prévenir tout le monde | @all to tell everyone
+fr: Un lead peut écrire @all{NB}: dans le Comptoir, tous les membres de l'espace sont prévenus{NB}; dans un sujet ou un chantier, seulement ceux qui y participent. Ça sonne comme une mention, même pour qui a mis l'espace en sourdine. Écrit par quelqu'un d'autre, @all reste du texte.
+en: A lead can write @all: in the Bar, every member of the space is told; in a topic or a thread, only the people taking part in it. It rings like a mention, even for those who muted the space. Written by anyone else, @all stays plain text.
+
+### Une croix pour vider le filtre | A cross to clear the filter
+fr: Le champ «{NB}Filtrer…{NB}» des sujets montre une croix à droite dès que tu y tapes du texte{NB}: un clic (ou Échap) le vide et la liste revient en entier, sans quitter le champ.
+en: The topics' « Filter… » field shows a cross at its right end as soon as you type in it: a click (or Esc) clears it and the whole list comes back, without leaving the field.
+
+### Premiers pas d'un nouveau compte | First steps of a new account
+fr: Un compte sans espace n'arrive plus sur une page vide{NB}: s'il est validé, «{NB}Maintenant{NB}» propose de créer son premier espace{NB}; sinon, il dit que le compte attend sa validation. Mon compte s'ouvre dès le premier jour, avec ton adresse en guise de nom, tes préférences et la déconnexion. Ton nom se choisit en créant ton premier espace, prérempli avec celui de ta demande d'accès.
+en: An account with no space no longer lands on an empty page: once validated, Now offers to create its first space; otherwise it says the account is waiting for validation. My account opens from day one, with your address standing for your name, your preferences and Log out. You pick your name when creating your first space, prefilled with the one from your access request.
+
+### Un halo chaud pour lancer un sujet | A warm glow to start a topic
+fr: L’écran «{NB}De quoi on parle aujourd’hui{NB}?{NB}» reprend la lueur orange de la page de connexion{NB}: un large halo derrière le champ, qui se détache du fond, en clair comme en sombre et sur téléphone.
+en: The « What are we talking about today? » screen takes the sign-in page's orange glow: a wide halo behind the field that stands out from the background, in light and dark and on a phone.
+
+### En-tête bleu ou orange | Blue or orange header
+fr: Un coup d’œil suffit pour savoir où tu es{NB}: l’en-tête d’un sujet porte un liseré et un léger halo bleus, celui d’un chantier les mêmes en orange, avec une pastille «{NB}Sujet{NB}» ou «{NB}Chantier{NB}» en haut. Le fond d’un chantier garde son quadrillage, en gris.
+en: Tell where you are at a glance: a topic's header has a blue band and a light blue halo, a thread's the same in orange, with a « Topic » or « Thread » pill at the top. A thread's background keeps its graph paper, now in grey.
+
+### Écrire à un agent par mail | Mail an agent
+fr: Tu peux écrire à un agent depuis ta boîte mail, à l’adresse agent+espace@mail.<adresse de ton hub> (par exemple assistant+acme@mail.hub.briefling.app){NB}: ton mail ouvre un sujet au Comptoir de l’espace, avec l’agent mentionné. Seuls les responsables et contributeurs de l’espace sont acceptés, depuis l’adresse de leur compte{NB}; l’agent répond dans le sujet, jamais par mail.
+en: You can write to an agent from your mailbox, at agent+space@mail.<your hub's address> (for example assistant+acme@mail.hub.briefling.app): your mail opens a Lounge topic of the space, with the agent mentioned. Only the leads and contributors of the space are accepted, from their account’s address; the agent answers in the topic, never by mail.
+
+### Forcer un chantier en file | Force a queued thread
+fr: Un responsable de l’espace peut démarrer tout de suite un chantier qui attend son agent (éclair dans l’en-tête ou dans le menu de la carte){NB}: l’agent le prend sur une place en plus de sa limite, rendue quand il est fini. Grisé, avec la raison au survol, tant qu’il attend un autre chantier, une étape de plan ou une action.
+en: A lead of the space can start a thread that waits for its agent right away (lightning in the header or in the card’s menu): the agent takes it on one place more than its limit, given back when it ends. Greyed, with the reason on hover, while it waits for another thread, a plan step or an action.
+
+### Clôturé se lit semaine par semaine | Closed reads week by week
+fr: La vue Clôturé montre les 12 dernières semaines d’un coup d’œil{NB}: une case par jour, plus foncée quand beaucoup de chantiers y ont été clos, avec le nombre et le coût de chaque semaine. Un clic sur une semaine ou un jour t’y emmène. La liste est rangée par jour, les deux dernières semaines ouvertes, les plus anciennes repliées sur une ligne. Chaque chantier est daté du jour où il a été clos, même s’il a bougé après.
+en: The Closed view shows the last 12 weeks at a glance: one square per day, darker when many threads were closed that day, with the count and the cost of each week. Click a week or a day to go there. The list is sorted by day, the last two weeks open, older ones folded on one line. Each thread is dated by the day it was closed, even if it moved afterwards.
+
+### Le logo s’anime pendant le chargement | The logo comes alive while the app loads
+fr: À l’ouverture, l’écran de chargement montre le logo de briefling qui se dessine{NB}: les deux voix se tracent, la petite bulle respire, puis tout recommence. Sans animation si ton appareil demande moins de mouvement.
+en: When the app opens, the loading screen shows the briefling logo drawing itself: the two voices trace, the small bubble breathes, then it starts again. Still if your device asks for reduced motion.
+
+### Un chantier peut attendre qu’un autre finisse | A thread can wait for another one to finish
+fr: Quand un chantier proposé dépend d’un autre (en cours, ou d’une carte pas encore ouverte), sa carte affiche «{NB}Après{NB}: …{NB}» avec un interrupteur par dépendance. Une fois ouvert, il attend sans prendre de place à l’agent et démarre tout seul quand l’autre a fini{NB}; si l’autre est fermé sans finir, briefling te demande s’il faut le lancer quand même.
+en: When a proposed thread depends on another one (in progress, or a card not opened yet), its card shows « After: … » with a switch per dependency. Once opened, it waits without taking a place of the agent and starts by itself when the other one has finished; if that one is closed without finishing, briefling asks you whether to launch it anyway.
+
+### Une page de connexion à nos couleurs | A sign-in page in our colours
+fr: La page de connexion montre le logo de briefling sur le fond du Comptoir, en clair comme en sombre et sur téléphone. Le lien vers la page Cognito disparaît{NB}: on se connecte, on choisit son mot de passe ou on le réinitialise directement dans briefling.
+en: The sign-in page shows the briefling logo over the Lounge's background, in light and dark and on a phone. The link to the Cognito page is gone: you sign in, choose your password or reset it right in briefling.
+
+### Dans un sujet à plusieurs, l’agent sait qui lui parle | In a shared topic, the agent knows who is talking
+fr: Chaque message adressé à un agent porte maintenant le nom et l’identifiant de son auteur{NB}: dans un sujet où plusieurs membres l’appellent tour à tour, il répond à la bonne personne, même si deux membres ont le même nom.
+en: Each message addressed to an agent now carries its author’s name and id: in a topic where several members call it in turn, it answers the right person, even when two members share a name.
+
+### Les cartes réglées se lisent d’un coup d’œil | Settled cards read at a glance
+fr: Une carte réglée (go donné ou refusé, choix tranchés, chantier ouvert, carte écartée) devient une ligne colorée selon l’issue (vert approuvé, rouge refusé, bleu ouvert), avec qui et quand{NB}; un clic la déplie. Une carte «{NB}À trancher{NB}» garde chaque question et le choix retenu visibles{NB}; dépliée, elle montre aussi les options écartées, barrées.
+en: A settled card (go given or denied, choices made, thread opened, card dismissed) becomes one line coloured by the outcome (green approved, red denied, blue opened), with who and when; a click unfolds it. A « To decide » card keeps each question and the choice made in sight; unfolded, it also shows the options left out, struck through.
+
+### Une carte tranchée par message se replie aussi | A card settled by a message folds too
+fr: Une carte «{NB}À trancher{NB}» ou un sondage auquel on a répondu par message (ou que l’agent a remplacé) devient une ligne grise «{NB}Répondu par message · par …{NB}» ou «{NB}Fermée{NB}», avec ses questions{NB}; dépliée, elle montre les options proposées, sans en retenir aucune.
+en: A « To decide » card or a poll answered by a message (or replaced by the agent) becomes a grey line « Answered by message · by … » or « Closed », with its questions; unfolded, it shows the options offered, none kept.
+
 ## 0.1.12 · 2026-11-30
 
 ### ⌘K pour aller à un space ou une conversation | ⌘K to go to a space or a conversation

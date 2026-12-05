@@ -3,6 +3,7 @@
 
 import type { SpaceGroup, SpaceGroups } from './spacegroups.ts';
 import type { NotifItem } from './notiflog.ts';
+import type { ClosedItem } from './closed.ts';
 import type { BrowserFrame } from './browser.ts';
 import type { AgentMemoryEntry, MemoryAction, MemoryBatch, MemoryCompact, MemoryEntry, MemoryFileError, MemoryKind, MemoryMode, MemoryReviewVerdict, MemoryRun, MemoryVocab, MemoryWake, PushedMemoryEntry, PinnedRule, IndexedRule } from './memory.ts';
 import type { FlowDef, FlowState } from './flowcfg.ts';
@@ -300,12 +301,12 @@ export type ThreadEvent =
   | { at: number; kind: 'turn'; agent: string; phase: 'start' | 'end'; stopped?: boolean; /** end written by the hub: the agent was gone (hub/src/background.ts pollLostTurns) */ lost?: true }
   | { at: number; kind: 'outcome'; agent: string; outcome: 'done' | 'waiting'; action?: string }
   // acquired: `agent` took it for the human `by` (`go`: the action needed that human's go); older events have neither
-  | { at: number; kind: 'resource'; resource: string; op: 'acquired' | 'queued' | 'released'; agent?: string; by?: string; go?: true }
+  | { at: number; kind: 'resource'; resource: string; op: 'acquired' | 'queued' | 'released'; agent?: string; by?: string; go?: true; via?: string }
   | { at: number; kind: 'push'; agent: string; repo: string; sha: string; branch?: string }
   | { at: number; kind: 'ci'; repo: string; sha: string; verdict: CiVerdict }
   | { at: number; kind: 'merge'; by: string; repo: string; number: number; sha: string }
   | { at: number; kind: 'refused'; agent: string; frame: string; code: string }
-  | { at: number; kind: 'relay'; agent: string; by: string };
+  | { at: number; kind: 'relay'; agent: string; by: string; go?: { by: string; actions: string[] } };
 /** A file attached to one of the thread's messages (`msg`, author `by`, message date `at`). */
 export interface DetailsFile extends FileRef { msg: string; by: string; at: number }
 /** opened: date of the first message and, for a thread opened from a card, its originating conversation. more: older
@@ -485,6 +486,21 @@ export const PLAN_STEPS_MAX = 10, PLAN_TITLE_MAX = 120, PLAN_STEP_TITLE_MAX = 12
 export interface PlanLink { parent: string; card: string; step: number; of: number }
 
 /**
+ * Dependencies of a thread (`propose_thread` `after`): at most AFTER_MAX threads, or cards not yet
+ * opened, of the same space, that must finish `done` before it starts. On the card (`AfterRef`): `id` = the thread, or
+ * for a card the conversation holding it with `card` = its message id; `doubt` = the agent is not sure (the card's
+ * switch shows it). On the opened thread (`AfterDep`, present only while it waits): the same, with the live state
+ * (`wait`, `done`, `dropped` = closed, archived or Later without `done`, a card dismissed or replaced); a card opened
+ * since is followed through its thread (`id` becomes it, `card` goes).
+ */
+export const AFTER_MAX = 3;
+export type AfterState = 'wait' | 'done' | 'dropped';
+export interface AfterRef { id: string; title: string; card?: string; doubt?: true }
+export interface AfterDep { id: string; title: string; card?: string; state: AfterState }
+/** Key of a dependency in the open frame's `after` (the kept ones): the card's message id, else the thread's. */
+export const afterKey = (d: Pick<AfterRef, 'id' | 'card'>) => d.card ?? d.id;
+
+/**
  * Issue behind a thread of a board-driven space, kept by the poller. column = Project status, state = OPEN / CLOSED,
  * vetting = waiting for a member's go on GitHub (outsider content, or `needs:vetting`). sig: fingerprint of the last
  * processed version (cards re-read only when it moves); body: id of the issue body card. labelColors: colour of each
@@ -522,7 +538,7 @@ export interface Message {
   // `context` (MAX_CONTEXT): the agent's summary of the conversation, folded under the brief, sent at the kickoff instead
   // of the topic's messages (cards without it: the whole topic, as before). Never on a card for another space.
   propose?: { title: string; status: 'open' | 'done' | 'dismissed' | 'superseded'; thread?: string; by?: string; why?: string; brief?: string; context?: string; dismissed?: Dismissal;
-    superseded?: Supersession; space?: string; topic?: true };
+    superseded?: Supersession; space?: string; topic?: true; after?: AfterRef[] };
   // "Space description draft" card posted in a Lounge topic by the agent in charge (`propose_space_about` tool):
   // `text` = proposed `about`, `base` = the space's `about` when it was proposed (the client shows the diff), `by` = agent.
   // A draft only: the admin applies it to the Settings form, reviews and saves; it is never written to the space.
@@ -620,6 +636,14 @@ export interface Thread {
   titleAsked?: number;
   spawned?: string[]; // topic: threads opened from it; thread: threads opened from that thread (the topic's family goes FAMILY_DEPTH deep)
   plan?: PlanLink; // thread opened for a step of a plan (briefling driver)
+  // Opened from a card with dependencies (AfterRef), some not finished: it waits, never started and holding no place of
+  // its agent, until each is `done` (then it starts like a card just opened) or a lead launches it anyway (`after_go`).
+  // Gone once it started. `blocks` (hub only): the threads waiting on this one; `cardWaiters` (hub only): the threads
+  // waiting on an open card of this conversation; `fromCard` (hub only): the card it was opened from.
+  after?: AfterDep[];
+  blocks?: string[];
+  cardWaiters?: { card: string; thread: string }[];
+  fromCard?: string;
   issue?: { repo: string; number: number; url: string }; // GitHub issue created from this thread
   issuePending?: boolean; // creation in progress (anti-duplicate reservation)
   board?: IssueBoard; // board-driven space: the issue's state on the board (poller)
@@ -682,6 +706,9 @@ export interface Thread {
   // Archived for the whole space (trusted human, `by`): hidden from lists, Now and the Lounge badge,
   // visible in "Archived". Reversible; a message from a trusted human brings it back.
   archived?: { by: string; at: number };
+  // When a human (or the GitHub board) closed it (state done by `facts.manual`), hub time; dropped once it leaves that
+  // state. Missing on threads closed before Dec 2026: protocol/closed.ts `closedTime` falls back.
+  closedAt?: number;
   // LLM spend of the agent in this thread, summed by the hub from `turn.ended.usage`. Missing = nothing counted yet
   // (threads older than the feature included). Visible to every member of the space.
   usage?: Usage;
@@ -909,6 +936,9 @@ export interface ThreadFacts {
   // Action the thread waits for (`action.acquire` queued): state Waiting, the end of that turn is not "Your turn".
   // Cleared when the hub grants it (resume), by a trusted human's message, Done, Closed, Idea. Missing = null.
   parked?: string | null;
+  // Opened with dependencies not all `done` (Thread.after): `wait` = Waiting; `ask` = one was dropped (closed without
+  // `done`) or its opener can no longer launch it: Your turn, a lead launches it anyway or closes it. Missing = null.
+  after?: 'wait' | 'ask' | null;
 }
 
 // ---- client -> hub
@@ -962,7 +992,10 @@ export type ClientFrame =
       // modules: on, validModules (protocol/modules.ts)
       // the brief draft card the admin applied to this form (« Apply to the brief »): if the save changes the brief, the
       // hub marks that card `about.applied` and broadcasts `message.updated` (a card of another space is ignored)
-      aboutCard?: { thread: string; msg: string } }
+      aboutCard?: { thread: string; msg: string };
+      // myName: at creation only, the creator's display name when the hub knows none yet (a new account): validName,
+      // `bad_name` otherwise; ignored when they already have a name (the profile changes it, never a space save)
+      myName?: string }
   | { v: 2; type: 'space.archive'; client_id: string; space: string; version: number; on: boolean }
   // Flow editor (docs/design-flow.md slice 2), admin only: playbooks are prompts. flowcfg.get: the space's history and one
   // version (missing = the latest). Reply `flowcfg`. flowcfg.save: new version `base + 1` (base = the version the editor
@@ -1038,6 +1071,9 @@ export type ClientFrame =
   | { v: 2; type: 'export.start'; client_id: string; space: string; parts: ExportPart[] }
   | { v: 2; type: 'export.link'; client_id: string; space: string; id: string }
   | { v: 2; type: 'pinapp.get'; client_id: string; space: string; id: string; icons?: string[]; drawn?: string[] }
+  // force.start: a lead starts a queued thread now, on one place more than its agent's limit (hub/src/force.ts).
+  // Answer `force.started`; refused forbidden (not a lead), not_queued, after, plan, board, parked (protocol/force.ts).
+  | { v: 2; type: 'force.start'; client_id: string; thread: string }
   // « Premiers pas » (protocol/firststeps.ts, hub/src/firststeps.ts), any member, for themselves: get = their checklist of
   // the space (null: none), restart = a fresh one (the menu's « Relaunch the tutorial »). Answer `firststeps.state`.
   // `lang`: the client's language, for the « Bienvenue » topic the hub opens at the first read (protocol/welcome.ts).
@@ -1167,7 +1203,10 @@ export type ClientFrame =
   | { v: 2; type: 'poll.vote'; client_id: string; thread: string; ask_id: string; picks: (number | string)[] }
   | { v: 2; type: 'action'; thread: string; kind: 'idea' | 'done' | 'reopen' }
   // promote: opens a thread from the `msg` card of a topic, with the whole topic as context; dismiss: "Not now".
-  | { v: 2; type: 'action'; thread: string; kind: 'promote'; msg: string; title: string }
+  // `after`: keys (afterKey) of the card's dependencies the human kept (its switches); missing = all of them.
+  | { v: 2; type: 'action'; thread: string; kind: 'promote'; msg: string; title: string; after?: string[] }
+  // after_go: a trusted human launches a thread waiting on its dependencies (Thread.after) anyway.
+  | { v: 2; type: 'action'; thread: string; kind: 'after_go' }
   | { v: 2; type: 'action'; thread: string; kind: 'dismiss'; msg: string }
   // create_issue: a trusted human approves the `msg` "Create this issue?" card of that conversation (Message.newIssue);
   // the GitHub Lambda creates it. Also the retry of a failed card that created no issue. `dismiss` closes it too.
@@ -1278,6 +1317,9 @@ export type ClientFrame =
   // threads.page: next page of the space's thread list (infinite scroll), `cursor` = the last one received
   // (`synced.cursor` or `threads.page.cursor`), opaque. Same membership check as sync.
   | { v: 2; type: 'threads.page'; space: string; cursor: string }
+  // Closed view: every closure of the space's last CLOSED_WEEKS weeks (+1 for the time zones), the loaded pages being
+  // only the most recent ones. Any member (private conversations: those they may read). Reply `closed.stats`.
+  | { v: 2; type: 'closed.stats'; client_id: string; space: string }
   // history: latest messages of a thread; with `before` (a message id), the page of messages just older than it
   // (search result further back than what is loaded: the client walks back page by page, contiguous).
   | { v: 2; type: 'history'; thread: string; before?: string }
@@ -1451,7 +1493,11 @@ export type InstanceFrame =
   // human who opens the card is trusted there (else `forbidden`). Accepted from and to a board-driven space (a topic).
     // `context` (optional, MAX_CONTEXT): the agent's summary of the conversation, shown folded under the brief and sent at
   // the kickoff with a link back and the newest MAX_FILES attachments, instead of the topic's messages.
-  | { v: 2; type: 'thread.propose'; client_id: string; thread: string; title: string; why?: string; brief?: string; context?: string; space?: string; topic?: boolean }
+  // `after` (at most AFTER_MAX, a thread of this space only): threads (`id`) or open cards (`card: true`, `id` = the
+  // conversation holding it) of the same space the new thread must wait for; `doubt` = the agent is not sure. Errors:
+  // bad_after (unknown, another space, a topic, no open thread card there, private beyond this conversation).
+  | { v: 2; type: 'thread.propose'; client_id: string; thread: string; title: string; why?: string; brief?: string; context?: string; space?: string; topic?: boolean;
+      after?: { id: string; card?: boolean; doubt?: boolean }[] }
   // topic.open: an agent opens a Lounge topic on its own, outside any turn (a cron job's report, `deliver=briefling:<space>`).
   // First message = `text`, signed by the agent; the topic shows as a card in the Lounge feed and its members are
   // notified like for a human's message. Never a message in General. Gates: the instance and the agent serve the space
@@ -1763,7 +1809,10 @@ export type HubFrame =
   // people.invite: account created by an invitation and never signed in (pending), past the 7 days of its temporary password (expired).
   // invites: agent invitations of every space (kept 30 days after expiry).
   // plugins: per agent, the plugin version its instance last reported at connect (`at` = ms), absent if never reported.
-  | { v: 2; type: 'admin.spaces'; spaces: SpaceSettings[]; people: DirectoryPerson[]; agents: string[]; owned?: string[]; invites?: AgentInvite[]; plugins?: Record<string, AgentPlugin>; emailInvites?: EmailInvite[] }
+  | { v: 2; type: 'admin.spaces'; spaces: SpaceSettings[]; people: DirectoryPerson[]; agents: string[]; owned?: string[]; invites?: AgentInvite[]; plugins?: Record<string, AgentPlugin>; emailInvites?: EmailInvite[];
+      // myName: the name given in this account's pilot request, sent only while the hub knows no name for it (prefills
+      // « Your name » of the new-space form)
+      myName?: string }
   // result: link = new invitation, `code` shown once (never stored in clear); added = agent already served by an
   // instance, now in the space; already = was in the space. invites: the space's invitations, fresh.
   | { v: 2; type: 'agent.invited'; client_id: string; space: SpaceSettings; agent: string; result: 'link' | 'added' | 'already'; code?: string; invites: AgentInvite[] }
@@ -1891,6 +1940,7 @@ export type HubFrame =
   | { v: 2; type: 'export.link'; client_id: string; space: string; id: string; url: string; name: string }
   | { v: 2; type: 'export.done'; space: string; export: ExportInfo }
   | { v: 2; type: 'pinapp.state'; client_id: string; space: string; id: string; token?: string; fresh: boolean }
+  | { v: 2; type: 'force.started'; client_id: string; thread: string }
   | { v: 2; type: 'firststeps.state'; client_id: string; space: string; steps: FirstSteps | null }
   | { v: 2; type: 'spacegroups'; client_id: string; groups: SpaceGroup[]; order?: string[]; at: number }
   | { v: 2; type: 'notif.list'; client_id: string; items: NotifItem[]; seenAt: number }
@@ -2040,7 +2090,7 @@ export type HubFrame =
         // spaces: the OTHER spaces this agent serves where the human of the turn is a member (id + name), the targets
         // of a cross-space `thread.propose`. Missing when none, for a guest, or when no trusted human started the turn.
         spaces?: { id: string; name: string }[] } }
-  | { v: 2; type: 'error'; code: string; ref?: string; detail?: string }
+  | { v: 2; type: 'error'; code: string; ref?: string; detail?: string; space?: string } // space: that space's `sync` failed
   // To the instances of the flow's agents present in the space (docs/design-flow.md § 4.2): the space's whole flow
   // config bundle (protocol/flowteam.ts bundleFiles: closed list of paths, 64 KB), at their connection and on every
   // saved version. sha = sha256 of the files (BUNDLE_SHA_RE). The plugin answers `flow.config.status`. Version 0: no
@@ -2106,6 +2156,8 @@ export type HubFrame =
   // Reply to threads.page: the next THREADS_PAGE threads by activity (may repeat a thread already received: keep the
   // highest `version`); cursor null = end of the list.
   | { v: 2; type: 'threads.page'; space: string; threads: PublicThread[]; seen: SeenMark[]; cursor: string | null }
+  // `items`: closures since `since` (protocol/closed.ts ClosedItem), most recent first, CLOSED_STATS_MAX at most.
+  | { v: 2; type: 'closed.stats'; client_id: string; space: string; since: number; items: ClosedItem[] }
   // Reply to metrics.get.
   | { v: 2; type: 'metrics'; space: string; metrics: SpaceMetrics }
   // Reply to lineage.get.
@@ -2145,9 +2197,10 @@ export interface ThreadSummary {
 }
 export type TurnSummary = Omit<ThreadSummary, 'thread' | 'at'>;
 
-/** Introspection (`space.threads`): one conversation of the list, with its summary when the agent wrote one. */
+/** Introspection (`space.threads`): one conversation of the list, with its summary when the agent wrote one. `card`: its
+ *  open « Make it a thread? » card (`propose_thread` `after` with `card: true`); `after`: what it waits for to start. */
 export type IntrospectThread = Pick<PublicThread, 'id' | 'kind' | 'title' | 'author' | 'owner' | 'from' | 'state' | 'archived' | 'outcome' | 'usage' | 'updatedAt'>
-  & { summary?: TurnSummary };
+  & { summary?: TurnSummary; card?: { title: string }; after?: Pick<AfterDep, 'id' | 'title' | 'state'>[] };
 /** A message as an agent reads it back: no attachment content (names only), no secret, no preview session. */
 export type IntrospectMessage = Pick<Message, 'id' | 'at' | 'author' | 'type' | 'text'> & Partial<Pick<Message, 'ask' | 'propose' | 'ci' | 'stop' | 'deleted' | 'edited' | 'notice' | 'doc'>>
   & { files?: string[] };
@@ -2219,7 +2272,8 @@ export interface Reaction { thread: string; msg: string; emoji: string; user: st
  */
 /** Context of a talk turn while queued (deliver.context.queued). */
 export type QueuedTalk = { position: number; holder?: string };
-export interface AgentLock { space: string; agent: string; holders: string[]; queue: string[]; since: number; version: number }
+export interface AgentLock { space: string; agent: string; holders: string[]; queue: string[]; since: number; version: number;
+  forced?: string[] } // holders started by a lead's « Force » (protocol/force.ts): a place beyond the limit, never handed on; missing = none
 /**
  * An action of the space (`Parallel.resources`, formerly « shared resource »): held by up to `actionOpts().max` threads
  * at once (`holders`, the agent of each in `agents`, same index),
@@ -2230,9 +2284,10 @@ export interface AgentLock { space: string; agent: string; holders: string[]; qu
 export interface ActionLock { space: string; action: string; holders: string[]; agents: string[]; queue: string[]; since: number; version: number; log?: ActionTake[] }
 /**
  * One take of an action: requesting `thread`, executing `agent` (a guest's take names the thread it was called in), the
- * human `by` the turn acted for (`go`: the action needed that human's go), from `at` to `end` (missing = still held).
+ * the human `by` the turn acted for (`go`: the action needed that human's go; `via`: the agent whose mention passed that
+ * go on, protocol/relay.ts), from `at` to `end` (missing = still held).
  */
-export interface ActionTake { thread: string; agent: string; by?: string; go?: true; at: number; end?: number }
+export interface ActionTake { thread: string; agent: string; by?: string; go?: true; via?: string; at: number; end?: number }
 export const ACTION_LOG_MAX = 20;
 
 // gone: former agent of the space. role: function shown to humans (« Blair · Gérant »), never sent to agents, no right attached.

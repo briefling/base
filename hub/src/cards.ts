@@ -4,7 +4,7 @@
 // the topic titles. Plans have their own file (plans.ts). The gates (running turn, trusted human, one open card per
 // conversation) live with each card; the router only dispatches to them.
 import { visibleAgents } from '../../protocol/memory.ts';
-import { MAX_TEXT, topicText, subtopicId, subtopicFirstId, cleanHeading, TOPIC_HEADING_MAX, AGENT_TOPICS_PER_DAY, MAX_BRIEF, MAX_CONTEXT, type AskItem, ASK_ITEMS_MAX, ASK_OPTIONS_MIN, ASK_OPTIONS_MAX, ASK_LABEL_MAX, ASK_ITEM_Q_MAX, ASK_OPTION_MAX, MAX_ABOUT, SPACE_ID_RE, AGENT_RE, NEW_ISSUE_TITLE_MAX, NEW_ISSUE_BODY_MAX, type HubFrame, type Message, type Principal } from '../../protocol/frames.ts';
+import { AFTER_MAX, MAX_TEXT, topicText, subtopicId, subtopicFirstId, cleanHeading, TOPIC_HEADING_MAX, AGENT_TOPICS_PER_DAY, MAX_BRIEF, MAX_CONTEXT, type AskItem, ASK_ITEMS_MAX, ASK_OPTIONS_MIN, ASK_OPTIONS_MAX, ASK_LABEL_MAX, ASK_ITEM_Q_MAX, ASK_OPTION_MAX, MAX_ABOUT, SPACE_ID_RE, AGENT_RE, NEW_ISSUE_TITLE_MAX, NEW_ISSUE_BODY_MAX, type HubFrame, type Message, type Principal } from '../../protocol/frames.ts';
 import { withPerson } from '../../protocol/notify.ts';
 import { agentTags, tagVocabFor, withAgentTags, type TagChoice } from './tags.ts';
 import { memoryAgentOf } from './memory.ts';
@@ -14,6 +14,7 @@ import { boardRepos, runGitlab } from './gitlabwrites.ts';
 import { gitlabDriven } from './gitlabdriver.ts';
 import { markFirstStep } from './firststeps.ts';
 import { signalToThread } from './radar.ts';
+import { afterCardLeft, afterOpen, afterRefs } from './after.ts';
 
 /**
  * The topic opened from the General message `msg` (fixed ids: a second call, a mention and a « Reply as topic » at once,
@@ -188,6 +189,7 @@ export async function supersedeOpenCard(deps: Deps, space: string, msgs: Message
       : { ...m, newIssue: { ...m.newIssue!, status: 'superseded', superseded }, rev });
     need(!!r, 'already_proposed');
     await broadcast(deps, space, { v: 2, type: 'event', event: 'message.updated', data: r!.message });
+    if (m.type === 'propose') await afterCardLeft(deps, m.thread, m.id); // threads waiting on it: dropped
   }
 }
 
@@ -283,6 +285,8 @@ export async function propose(deps: Deps, inst: Instance, src: StoredThread, as:
   if (!away) need(modOn(space!, 'threads'), 'module_off'); // « threads » module off: no new thread (a card for another space opens a topic there)
   if (!away) need(!boardDriven(space!), 'board_driven'); // work starts from an issue of the board, not from a card
   const requester = await turnAuthor(deps, space!, src); need(!!requester, 'no_turn');
+  need(f.after === undefined || !away, 'bad_frame'); // dependencies: a thread of this space only
+  const after = await afterRefs(deps, src, f.after);
   if (away) { need(!!brief, 'bad_frame'); need(servesFor(await deps.store.getSpace(away), inst, as, requester!), 'forbidden'); }
   const msgs = await deps.store.lastMessages(src.id, 100);
   const cardId = deps.newId();
@@ -290,7 +294,7 @@ export async function propose(deps: Deps, inst: Instance, src: StoredThread, as:
   const card: Message = { id: cardId, thread: src.id, author: { kind: 'system', id: 'briefling' }, type: 'propose',
     text: away === space!.id ? 'Make it a topic?' : away ? 'Make it a topic in another space?' : 'Make it a thread?',
     propose: { title: f.title.trim(), status: 'open', by: as, ...(why ? { why } : {}), ...(brief ? { brief } : {}), ...(context && !away ? { context } : {}), ...(away ? { space: away } : {}),
-      ...(away === space!.id ? { topic: true as const } : {}) }, at: deps.now() };
+      ...(away === space!.id ? { topic: true as const } : {}), ...(after ? { after } : {}) }, at: deps.now() };
   await deps.store.upsertMessage(card);
   await broadcast(deps, space!.id, { v: 2, type: 'event', event: 'message.created', data: card });
   await cardPosted(deps, src.id, card.id);
@@ -336,7 +340,8 @@ export async function proposeAbout(deps: Deps, topic: StoredThread, as: string, 
  * thread costs on every turn and drowns the plan).
  */
 export async function proposal(deps: Deps, who: Principal, f: any, reply: (f: HubFrame) => Promise<boolean>) {
-  need(id(f.thread) && id(f.msg) && (f.kind === 'dismiss' || str(f.title, 120)));
+  need(id(f.thread) && id(f.msg) && (f.kind === 'dismiss' || str(f.title, 120))
+    && (f.after === undefined || (Array.isArray(f.after) && f.after.length <= AFTER_MAX && f.after.every((k: unknown) => id(k)))));
   const topic = await deps.store.getThread(f.thread); need(!!topic, 'forbidden'); // the parent: a topic or a thread
   const space = await memberSpace(deps, who, topic!.space);
   const msgs = await deps.store.lastMessages(topic!.id, 100);
@@ -371,6 +376,7 @@ export async function proposal(deps: Deps, who: Principal, f: any, reply: (f: Hu
     need(!!r, 'stale'); // superseded by the agent meanwhile
     await broadcast(deps, space.id, { v: 2, type: 'event', event: 'message.updated', data: r!.message });
     await cardLeft(deps, topic!.id, card!.id);
+    await afterCardLeft(deps, topic!.id, card!.id); // threads waiting on it: dropped
     return;
   }
   if (card!.propose!.space && (card!.propose!.space !== space.id || card!.propose!.topic)) return await openAway(deps, who, space, topic!, card!, f, reply);
@@ -389,7 +395,7 @@ export async function proposal(deps: Deps, who: Principal, f: any, reply: (f: Hu
   // Concerned from the start: the opener, plus the requester when its request becomes the first message (no brief).
   const people = brief ? [who.id] : withPerson([who.id], ask.author.id);
   const thread = await mutateThread(deps, null, { type: 'human.post', trusted: true }, { id: threadId, space: space.id, title: f.title.trim().slice(0, 80), owner, from: topic!.id, opener: who.id },
-    undefined, x => ({ ...x, people, ...exchangeOf(topic!) }));
+    undefined, x => ({ ...x, people, fromCard: card!.id, ...exchangeOf(topic!) }));
   const before = topic!.kind === 'topic' ? msgs.filter(m => m.id < card!.id) : [];
   // First message of the thread: the agent's brief, signed by it (approved by the human who clicked);
   // without a brief (old plugin), the request that triggered the card, in its author's name.
@@ -406,6 +412,9 @@ export async function proposal(deps: Deps, who: Principal, f: any, reply: (f: Hu
   await signalToThread(deps, space.id, topic!, threadId, who.id); // a topic opened on a Radar signal: the signal follows
   await reply({ v: 2, type: 'ack', client_id: f.msg, thread: threadId, msg_id: first.id });
   if (topic!.welcome) await markFirstStep(deps, space.id, 'plan'); // « Premiers pas »: a card of the welcome topic opened
+  await afterCardLeft(deps, topic!.id, card!.id, threadId); // threads waiting on this card now wait on its thread
+  // Dependencies kept by the human, not all done: it waits (hub/src/after.ts), no place taken, started when they finish.
+  if (await afterOpen(deps, thread, card!.propose!.after, f.after)) return;
   if (!(await take(deps, space, thread, first.at, who.id))) return; // the agent is on another thread: started when its turn comes
   await kickoff(deps, space, thread, who.id, [first], { card: card!, before, parent: topic! });
 }

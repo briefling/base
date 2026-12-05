@@ -2,7 +2,7 @@
 // plugs its frames, its scheduled fires and its pushes into the router, the Routine Lambda and the Push Lambda with one
 // line each, instead of growing router.ts: the memory (hub/src/memory.ts, always on), the reminders
 // (hub/src/reminders.ts), the routines (routines.ts, always on), the mail exchanges, the Radar, the Metrics and the Flow view (exchanges.ts, radar.ts,
-// metrics.ts, lineage.ts), the conversation tags (tags.ts), the personal mutes (mute.ts), the hub logs an agent reads back (logsread.ts), the « Private » switch of a topic (private.ts), « Open the thread » on a summary's next step (nextsteps.ts), the pending leads (leads.ts), « X is typing… » (typing.ts), the GitLab connection and its Board (gitlab.ts, gitlabboard.ts), the GitHub Project of a space (ghproject.ts), the poll mode of the « To decide » card (poll.ts), the agents' identity cards (agentcard.ts), « Assign to » on a GitLab issue thread (glassign.ts), the space's skills (skills.ts), the « first steps » checklist (firststeps.ts), the welcome topic's « first real task » card (welcome.ts), the agents' documents (documents.ts), the personal groups of spaces in the sidebar (spacegroups.ts), the pilot requests of the platform admin (pilotadmin.ts), « My agents » (myagents.ts), the history of the notifications (notiflog.ts); the next modules register here the same way.
+// metrics.ts, lineage.ts), the conversation tags (tags.ts), the personal mutes (mute.ts), the hub logs an agent reads back (logsread.ts), the « Private » switch of a topic (private.ts), « Open the thread » on a summary's next step (nextsteps.ts), the pending leads (leads.ts), « X is typing… » (typing.ts), the GitLab connection and its Board (gitlab.ts, gitlabboard.ts), the GitHub Project of a space (ghproject.ts), the poll mode of the « To decide » card (poll.ts), the agents' identity cards (agentcard.ts), « Assign to » on a GitLab issue thread (glassign.ts), the space's skills (skills.ts), the « first steps » checklist (firststeps.ts), the welcome topic's « first real task » card (welcome.ts), the agents' documents (documents.ts), the personal groups of spaces in the sidebar (spacegroups.ts), the pilot requests of the platform admin (pilotadmin.ts), « My agents » (myagents.ts), the history of the notifications (notiflog.ts), « Force » a queued thread (force.ts); the next modules register here the same way.
 import type { HubFrame, Principal } from '../../protocol/frames.ts';
 import type { Module } from '../../protocol/modules.ts';
 import type { Deps, Instance, StoredThread } from './router.ts';
@@ -21,6 +21,7 @@ import { nextsteps } from './nextsteps.ts';
 import { leads } from './leads.ts';
 import { typing } from './typing.ts';
 import { pinapp } from './pinapp.ts';
+import { force } from './force.ts';
 import { gitlab } from './gitlab.ts';
 import { gitlabBoard } from './gitlabboard.ts';
 import { ghproject } from './ghproject.ts';
@@ -59,7 +60,7 @@ export interface HubModule {
 // Built at first use, not at load: whoever imports a module file first (hub/test/lineage.test.ts → lineage.ts) goes
 // through the cycle module → router.ts → this file, and a list built at load reads that module before it is defined.
 let modules: readonly HubModule[] | undefined;
-export const hubModules = (): readonly HubModule[] => modules ??= [memory, reminders, routines, exchanges, radar, metrics, lineage, tags, mute, privacy, browser, nextsteps, leads, typing, pinapp, gitlab, gitlabBoard, ghproject, poll, agentcard, glassign, skills, firststeps, welcomeModule, exporter, documents, spacegroups, pilotAdmin, myAgents, platform, notiflog, logsread];
+export const hubModules = (): readonly HubModule[] => modules ??= [memory, reminders, routines, exchanges, radar, metrics, lineage, tags, mute, privacy, browser, nextsteps, leads, typing, pinapp, force, gitlab, gitlabBoard, ghproject, poll, agentcard, glassign, skills, firststeps, welcomeModule, exporter, documents, spacegroups, pilotAdmin, myAgents, platform, notiflog, logsread];
 
 /** The module whose human frames this type belongs to. */
 export const humanModule = (type: unknown) => typeof type === 'string' ? hubModules().find(m => [m.prefix].flat().some(p => type.startsWith(`${p}.`))) : undefined;

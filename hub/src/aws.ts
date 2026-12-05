@@ -541,7 +541,7 @@ const raw: Store = {
     do {
       const r = await doc.send(new QueryCommand({ TableName: TABLE, KeyConditionExpression: 'pk = :p AND begins_with(sk, :t)', ExclusiveStartKey: start,
         // `access` (private conversation): every reader of this list filters on it (hub/src/access.ts).
-        FilterExpression: 'updatedAt >= :s', ProjectionExpression: 'id, #sp, #k, #f, title, author, #o, #st, archived, outcome, #u, updatedAt, version, #tg, #hd, #ac',
+        FilterExpression: 'updatedAt >= :s', ProjectionExpression: 'id, #sp, #k, #f, title, author, #o, #st, archived, closedAt, outcome, #u, updatedAt, version, #tg, #hd, #ac',
         ExpressionAttributeNames: { '#sp': 'space', '#k': 'kind', '#f': 'from', '#o': 'owner', '#st': 'state', '#u': 'usage', '#tg': 'tags', '#hd': 'heading', '#ac': 'access' },
         ExpressionAttributeValues: { ':p': `SPACE#${space}`, ':t': 'THREAD#', ':s': since } }));
       out.push(...(r.Items ?? []) as PublicThread[]);

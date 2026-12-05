@@ -11,6 +11,8 @@ test('Lounge layout: the feed alone without a selection, feed + side pane with o
   assert.equal(loungeLayout(lounge, 'new'), 'lounge-split', 'the new-topic composer opens in the side pane too');
   assert.equal(loungeLayout({ kind: 'space', id: 's' }, 'a'), '');
   assert.equal(loungeLayout({ kind: 'now' }, null), '');
+  assert.equal(loungeLayout({ kind: 'closed', id: 's' }, null), 'lounge-full', 'Closed alone: timeline and list across the width');
+  assert.equal(loungeLayout({ kind: 'closed', id: 's' }, 'a'), '', 'a conversation open: the usual list column');
 });
 
 test('a thread clicked in the Lounge of its space opens in the side pane: the Lounge stays', () => {

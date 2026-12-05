@@ -1,12 +1,10 @@
 // Later and Closed: the two shelves of a space, reached from the filter heading its list (In progress · Later · Closed).
 // Pure (no DOM) so node can test it. Client side only: the hub states stay `idea` (Later) and `done` (Closed).
 import type { PublicThread } from '../../protocol/frames.ts';
+import { closedTime, finished } from '../../protocol/closed.ts';
 
-type Shelved = Pick<PublicThread, 'space' | 'kind' | 'state' | 'updatedAt' | 'archived' | 'outcome'>;
-
-/** Finished: closed by a human (state done) or a Quiet thread whose agent announced "done" at the end of its turn.
- *  A trusted message clears that outcome (hub `human.post`), so the thread comes back to the list on its own. */
-export const finished = (f: Shelved) => f.state === 'done' || (f.state === 'calm' && f.outcome?.kind === 'done');
+export { finished };
+type Shelved = Pick<PublicThread, 'space' | 'kind' | 'state' | 'updatedAt' | 'archived' | 'outcome' | 'closedAt'>;
 
 /** State badge reads « ✓ done » instead of Quiet: the agent ended its last turn with « done » and the thread is Quiet
  *  as shown (`shown`: a queued/parked Quiet thread shows Waiting, that one keeps its badge). */
@@ -24,8 +22,8 @@ export function laterOf<T extends Shelved>(all: Iterable<T>, space: string): T[]
   return [...all].filter(f => f.space === space && shelfOf(f) === 'later').sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-/** Sort time in Closed: archive date for an archived item, last activity otherwise. */
-export const closedAt = (f: Shelved) => f.archived?.at ?? f.updatedAt;
+/** Sort time in Closed: when it was closed (protocol/closed.ts `closedTime`), never the activity after it. */
+export const closedAt = (f: Shelved) => closedTime(f);
 
 /** Closed: one list, finished and archived mixed (told apart by a badge), most recent first. */
 export function closedOf<T extends Shelved>(all: Iterable<T>, space: string): T[] {

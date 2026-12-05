@@ -44,7 +44,7 @@ export function actionsTabModule(k: UiKit, S: ActionsShared, d: { cap(s: string)
   function takesOf(space: string, log: ActionTake[], i: number) {
     if (!log.length) return null;
     const row = (x: ActionTake) => h('li', { class: 'sp-take' }, h('b', {}, cap(x.agent)), threadLink(space, x.thread),
-      x.by ? h('span', {}, t(x.go ? 'act_take_go' : 'act_take_for', { name: name(x.by) })) : null,
+      x.by ? h('span', {}, x.go && x.via ? t('act_take_go_via', { name: name(x.by), agent: cap(x.via) }) : t(x.go ? 'act_take_go' : 'act_take_for', { name: name(x.by) })) : null,
       h('span', { class: 'sp-take-when' }, x.end === undefined ? t('act_take_running', { at: whenShort(x.at) })
         : t('act_take_span', { at: whenShort(x.at), end: whenShort(x.end), len: duration(x.end - x.at) })));
     return h('details', { class: 'sp-takes', 'data-k': `sp-takes-${i}` }, h('summary', {}, tn('act_takes', log.length)),

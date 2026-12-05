@@ -22,6 +22,8 @@ export function computeState(f: ThreadFacts, labels?: readonly string[]): Thread
   if (f.turnActive) return 'run'; // a human answered in the thread and the agent works on it: label still set meanwhile
   if (f.pendingCard) return 'you'; // an open card waits for a click (after Running: the agent is not blocked on it)
   if (humanLabel(labels)) return 'you';
+  if (f.after === 'ask') return 'you'; // a dependency closed without done: a lead launches it anyway or closes it
+  if (f.after === 'wait') return 'wait'; // waits for the threads it depends on (Thread.after)
   if (f.parked) return 'wait'; // waits for a shared resource: nothing expected from the human
   if (f.outcome?.kind === 'waiting') return 'you'; // "seen" is not enough: it must have been done
   if (f.unseenReply) return 'you';
@@ -47,6 +49,7 @@ export type FactEvent =
   | { type: 'card.closed'; card: string }
   | { type: 'action'; kind: 'idea' | 'done' | 'reopen' }
   | { type: 'parked'; resource: string | null }         // queued for a resource (router), or out of the queue (null)
+  | { type: 'after'; after: 'wait' | 'ask' | null }      // waits for its dependencies (hub/src/after.ts), or launched (null)
   // The turn's agent is gone (hub/src/background.ts pollLostTurns): no reply to see; outcome: the owner's lost turn (null = unchanged)
   | { type: 'turn.lost'; busy: boolean; outcome: Outcome | null };
 
@@ -80,6 +83,7 @@ function step(f: ThreadFacts, e: FactEvent): ThreadFacts {
       parked: e.trusted ? null : f.parked ?? null };
     case 'action': return { ...f, manual: e.kind === 'reopen' ? null : e.kind, parked: e.kind === 'reopen' ? f.parked ?? null : null };
     case 'parked': return { ...f, parked: e.resource };
+    case 'after': return { ...f, after: e.after };
     case 'card': return { ...f, pendingCard: e.card };
     case 'card.closed': return f.pendingCard === e.card ? { ...f, pendingCard: null } : f;
     case 'turn.lost': return { ...f, turnActive: e.busy, outcome: e.outcome ?? f.outcome ?? null };

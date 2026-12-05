@@ -5,6 +5,7 @@
 import type { PublicThread } from '../../protocol/frames.ts';
 import { nowTree, parseFilter, RECENTS_FILTERS, rowClass, recentsFlat, recentsTags, recentsTree, recentsUnread, tagHue, tagTerms, tagsOf, toggleTag, type FlatRecent, type RecentRow, type RecentsFilter } from './recents.ts';
 import { topicName } from './lounge.ts';
+import { cur } from './patch.ts';
 import type { RowMark } from './spawned.ts';
 import type { Key } from './i18n.ts';
 import type { UiKit } from './modules.ts';
@@ -150,10 +151,15 @@ export function recentsModule(k: UiKit, host: RecentsHost): RecentsModule {
     const seg = h('div', { class: 'seg rc-seg', role: 'group', 'aria-label': t('rct_btn') },
       ...RECENTS_FILTERS.map(x => h('button', { type: 'button', class: s.filter === x ? 'on' : '', 'aria-pressed': String(s.filter === x), 'data-k': `rcf:${x}`,
         onclick: () => { s.filter = x; saveFilter(k, x); render(); } }, t(FILTER_LABEL[x]), x === 'unread' && n ? h('span', { class: 'n' }, ` · ${n}`) : null)));
+    // Clear (the cross, Esc in the field): the text only, the #tag pills follow it; the focus stays in the field. Our own
+    // button, not type=search's (none in Firefox, uneven in WebKit), which style.css hides.
+    const clear = () => { s.q = ''; render(); cur(q).focus(); };
     const q = h('input', { type: 'search', class: 'rc-q', 'data-draft': `${k}-q`, placeholder: t('rct_filter'), 'aria-label': t('rct_filter'), autocomplete: 'off', spellcheck: 'false',
-      oninput: (e: Event) => { s.q = (e.target as HTMLInputElement).value; render(); } }) as HTMLInputElement;
+      oninput: (e: Event) => { s.q = (e.target as HTMLInputElement).value; render(); },
+      onkeydown: (e: KeyboardEvent) => { if (e.key === 'Escape' && s.q) { e.preventDefault(); e.stopPropagation(); clear(); } } }) as HTMLInputElement;
     q.value = s.q;
-    return [h('div', { class: 'rc-flt' }, seg, q, extra), tagBar(k, space)];
+    const x = s.q ? h('button', { type: 'button', class: 'rc-qx', 'data-k': `${k}-qx`, title: t('rct_clear'), 'aria-label': t('rct_clear'), onclick: clear }, icon('x', 14) as unknown as Node) : null;
+    return [h('div', { class: 'rc-flt' }, seg, h('span', { class: 'rc-qw' }, q, x), extra), tagBar(k, space)];
   }
   const blankKey = (s: { filter: RecentsFilter; q: string }): Key => s.q ? 'rct_none' : s.filter === 'unread' ? 'rct_none_unread' : s.filter === 'mine' ? 'rct_none_mine' : 'rct_none';
 

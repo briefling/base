@@ -31,7 +31,7 @@ import { myGroupsModule, type MyGroupsModule } from './mygroupsview.ts';
 import { applyMute, mutedSet, mutesOf, type Mutes } from './mute.ts';
 import { noteTyping, TYPING_TTL_MS, type Typing } from './typing.ts';
 import { turnOf, myTurn, turnLabel, summaryTone, summaryWaits } from './turnof.ts';
-import { askDone, answerWhen, type AskPick } from './ask.ts';
+import { answerWhen, type AskPick } from './ask.ts';
 import { busyCounts, turnOn, workingAgents, offAgents, statusKey, pruneStatus, progressOf } from './busy.ts';
 import { hasBoard, boardGroups, listGroups, boardModeKey, parseBoardMode, itemLabels, labelInk, boardWorking, itemRef, gitlabReadDue, type BoardMode } from './board.ts';
 import { topicName, isGeneral, loungeTopics, generalOf, generalStub, subtopicLink, topicOrigin, topicCardWhen, subtopicOpens, type SubtopicOrigin } from './lounge.ts';
@@ -78,10 +78,13 @@ import { recentsModule, type RecentsModule } from './recentsview.ts';
 import { personCardModule, type PersonCardModule } from './personcardview.ts';
 import { agentCardsModule, type AgentCardsModule } from './agentcardsview.ts';
 import { assignModule, type AssignModule } from './assign.ts';
-import { concernsMe } from './recents.ts';
+import { forceModule, type ForceModule } from './forceview.ts';
+import { concernsMe, nowFirst, tagHue, tagsOf } from './recents.ts';
+import { closedModule, type ClosedModule } from './closedview.ts';
 import { BAR_VIEWS, barViewKey, barViewOf, type BarView } from './barview.ts';
 import { exchangesModule, type ExchangesModule } from './exchangesview.ts';
 import { radarModule, type RadarModule } from './radarview.ts';
+import { afterBanner } from './after.ts';
 import { cardsModule, type Cards } from './cards.ts';
 import { appletsModule, type Applets } from './appletsview.ts';
 import { installSummaryFold } from './sumfold.ts';
@@ -117,11 +120,10 @@ import { SECRET_KINDS, SECRET_VALUE_MAX, type SecretKind } from '../../protocol/
 import { paneOf, backBy, cardActions, longPress } from './mobile.ts';
 import { loungeLayout, threadView } from './split.ts';
 import { applyCols, grips, type PaneLayout } from './panes.ts';
-import { newBoot, onSubscribed, onSynced, splash, unloaded, nextCheck, TIMEOUT } from './boot.ts';
+import { newBoot, onSubscribed, onSynced, onSyncFailed, splash, unloaded, nextCheck, TIMEOUT } from './boot.ts';
 import { reconnector } from './reconnect.ts';
-import { authorizeQuery } from './auth.ts';
 import { refresh, revoke, type Idp, type Tokens } from './login.ts';
-import { saveTokens as storeTokens, readTokens as loadTokens, clearTokens } from './tokens.ts';
+import { saveTokens as storeTokens, readTokens as loadTokens, clearTokens, loginOf } from './tokens.ts';
 import { takeLocalToken, localToken, forgetLocalToken } from './localauth.ts';
 import { machineModule } from './machineview.ts';
 import { pilotsModule } from './pilotsview.ts';
@@ -135,15 +137,14 @@ import { growAll } from './autogrow.ts';
 import { privateHead, privateSwitch } from './privateview.ts';
 
 // No space list in the config: the hub gives each user their own at `subscribe`.
-// `authDomain`: Managed Login (fallback sign-in page); `idpUrl`: Cognito's API endpoint of the region (in-app sign-in).
+// `idpUrl`: Cognito's API endpoint of the region (in-app sign-in).
 // `previewUrl`: origin of the agent web previews (no trailing slash); absent = the feature is off (no button).
 // `local`: standalone server without OIDC (hub/src/server.ts): its admin token stands for the Cognito one (localauth.ts).
 // `oidc`: standalone server with an OIDC provider (hub/src/oidc.ts): sign-in at that issuer (client/src/oidc.ts), no Cognito.
-type Cfg = { clientId: string; authDomain: string; idpUrl: string; wsUrl: string; previewUrl?: string; local?: { user: string }; oidc?: OidcCfg };
+type Cfg = { clientId: string; idpUrl: string; wsUrl: string; previewUrl?: string; local?: { user: string }; oidc?: OidcCfg };
 
 const cfg: Cfg = await (await fetch('/config.json', { cache: 'no-store' })).json();
 const REDIRECT = `${location.origin}/`;
-const PK = 'briefling.pkce';
 const idp: Idp = { url: cfg.idpUrl, clientId: cfg.clientId, fetch: (u, i) => fetch(u, i) };
 const oidc = cfg.oidc ? oidcClient(cfg.oidc, REDIRECT, sessionStorage) : null;
 if (cfg.local) { const rest = takeLocalToken(location.hash, localStorage); if (rest !== null) history.replaceState(null, '', `${location.pathname}${location.search}${rest}`); }
@@ -151,42 +152,17 @@ if (cfg.local) { const rest = takeLocalToken(location.hash, localStorage); if (r
 { const r = installRoute(location.search); if (r) history.replaceState(null, '', `${location.pathname}${r}`); }
 
 // ---------------------------------------------------------------- auth
-// In-app sign-in screen (loginView, Cognito API in client/src/login.ts). The Cognito Managed Login page (code + PKCE,
-// hostedLogin) stays reachable from a link on that screen until the in-app one is validated.
+// In-app sign-in screen (loginView, Cognito API in client/src/login.ts), the only way in on the Cognito hub.
 const b64url = (b: ArrayBuffer | Uint8Array) => btoa(String.fromCharCode(...new Uint8Array(b instanceof Uint8Array ? b : new Uint8Array(b))))
   .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const rand = () => b64url(crypto.getRandomValues(new Uint8Array(32)));
 
-async function hostedLogin(): Promise<never> {
-  const verifier = rand(), state = rand();
-  sessionStorage.setItem(PK, JSON.stringify({ verifier, state, route: location.hash })); // the route survives the Cognito round trip
-  const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
-  const q = authorizeQuery({ clientId: cfg.clientId, redirectUri: REDIRECT, state, challenge, lang: lang() });
-  location.assign(`https://${cfg.authDomain}/oauth2/authorize?${q}`);
-  return new Promise<never>(() => {});
-}
-async function tokenCall(body: Record<string, string>): Promise<Tokens | null> {
-  const r = await fetch(`https://${cfg.authDomain}/oauth2/token`, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: cfg.clientId, ...body }) });
-  if (!r.ok) return null;
-  const j = await r.json();
-  return { access: j.access_token, refresh: j.refresh_token ?? body.refresh_token, exp: Date.now() + j.expires_in * 1000 };
-}
 const saveTokens = (t: Tokens) => storeTokens(sessionStorage, localStorage, t);
 async function handleCallback() {
-  if (oidc) {
-    const back = await oidc.callback(new URL(location.href)).catch(() => null); // refused: signed out, sign in again
-    if (back !== null || /[?&](code|error)=/.test(location.search)) history.replaceState(null, '', '/' + (back?.route ?? ''));
-    if (back) saveTokens(back.tokens);
-    return;
-  }
-  const q = new URLSearchParams(location.search);
-  const code = q.get('code'); if (!code) return;
-  const pk = JSON.parse(sessionStorage.getItem(PK) ?? 'null');
-  sessionStorage.removeItem(PK);
-  history.replaceState(null, '', '/' + (typeof pk?.route === 'string' && pk.route.startsWith('#/') ? pk.route : ''));
-  if (!pk || q.get('state') !== pk.state) return; // CSRF: unknown state, the code is ignored
-  const t = await tokenCall({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT, code_verifier: pk.verifier });
-  if (t) saveTokens({ ...t, hosted: true });
+  if (!oidc) return;
+  const back = await oidc.callback(new URL(location.href)).catch(() => null); // refused: signed out, sign in again
+  if (back !== null || /[?&](code|error)=/.test(location.search)) history.replaceState(null, '', '/' + (back?.route ?? ''));
+  if (back) saveTokens(back.tokens);
 }
 const readTokens = (): Tokens | null => loadTokens(sessionStorage, localStorage);
 async function accessToken(): Promise<string> {
@@ -199,7 +175,7 @@ async function accessToken(): Promise<string> {
   }
   if (t?.refresh) {
     const n = await refresh(idp, t.refresh, Date.now()); // a network failure throws: connect() is retried (client/src/reconnect.ts), still signed in
-    if (n) { saveTokens({ ...n, hosted: t.hosted }); return n.access; }
+    if (n) { saveTokens(n); return n.access; }
     clearTokens(sessionStorage, localStorage); // refused (expired, revoked): not tried again at the next start
   }
   return login();
@@ -231,13 +207,12 @@ async function logout() {
   // Revoked at Cognito (bounded wait: the device forgets the tokens anyway).
   if (tk?.refresh) await Promise.race([revoke(idp, tk.refresh).catch(() => false), new Promise(r => window.setTimeout(r, 3000))]);
   sessionStorage.clear(); clearTokens(sessionStorage, localStorage);
-  // Signed in through Managed Login: its own session cookie ends too, otherwise its page would sign in again without a password.
-  location.assign(tk?.hosted ? `https://${cfg.authDomain}/logout?${new URLSearchParams({ client_id: cfg.clientId, logout_uri: REDIRECT })}` : REDIRECT);
+  location.assign(REDIRECT);
 }
 
 // Sign-in screen and profile dialog: client/src/loginview.ts, built on first use (the boot state below must exist).
 let LG: ReturnType<typeof loginModule> | undefined;
-const lg = () => LG ??= loginModule(kitOf(), S, { idp, rand, hostedLogin, saveTokens, B, stopBoot: () => window.clearTimeout(bootTimer), themeSwitch, langBtn,
+const lg = () => LG ??= loginModule(kitOf(), S, { idp, rand, saveTokens, B, stopBoot: () => window.clearTimeout(bootTimer), themeSwitch, langBtn,
   personRole, avatarField, pickAvatar, oidc: !!oidc, onMineClosed: () => acct().close() });
 const login = () => lg().login();
 // OIDC: the hub's user id is not the provider's `sub` (an invitation exists before the first sign-in): `subscribed` says it.
@@ -465,11 +440,24 @@ const saveAlerts = () => localStorage.setItem(AL_KEY, alerts.on ? 'on' : 'off');
 const notifPerm = () => 'Notification' in window ? Notification.permission : 'unsupported';
 // The browser only allows sound after a gesture on the page: audio context created on the first click or key press.
 let audio: AudioContext | null = null;
-const unlockAudio = () => { if (!alerts.on) return; audio ??= new AudioContext(); if (audio.state === 'suspended') void audio.resume(); };
+// The context only RUNS while a pop plays: unlocked by the gesture (resume), then suspended again at once. A context left
+// running kept iOS in its call mode after a voice note (iPhone + Bluetooth: the car showed a call that never ended, and
+// a new note could not start). Not on the mic (`.rec-go`): any audio running when the mic is asked puts iOS in
+// playback first, and a Bluetooth headset then switches twice (seconds lost).
+let popEnd = 0, unlocked = false;
+const quiet = () => { if (audio?.state === 'running') void audio.suspend().catch(() => {}); };
+const unlockAudio = (e?: Event) => {
+  if (!alerts.on) return;
+  if ((e?.target as Element | null)?.closest?.('.rec-go')) { quiet(); return; }
+  if (unlocked) return; // once is enough: each resume on a tap made a Bluetooth car take the line again (call mode)
+  audio ??= new AudioContext();
+  if (audio.state === 'suspended') void audio.resume().then(() => { unlocked = true; if (Date.now() > popEnd) quiet(); }, () => {});
+};
 for (const ev of ['pointerdown', 'keydown']) document.addEventListener(ev, unlockAudio, { capture: true });
 function pop() {
   if (!audio) return;
-  if (audio.state === 'suspended') void audio.resume();
+  if (audio.state === 'suspended') void audio.resume().catch(() => {});
+  popEnd = Date.now() + 300; window.setTimeout(() => { if (Date.now() >= popEnd) quiet(); }, 320);
   const at = audio.currentTime, o = audio.createOscillator(), g = audio.createGain();
   o.type = 'sine';
   o.frequency.setValueAtTime(420, at); o.frequency.exponentialRampToValueAtTime(1100, at + 0.06);
@@ -602,7 +590,7 @@ function request(f: { type: string; [k: string]: unknown }, ms = 5000, raw = fal
 }
 /** Answer to a `request` (push.key, push.saved, or an error with its ref): consumed, never shown as an error banner. */
 function answered(f: HubFrame): boolean {
-  const ref = f.type === 'push.key' || f.type === 'push.saved' || f.type === 'secret.key' || f.type === 'ack' || f.type === 'preview.visitor' || f.type === 'exchange.list' || f.type === 'exchange.get' || f.type === 'exchange.body' || f.type === 'correspondent.list' || f.type === 'applet.list' || f.type === 'pinapp.state' || f.type === 'upload.ready' || f.type === 'applet.runs' || f.type === 'applet.result' || f.type === 'reminder.list' || f.type === 'reminder.saved' || f.type === 'routine.list' || f.type === 'lead.list' || f.type === 'agentcard.list' || f.type === 'gitlab.state' || f.type === 'ghproject.state' || f.type === 'firststeps.state' || f.type === 'export.list' || f.type === 'export.link' || f.type === 'radarcfg' || f.type === 'doc.text' || f.type === 'spacegroups' || f.type === 'pilots' || f.type === 'platform' || f.type === 'platform.agents' || f.type === 'platform.space' || f.type === 'myagents' || f.type === 'myagents.asks' || f.type === 'notif.list' ? f.client_id : f.type === 'error' ? f.ref : undefined;
+  const ref = f.type === 'push.key' || f.type === 'push.saved' || f.type === 'secret.key' || f.type === 'ack' || f.type === 'preview.visitor' || f.type === 'exchange.list' || f.type === 'exchange.get' || f.type === 'exchange.body' || f.type === 'correspondent.list' || f.type === 'applet.list' || f.type === 'pinapp.state' || f.type === 'upload.ready' || f.type === 'applet.runs' || f.type === 'applet.result' || f.type === 'reminder.list' || f.type === 'reminder.saved' || f.type === 'routine.list' || f.type === 'lead.list' || f.type === 'agentcard.list' || f.type === 'gitlab.state' || f.type === 'ghproject.state' || f.type === 'firststeps.state' || f.type === 'export.list' || f.type === 'export.link' || f.type === 'radarcfg' || f.type === 'doc.text' || f.type === 'spacegroups' || f.type === 'pilots' || f.type === 'platform' || f.type === 'platform.agents' || f.type === 'platform.space' || f.type === 'myagents' || f.type === 'myagents.asks' || f.type === 'notif.list' || f.type === 'closed.stats' || f.type === 'force.started' ? f.client_id : f.type === 'error' ? f.ref : undefined;
   const done = ref ? pending.get(ref) : undefined;
   if (!done) return false;
   done(f);
@@ -853,9 +841,12 @@ const ma = () => MA ??= myAgentsModule(kitOf(), id => { acct().close(); goEntry(
 // « My account » (client/src/accountview.ts): the foot's row opens it; profile, my agents, preferences, log out.
 let ACC: ReturnType<typeof accountModule> | undefined;
 const mayInvite = () => S.admin || S.create || (S.spaces ?? []).some(s => spaceAdmin(s.id));
-const acct = () => ACC ??= accountModule(kitOf(), { me: () => S.me, role: () => personRole(S.me), agentsOk: mayInvite,
-  avatar: () => { const name = personName(S.me) ?? '?'; return h('span', { class: `avatar av-round ${avatarClass({ kind: 'human', id: S.me } as Message['author'])}`, 'aria-hidden': 'true' }, face(personAvatar(S.me, 'human'), name)); },
-  profile: { start: () => lg().startMine(), drop: () => lg().dropMine(), form: () => lg().profileForm() },
+const myLogin = () => loginOf(readTokens()?.access ?? '');
+const acct = () => ACC ??= accountModule(kitOf(), { me: () => S.me, login: myLogin, role: () => personRole(S.me), agentsOk: mayInvite,
+  avatar: () => { const name = personName(S.me) ?? myLogin() ?? '?'; return h('span', { class: `avatar av-round ${avatarClass({ kind: 'human', id: S.me } as Message['author'])}`, 'aria-hidden': 'true' }, face(personAvatar(S.me, 'human'), name)); },
+  // No space yet: no name to save (the hub keeps names per space and refuses profile.save), so a sentence instead.
+  profile: { start: () => lg().startMine(), drop: () => lg().dropMine(),
+    form: () => S.spaces?.length === 0 ? [h('div', { class: 'sp-hint', 'data-k': 'acct-name-later' }, t('acct_name_later'))] : lg().profileForm() },
   agents: { load: () => ma().show(), panel: () => ma().panel() },
   themeSwitch, lang, setLang: l => { setLang(l); render(); syncPush(); }, // push text follows the language
   alertsSwitch: () => alertsSwitch({ h, t, icon }, alertsState(), bellToggle), traceBtn: () => NTR.button(),
@@ -1063,6 +1054,7 @@ function onFrame(f: HubFrame) {
   else if (f.type === 'upload.ready') { onUploadReady(f); return; }
   else if (f.type === 'files.urls') { const exp = Date.now() + 9 * 60_000; for (const [k, u] of Object.entries(f.urls)) fileUrls.set(k, { url: u, exp }); onUrls(); }
   else if (f.type === 'error' && f.ref && uploadFailed(f.ref, f.code)) { /* error shown on the chip */ }
+  else if (f.type === 'error' && f.space) onSyncFailed(B, f.space, f.code); // shown on the space's row and lists (list())
   else if (f.type === 'error') { S.err = errText(f.code); S.labelBusy.clear(); if (f.code === 'not_connected' && S.editing?.phase === 'stopping') S.editing = null; }
   else if (f.type === 'event') {
     if (f.event === 'thread.upserted') { if (isGeneralId(f.data.id) && !S.threads.has(f.data.id)) S.loaded.add(f.data.id); upsertThreadAlert(f.data); followPosted(f.data.id); ownSeen(f.data); agentActive(S.undelivered, f.data.id, { state: f.data.state }); const cur = S.threads.get(f.data.id); if (cur) pruneStatus(S.status, cur); voiceOnThread(f.data); }
@@ -1148,7 +1140,7 @@ function mods(): ClientModule[] {
     } catch { /* browser requiring a service worker: the list in Settings › Export still shows it */ }
   } });
   PFM = platformModule(kit, { pilots: pilotsModule(kit), go: (tab, item) => { S.view = { kind: 'platform', ...(tab !== 'requests' ? { tab, ...(item ? { item } : {}) } : {}) }; render(); } });
-  ST = settingsModule(kit, S, { spaceAdmin, open, exporter: XP, agentAsks: { el: sp => ma().asksEl(sp) }, mem, wf, aboutAskEl: CD.aboutAskEl, avatarField, pickAvatar, presDot, whenShort, openMember: p => lg().openMember(p), agentCard: (sp, agent) => ac().settingsEl(sp, agent),
+  ST = settingsModule(kit, S, { spaceAdmin, open, exporter: XP, agentAsks: { el: sp => ma().asksEl(sp) }, mem, wf, aboutAskEl: CD.aboutAskEl, avatarField, pickAvatar, presDot, whenShort, openMember: p => lg().openMember(p), myName: () => personName(S.me), myLogin, agentCard: (sp, agent) => ac().settingsEl(sp, agent),
     ...(machine ? { machine: (sp: string) => machine.el(sp) } : {}), oidc: !!oidc, gitlab: gitlabModule(kit, () => S.admin),
     // Attached: the poller's first read already came (github.updated); the Settings' « board » flag and the repos follow
     // with a fresh subscribe and admin list. Detached: no Board entry any more.
@@ -1196,6 +1188,9 @@ let AC: AgentCardsModule | null = null;
 const ac = (): AgentCardsModule => AC ??= agentCardsModule(kitOf(), cap);
 /** « Assign to <agent> » of a GitLab issue thread (client/src/assign.ts). */
 let AS: AssignModule | null = null;
+let FO: ForceModule | null = null;
+const force = (): ForceModule => FO ??= forceModule(kitOf(), { queued: f => !!queuePos(f), parked: f => !!parked(f), board: sp => S.driver.get(sp) === 'board', cap,
+  fail: text => { S.err = text; render(); } });
 const asg = (): AssignModule => AS ??= assignModule(kitOf(), cap);
 let RC: RecentsModule | null = null;
 /** The Recents pane (Lounge header button) and the list of ⌘K with nothing typed. */
@@ -1208,6 +1203,10 @@ const mx = (): MetricsModule => { mods(); return MX!; };
 const lin = (): LineageModule => { mods(); return LIN!; };
 const ex = (): ExchangesModule => { mods(); return EX!; };
 const rd = (): RadarModule => { mods(); return RD!; };
+let CL: ClosedModule | null = null;
+/** Closed of a space: timeline and list by week and day (client/src/closedview.ts). */
+const cl = (): ClosedModule => CL ??= closedModule(kitOf(), { items: sp => closedOf(S.threads.values(), sp), closedAt, threads: () => S.threads.values(),
+  row: closedCard, moreEl, more: sp => hasMore(S.paging, sp), loadMore, cursorAt: sp => cursorAt(S.paging, sp), empty: () => t('nothing_closed') });
 let CD: Cards | null = null, AP: Applets | null = null;
 /** The conversation cards and the applets (client/src/cards.ts, appletsview.ts): `messageEl` and the Lounge feed reach them. */
 const cd = (): Cards => { mods(); return CD!; };
@@ -1415,22 +1414,6 @@ const ICONS: Record<string, string[]> = {
 const STATE_ICON: Record<ThreadState, string> = { you: 'you', run: 'run', wait: 'wait', calm: 'calm', idea: 'later', done: 'close' };
 /** Quiet section unfolded: true on every load, a click folds it until the next load (not remembered). */
 let calmOpen = true;
-// Answered question: only the answer, as a past-tense status line (« Approved », « Denied ») after a green tick or a red
-// cross; no pill, no button look, the other options are not shown.
-// Under it, who answered and when (« by Hugo · 10:42 », full date in the tooltip): the hub keeps the answer's author.
-function askDoneEl(options: readonly string[], ans: Message): DocumentFragment {
-  const d = askDone(options, ans.text), f = document.createDocumentFragment();
-  f.append(h('div', { class: `opts done ${d.ok ? 'ok' : 'no'}` }, icon(d.ok ? 'check' : 'x', 15), h('span', { class: 'past' }, 'past' in d ? t(d.past) : d.text)),
-    answeredByEl(ans));
-  return f;
-}
-/** A command approval the space's setting answered: the past choice and « auto · set by <admin> ». */
-function askAutoEl(options: readonly string[], ans: Message, auto: NonNullable<NonNullable<Message['ask']>['auto']>): DocumentFragment {
-  const d = askDone(options, ans.text), f = document.createDocumentFragment();
-  f.append(h('div', { class: `opts done ${d.ok ? 'ok' : 'no'}` }, icon(d.ok ? 'check' : 'x', 15), h('span', { class: 'past' }, 'past' in d ? t(d.past) : d.text)),
-    h('div', { class: 'ans-by', 'data-k': 'ans-auto', title: fullDate(ans.at) }, t(auto.mode === 'agent' ? 'apv_auto_agent' : 'apv_auto', { by: auto.by })));
-  return f;
-}
 /** « by <name> · <when> » line of an answered card (simple question and « To decide »). */
 function answeredByEl(ans: Message): HTMLElement {
   const name = ans.author.id === S.me ? t('you_lc') : who(ans);
@@ -1480,7 +1463,7 @@ function cardMenu(f: PublicThread) {
   return h('div', { class: 'hov' },
     pinToggle(f, t('pin_card'), stop(() => togglePin(f))),
     f.archived ? iconBtn('unarchive', t('unarchive'), stop(() => send({ type: 'action', thread: f.id, kind: 'unarchive', version: f.version }))) : null,
-    placeRelease(f, stop));
+    placeRelease(f, stop), force().el(f, stop));
 }
 const QUICK = ['✅', '👀', '🙌'];
 // The grid (9 × 6) opens downwards, or upwards if the message is at the bottom of the thread (otherwise cut by the scroll).
@@ -1888,8 +1871,9 @@ const busyTip = (n: { threads: number; topics: number }) =>
 function spaceNav(space: string, el: HTMLElement, here: boolean) {
   if (!here) busyDot(el, busyTip(busyCounts(S.threads.values(), space)));
   // `synced` never came (boot.ts TIMEOUT): marked until it arrives; the space's lists stay on « Loading… ».
+  const tip = t(B.failed.get(space) === 'too_large' ? 'space_too_heavy' : B.failed.has(space) ? 'space_sync_failed' : 'space_unloaded');
   if (unloaded(B, [space], Date.now()).length) (el.querySelector('.busy') ?? el.querySelector('.nav-t'))!.after(
-    h('span', { class: 'unloaded', role: 'img', title: t('space_unloaded'), 'aria-label': t('space_unloaded') }, icon('cloudOff', 14) as unknown as Node));
+    h('span', { class: 'unloaded', role: 'img', title: tip, 'aria-label': tip }, icon('cloudOff', 14) as unknown as Node));
   return el;
 }
 /** Spaces of the sidebar: spaces and my groups in my order (client/src/mygroupsview.ts), the muted ones at the bottom.
@@ -2074,7 +2058,22 @@ function avatarField(src: string, name: string, kind: 'human' | 'agent', k: stri
     h('button', { class: 'btn', type: 'button', 'data-k': `${k}-pick`, disabled, onclick: open }, src ? t('avatar_change') : t('avatar_pick')),
     src ? h('button', { class: 'btn ghost', type: 'button', 'data-k': `${k}-remove`, disabled, onclick: remove }, t('avatar_remove')) : null);
 }
+/** Now with no space at all (recents.ts `nowFirst`): the first step instead of an empty list. A validated account
+ *  creates its first space (same page as the sidebar's « + »); otherwise it is told its validation is pending. */
+function firstStep(k: 'create' | 'wait'): HTMLElement {
+  const go = () => { S.view = { kind: 'newspace' }; S.sel = null; S.err = ''; S.drawer = false; render(); };
+  return h('div', { class: 'now-first', 'data-k': `now-${k}` },
+    h('h3', {}, t(k === 'create' ? 'now_first_title' : 'now_wait_title')),
+    h('p', {}, t(k === 'create' ? 'now_first_hint' : 'now_wait_hint')),
+    k === 'create' ? h('button', { class: 'btn pri', type: 'button', 'data-k': 'now-first-space', onclick: go }, t('now_first_btn')) : null);
+}
+/** A space whose `sync` the hub could not answer (boot.ts `failed`): said under the list's header, not an empty list. */
 function list() {
+  const el = listOf(), v = S.view, code = (v.kind === 'lounge' || v.kind === 'space' || v.kind === 'later' || v.kind === 'closed') ? B.failed.get(v.id) : undefined;
+  if (code) el.querySelector(':scope > header')?.after(h('div', { class: 'err', role: 'alert', 'data-k': 'sync-failed' }, t(code === 'too_large' ? 'space_too_heavy' : 'space_sync_failed')));
+  return el;
+}
+function listOf() {
   if (S.view.kind === 'lounge') return loungeList(S.view.id);
   if (S.view.kind === 'later') return laterList(S.view.id);
   if (S.view.kind === 'closed') return closedList(S.view.id);
@@ -2091,12 +2090,14 @@ function list() {
       ...(['you', 'run', 'wait', 'calm'] as ThreadState[]).map(st => { const fs = all.filter(f => f.space === space && shown(f) === st && !pinned(f) && !shelfOf(f)); return [st, label(st), st === 'wait' ? waitOrder(fs, placeIn) : fs] as [string, string, PublicThread[]]; })])
     .filter(([key, , fs]) => fs.length || (key === 'you' && dues.length));
   const card = threadCard;
+  const first = now ? nowFirst(S.spaces, S.admin || S.create) : null;
   return h('section', { class: 'list' },
     h('header', {}, menuBtn(), h('div', {}, h('h2', {}, now ? t('now') : withSpaceIcon(IK, spaceIcon(space!), spaceName(space!))), now ? h('p', {}, t('now_sub')) : null),
       // Space list: back to its Bar (Blair, in place of the removed « Topic » button); Now spans every space, so none.
       space ? barBtn(space) : null),
     space ? shelfSeg(space, 'space') : null,
     // Now: the Recents tree of every space, Active only, my turns first; the exchanges due to a lead above.
+    now && first ? h('div', { class: 'scroll' }, firstStep(first)) :
     now ? h('div', { class: 'scroll' }, rc().nowEl({ mine, muted: mutedSet(S.mutes), extra: f => [columnChip(f), placeBadge(f), waitLine(f)], menu: cardMenu, press: f => pressAttrs({ kind: 'card', id: f.id }),
       top: dues.length ? h('div', { class: 'secbox', 'data-k': 'b:you' }, h('div', { class: 'group label', 'data-k': 'g:you' }, icon(STATE_ICON.you, 13) as unknown as Node, label('you'),
         h('span', { class: 'count' }, String(dues.length))), ...dues.map(ex().dueCard)) : null })) :
@@ -2170,11 +2171,11 @@ function messageEl(m: Message, all: Message[], th: PublicThread, cont?: boolean,
     const ans = auto ? { ...m, type: 'answer' as const, text: auto.choice === 'deny' ? 'Deny' : 'Approve', author: { kind: 'system' as const, id: '' } }
       : all.find(x => x.type === 'answer' && x.ask?.id === m.ask?.id);
     const live = !ans && th.state === 'you' && all.filter(x => x.type === 'ask').at(-1)?.id === m.id;
+    if (ans) return cd().askDoneEl(m, ans, th, auto); // folded to its status line (client/src/cards.ts)
     const agent = m.author.kind === 'agent' ? who(m) : th.owner ? cap(th.owner) : t('the_agent');
-    return h('div', { class: `ask k-ask ${ans ? 'done' : ''}` }, cardBand('askCard', t('card_ask'), t(live ? 'card_ask_wait' : 'card_by', { agent })),
+    return h('div', { class: 'ask k-ask' }, cardBand('askCard', t('card_ask'), t(live ? 'card_ask_wait' : 'card_by', { agent })),
       h('div', { class: 'k-body' }, h('div', { class: 'q md' }, renderMarkdown(m.text, x => richText(x, th.space), mdOpts(th.space))),
-        ans && auto ? askAutoEl(m.ask!.options, ans, auto) : ans ? askDoneEl(m.ask!.options, ans)
-          : live && m.ask!.options.length ? h('div', { class: 'opts' }, ...m.ask!.options.map((o, i) => h('button', { class: `btn ${i === 0 ? 'pri' : ''}`, onclick: () => send({ type: 'answer', client_id: rand().slice(0, 20), thread: th.id, ask_id: m.ask!.id, option: o }) }, o)))
+        live && m.ask!.options.length ? h('div', { class: 'opts' }, ...m.ask!.options.map((o, i) => h('button', { class: `btn ${i === 0 ? 'pri' : ''}`, onclick: () => send({ type: 'answer', client_id: rand().slice(0, 20), thread: th.id, ask_id: m.ask!.id, option: o }) }, o)))
             : live ? h('div', { class: 'ans' }, t('answer_in_composer')) : null));
   }
   // Slack style: left-aligned list, avatar + name + time; close messages of the same author are grouped.
@@ -2245,7 +2246,7 @@ function richText(text: string, space: string): Node[] {
 
 // ---------------------------------------------------------------- @ autocompletion, attachments, message files (client/src/composerview.ts)
 const { noteMentions, attachMentions, pendings, fileUrls, fmtSize, addFiles, onUploadReady, uploadFailed, sendWait, msgText, attachments, urlFor, stickToBottom, filesEl } = attachmentsModule(kitOf(), S, {
-  rand, avatarClass, face, iconBtn, dlButton: f => dlButton(f), videoEl, audioEl, openViewer: (th, fid) => openViewer(th, fid), keepAtEnd: el => keepAtEnd(el), unlock: () => voiceMode.unlock() });
+  rand, avatarClass, face, iconBtn, dlButton: f => dlButton(f), videoEl, audioEl, openViewer: (th, fid) => openViewer(th, fid), keepAtEnd: el => keepAtEnd(el), unlock: (play?: boolean) => voiceMode.unlock(play) });
 // ---------------------------------------------------------------- audio: player
 // Pill (pick, variant C of design/v0-audio-waveform-variants.png): play button, waveform, time; a discreet
 // download button on hover. ONE audio element for the whole app, outside the rendered tree: render() never touches
@@ -2586,14 +2587,21 @@ function whereEl(f: PublicThread) {
   return w === null ? null : h('div', { class: 'where' }, w);
 }
 // Card of Closed: finished and archived mixed, told apart by one badge (✓ done / Archived), no state chip.
+// One line of Closed (client/src/closedview.ts groups them by week and day): ✓ or the archive box, the title, its tags
+// when it has some, the agent and the spend; an archived item or a topic says so under the title.
 function closedCard(f: PublicThread) {
-  const at = closedAt(f);
-  return h('div', { class: `thread ${S.sel === f.id ? 'sel' : ''} ${unread(f) ? 'unread' : ''}`, ...cardKey(f, at), ...pressAttrs({ kind: 'card', id: f.id }), tabindex: 0, onclick: () => open(f.id), onkeydown: (e: KeyboardEvent) => e.key === 'Enter' && open(f.id) },
-    h('div', { class: 'top' }, h('span', { class: 't' }, ...richText(f.title, f.space)), h('span', { class: 'when' }, ago(at))),
-    h('div', { class: 'where' }, f.kind === 'topic' ? withIcon('coffee', t('lounge_topic'), 12) : t('thread_by', { owner: f.owner }),
-      f.archived ? t('archived_by', { name: byName(f.archived.by) }) : ''),
-    f.archived ? h('span', { class: 'chip c-calm' }, t('archived_b'))
-      : h('span', { class: 'chip c-done', title: f.state === 'done' ? label('done') : t('done_title', { agent: cap(f.owner) }) }, t('done_tag')),
+  const at = closedAt(f), tags = tagsOf(f);
+  const mark = f.archived ? h('span', { class: 'cl-mk arch', title: t('archived_b') }, icon('archive', 14))
+    : h('span', { class: 'cl-mk', title: f.state === 'done' ? label('done') : t('done_title', { agent: cap(f.owner) }) }, icon('check', 15));
+  // archived_by starts with « · » (it follows « thread · owner » elsewhere): alone here, without it.
+  const sub = f.archived ? t('archived_by', { name: byName(f.archived.by) }).replace(/^\s*·\s*/, '') : f.kind === 'topic' ? t('lounge_topic') : '';
+  return h('div', { class: `thread cl-row ${S.sel === f.id ? 'sel' : ''} ${unread(f) ? 'unread' : ''}`, ...cardKey(f, at), ...pressAttrs({ kind: 'card', id: f.id }), tabindex: 0,
+    title: fullDate(at), onclick: () => open(f.id), onkeydown: (e: KeyboardEvent) => e.key === 'Enter' && open(f.id) },
+    mark,
+    h('div', { class: 'cl-tx' }, h('span', { class: 't' }, ...richText(f.title, f.space)), sub ? h('div', { class: 'where' }, sub) : null),
+    tags.length ? h('span', { class: 'cl-tags' }, ...tags.map(x => h('span', { class: `rc-tg ${tagHue(x)}` }, x))) : null,
+    h('span', { class: `avatar ${avatarClass({ kind: 'agent', id: f.owner })}`, title: cap(f.owner), 'aria-label': cap(f.owner) }, face(personAvatar(f.owner, 'agent', f.space), f.owner)),
+    h('span', { class: 'cl-usd' }, f.usage?.usd ? usdLabel(f.usage.usd, lang()) : ''),
     cardMenu(f));
 }
 /** Filter heading the space list, Later and Closed (one « Work » sidebar entry instead of three): full
@@ -2623,7 +2631,9 @@ function laterList(space: string) {
 }
 // "Closed" of a space: finished threads (closed, or the agent said done) and archived threads and topics, one list.
 function closedList(space: string) {
-  return shelfList(space, 'closed', closedOf(S.threads.values(), space).map(closedCard), t('nothing_closed'));
+  return h('section', { class: 'list closed-v' },
+    h('header', {}, menuBtn(), h('div', {}, h('h2', {}, withSpaceIcon(IK, spaceIcon(space), spaceName(space)))), barBtn(space)),
+    shelfSeg(space, 'closed'), ...cl().body(space));
 }
 // thread.seen sent (thread opened) but not back yet: the version will move, a click now would be `stale`.
 const seenPending = (f: PublicThread) => !!f.unseen && seenSent.get(f.id) === f.unseen;
@@ -2707,7 +2717,7 @@ function topicView(f: PublicThread) {
   const first = all.find(m => m.author.kind === 'human');
   const msgs = msgsEl(f, all);
   return h('section', { class: 'conv topic' },
-    h('div', { class: 'state' }, h('div', { class: 'crumb' }, backBtn(), topicCrumb(f, first), fromEl(f), f.state === 'run' ? chip(f) : null, costEl(f, 'crumb'), paneClose()),
+    h('div', { class: 'state' }, h('div', { class: 'crumb' }, backBtn(), kindPill('topic'), topicCrumb(f, first), fromEl(f), f.state === 'run' ? chip(f) : null, costEl(f, 'crumb'), paneClose()),
       h('div', { class: 'row' }, h('h1', {}, ...(f.heading ? [f.heading.text] : richText(f.title, f.space))), h('div', { class: 'acts' }, privateHead(kitOf(), f), renameBtn(f), pinBtn(f), archiveBtn(f), linkBtn(`t:${f.id}`, copyUrl(f.id), 'link_thread'))),
       spawnedFold(f)),
     convHeads(archivedBanner(f)), msgs, helloEl(kitOf(), f, all, () => cur(ta)), callAgentsEl(kitOf(), f, all, S.trusted.has(f.space) || S.wakeAgent.has(f.space), call), composer); // the archived banner comes and goes: same box as a thread's (conv); « Say hello »: client/src/welcomeview.ts
@@ -2760,6 +2770,8 @@ function subtopicEl(m: Message, th: PublicThread) {
 /** Header link to where the thread was opened from: its Lounge topic, or its parent thread (card posted in a thread). */
 /** « {space} Bar · started by X »: only the space name shrinks (« … ») on a narrow screen, so the cost stays on the line.
  *  A topic born from a Bar message makes « {space} Bar » the link back to that message in the feed. */
+/** « Topic » / « Thread » pill at the start of a conversation header's crumb, coloured like its band (style.css .kind-pill). */
+const kindPill = (k: 'topic' | 'thread') => h('span', { class: `kind-pill k-${k}` }, withIcon(k === 'topic' ? 'coffee' : 'thread', t(k === 'topic' ? 'rct_kind_topic' : 'rct_kind_thread'), 12));
 function topicCrumb(f: PublicThread, first: Message | undefined) {
   const name = h('span', { class: 'cr-name' }, t('lounge_title', { space: spaceName(f.space) }));
   const by = first ? h('span', { class: 'cr-by' }, t('started_by', { name: first.author.kind === 'human' && first.author.id === S.me ? t('you_lc') : who(first) })) : null;
@@ -3197,12 +3209,12 @@ function conv() {
   const msgs = msgsEl(f, all);
   // `work`: a thread (not a topic nor an empty screen), the graph-paper background (style.css)
   return h('section', { class: 'conv work' },
-    h('div', { class: 'state' }, h('div', { class: 'crumb' }, backBtn(), `${spaceName(f.space)} · ${f.owner}`, chip(f), bgBadge(f), flowChip(f), columnChip(f), doneTag(f), ciHead(f),
+    h('div', { class: 'state' }, h('div', { class: 'crumb' }, backBtn(), kindPill('thread'), `${spaceName(f.space)} · ${f.owner}`, chip(f), bgBadge(f), flowChip(f), columnChip(f), doneTag(f), ciHead(f),
       fromEl(f), planNavEl(f), costEl(f, 'crumb'), paneClose()),
       h('div', { class: 'row' }, h('h1', {}, ...richText(f.title, f.space)), h('div', { class: 'acts' },
-        issueEl(f), ...(f.state === 'idea' || f.state === 'done' ? [act('reopen', 'reopen', 'reopen')] : [act('idea', 'later', 'later'), act('done', 'close', 'close')]), releaseBtn(f), pinBtn(f), archiveBtn(f), linkBtn(`t:${f.id}`, copyUrl(f.id), 'link_thread'), infoBtn())),
+        issueEl(f), ...(f.state === 'idea' || f.state === 'done' ? [act('reopen', 'reopen', 'reopen')] : [act('idea', 'later', 'later'), act('done', 'close', 'close')]), force().el(f), releaseBtn(f), pinBtn(f), archiveBtn(f), linkBtn(`t:${f.id}`, copyUrl(f.id), 'link_thread'), infoBtn())),
       labelsEl(f)),
-    convHeads(h('div', { class: 'bans' }, archivedBanner(f), vettingBanner(f), mergeBanner(f), awaitBanner(f), lockLine(f)), summaryEl(f)), msgs, composer);
+    convHeads(h('div', { class: 'bans' }, archivedBanner(f), vettingBanner(f), mergeBanner(f), awaitBanner(f), afterBanner(kitOf(), f, open), lockLine(f)), summaryEl(f)), msgs, composer);
 }
 /** What comes and goes above `.msgs` (banners, lock line, Summary), in one always-present `display: contents` box.
  *  Why: those siblings are unkeyed and morphdom matches them by position, so one appearing turned the old `.msgs` into
@@ -3299,6 +3311,7 @@ function infoPane(f: PublicThread) {
     const vars: Record<string, string> = { ...r.vars, who: personOf(r.who), ...(r.by ? { by: personOf(r.by) } : {}) };
     if (r.key === 'det_ci') vars.verdict = t(`ci_${r.vars.verdict}` as Key);
     if (r.key === 'det_opened_from') vars.title = quote(r.vars.title);
+    if (r.key === 'det_relay_go') vars.giver = personOf(r.vars.giver);
     return h('li', { class: `det-ev tone-${r.tone}` }, h('span', { class: 'det-t' }, hhmm(r.at)), h('span', { class: 'det-dot' }),
       h('span', { class: 'det-x' }, t(r.key, vars), r.end ? h('small', {}, `${hhmm(r.end)} · ${duration(r.end - r.at)}`) : null));
   };
@@ -3615,13 +3628,14 @@ function draw() {
   modShown = shownMod;
   const mid = pin && S.sel && v.kind === 'applets' ? keyed(ap().pinConv(v.id, pin, conv(), back), `v:${routeOf(v, S.sel)}`) : keyed(mv ? modView(mv.kind).el(mv.id) : v.kind === 'overview' ? overview(v.id) : v.kind === 'metrics' ? mx().el(v.id) : v.kind === 'lineage' ? lin().el(v.id) : v.kind === 'radar' ? rd().el(v.id) : v.kind === 'applets' ? ap().appletsView(v.id) : v.kind === 'exchanges' ? ex().el(v.id) : v.kind === 'workflow' ? wf().el(v.id) : v.kind === 'settings' || v.kind === 'newspace' ? st().el() : v.kind === 'platform' ? pf().page(v.tab ?? 'requests', v.item) : list(), paneKey);
   if (S.above !== paneKey) S.above = '';
-  if (isList) { if (newAbove(seenCards, cardsOf(mid), firstSeen)) S.above = paneKey; listPill(mid, paneKey); }
+  // Not in Closed: a week unfolded or an older page there adds cards above what is read, nothing new (closedview.ts).
+  if (isList && v.kind !== 'closed') { if (newAbove(seenCards, cardsOf(mid), firstSeen)) S.above = paneKey; listPill(mid, paneKey); }
   // Narrow screens (style.css @media): one pane at a time (`pane-*`), sidebar as a drawer over a scrim.
   // An open document (client/src/documentsview.ts) takes the info's column, topics included.
   const docPane = isList && S.sel && S.threads.has(S.sel) ? docs().pane(S.sel) : null;
   const infoOf = isList && S.info && S.sel && !docPane ? S.threads.get(S.sel) : undefined, info = infoOf && infoOf.kind !== 'topic' ? infoOf : null;
   // Lounge without a selection: the feed alone (full width above 700 px, the list pane on a phone), no right pane.
-  const right = isList && !(v.kind === 'lounge' && !S.sel);
+  const right = isList && loungeLayout(v, S.sel) !== 'lounge-full';
   // Resizable columns (client/src/panes.ts): a grip per column edge, widths as CSS variables on <html>.
   const cols: PaneLayout = { lounge: loungeLayout(v, S.sel), list: isList, info: !!info };
   const ch = patch(app, h('div', { class: pin ? 'shell pinapp' : `shell pane-${paneOf(isList, S.sel)} ${cols.lounge} ${S.drawer ? 'drawer' : ''} ${info || docPane ? 'info' : ''} ${docPane ? 'docopen' : ''}` },
@@ -3656,6 +3670,7 @@ function draw() {
   if (fsc?.clientHeight && atBottom(fsc.scrollTop, fsc.scrollHeight, fsc.clientHeight)) fabRefresh(fsc);
   if (fsc) fabArrow(fsc);
   keepBottoms(app);
+  if (v.kind === 'closed') cl().after(app); else if (CL) CL.left();
   watchMore();
   watchOlder();
   rc().watch();

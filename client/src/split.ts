@@ -5,8 +5,10 @@
 type View = { kind: string; id?: string };
 export type LoungeLayout = '' | 'lounge-full' | 'lounge-split';
 
-/** Shell class of the Lounge (style.css applies it above 700 px only): the feed alone, or feed + side pane. */
+/** Shell class of the Lounge (style.css applies it above 700 px only): the feed alone, or feed + side pane. Closed
+ *  without a selection takes the whole width too (its timeline next to the list); with one, the usual list column. */
 export function loungeLayout(v: View, sel: string | null): LoungeLayout {
+  if (v.kind === 'closed') return sel ? '' : 'lounge-full';
   return v.kind !== 'lounge' ? '' : sel ? 'lounge-split' : 'lounge-full';
 }
 

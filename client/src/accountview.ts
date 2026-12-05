@@ -14,6 +14,8 @@ export const accountTabs = (agents: boolean): AccountTab[] => ACCOUNT_TABS.filte
 type Kit = Pick<UiKit, 'h' | 't' | 'icon' | 'render' | 'personName'>;
 export interface AccountDeps {
   me(): string;
+  /** My sign-in address (tokens.ts `loginOf`): the name shown while I have no space, null = unknown. */
+  login(): string | null;
   role(): string;
   /** My avatar (photo or coloured initial). */
   avatar(): HTMLElement;
@@ -62,10 +64,11 @@ export function accountModule(k: Kit, d: AccountDeps) {
   // Escape closes it wherever the focus is, unless a dialog above it (the notification trace) took the key.
   document.addEventListener('keydown', e => { if (open && e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); close(); } });
 
-  /** The foot's row: avatar, name, function; one button. */
+  /** The foot's row: avatar, name, function; one button. Always opens: an account with no space yet (no name, the hub
+   *  keeps names per space) still reaches its preferences and Log out, its sign-in address standing for the name. */
   function foot(): HTMLElement {
-    const name = k.personName(d.me()), role = d.role();
-    return h('button', { class: 'me-row', type: 'button', 'data-k': 'acct-open', title: t('acct_title'), 'aria-haspopup': 'dialog', disabled: !name, onclick: () => show() },
+    const name = k.personName(d.me()) ?? d.login(), role = d.role();
+    return h('button', { class: 'me-row', type: 'button', 'data-k': 'acct-open', title: t('acct_title'), 'aria-haspopup': 'dialog', onclick: () => show() },
       d.avatar(),
       h('span', { class: 'me-who' }, h('span', { class: 'me-name' }, name ?? '…'), role ? h('span', { class: 'me-role' }, role) : null));
   }

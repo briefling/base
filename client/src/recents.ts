@@ -170,6 +170,12 @@ export function recentsFlat(all: Iterable<PublicThread>, space: string | undefin
  *  turns whatever their state and the filter, the branches holding one of my turns first, each group keeping its
  *  activity order. Same rows as the pane, so the view draws them the same way. A space I muted (`muted`,
  *  client/src/mute.ts) only brings my turns. */
+/** Now for an account with no space at all: 'create' = it may create its first space (global admin, validated account
+ *  under its quota), 'wait' = its validation is pending (or nobody opened a space to it yet); null = it has a space, or
+ *  the hub has not answered yet (no flash of the wrong message during the connection). */
+export const nowFirst = (spaces: readonly unknown[] | null, mayCreate: boolean): 'create' | 'wait' | null =>
+  !spaces || spaces.length ? null : mayCreate ? 'create' : 'wait';
+
 export function nowTree(all: Iterable<PublicThread>, o: Pick<RecentsOpts, 'unread' | 'active' | 'mine'> & Partial<Pick<RecentsOpts, 'filter' | 'q'>>,
   mine: (f: PublicThread) => boolean, muted?: ReadonlySet<string>): RecentRow[] {
   const filter = o.filter ?? 'active';

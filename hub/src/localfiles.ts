@@ -189,7 +189,12 @@ export function diskFiles(dir: string, base: string, key: string, now: () => num
       const p = path(k), s = keys ? sealer(keys, k) : null;
       let out: ReturnType<typeof createWriteStream> | null = null, total = 0;
       const start = async () => {
-        if (!out) { await mkdir(dirname(p), { recursive: true }); out = createWriteStream(`${p}.part`); if (s) await put1(out, MAGIC) }
+        if (!out) {
+          await mkdir(dirname(p), { recursive: true }); out = createWriteStream(`${p}.part`);
+          // The stream opens its file asynchronously: wait for it, so the `.part` exists once a write returned.
+          const o = out; await new Promise<void>((ok, ko) => { o.once('open', () => ok()); o.once('error', ko) });
+          if (s) await put1(out, MAGIC);
+        }
         return out;
       };
       const put1 = (o: NonNullable<typeof out>, b: Uint8Array) => o.write(b) ? Promise.resolve() : new Promise<void>(r => o.once('drain', () => r()));

@@ -57,6 +57,27 @@ export function askAnswerText(items: readonly AskItem[], picks: readonly AskPick
   return lines.join('\n');
 }
 
+/** One-line gist of a question on its folded card: the first line of its first code block (an approval's command),
+ *  else its first non-empty line without the Markdown marks. */
+export function askGist(text: string): { code: string } | { text: string } {
+  const fence = (l: string) => /^\s*(`{3,}|~{3,})/.test(l), lines = text.split('\n'), at = lines.findIndex(fence);
+  const body = at < 0 ? [] : lines.slice(at + 1), end = body.findIndex(fence);
+  const c = (end < 0 ? body : body.slice(0, end)).find(l => l.trim());
+  if (c) return { code: c.trim() };
+  return { text: (text.split('\n').find(x => x.trim()) ?? '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim() };
+}
+
+/** A point of an answered « To decide » card: its question, the value kept, each choice with `on` for the one kept,
+ *  and `other` when the value is none of them (an « Other » typed by hand). */
+export interface DecideRow { q: string; got: string | null; options: { text: string; on: boolean }[]; other: string | null }
+export function decideRows(items: readonly AskItem[], answer: string): DecideRow[] {
+  const got = askAnswered(items, answer);
+  return items.map((it, i) => {
+    const g = got[i], c = g === null ? null : askChoice(it.options, g);
+    return { q: it.q, got: g, options: it.options.map((o, j) => ({ text: o, on: !!c && 'index' in c && c.index === j })), other: c && 'free' in c ? c.free : null };
+  });
+}
+
 /** Per point, the answer's value (its line « label → value »), or null when the answer has no line for it. */
 export function askAnswered(items: readonly AskItem[], answer: string): (string | null)[] {
   const lines = answer.split('\n');

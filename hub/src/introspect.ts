@@ -48,6 +48,12 @@ export async function introspect(deps: Deps, inst: Instance, cur: StoredThread, 
       const s = await deps.store.getSummary(x.id);
       const row: IntrospectThread = { id: x.id, kind: x.kind ?? 'thread', title: x.title, owner: x.owner, state: x.state, updatedAt: x.updatedAt };
       for (const k of ['author', 'from', 'archived', 'outcome', 'usage'] as const) if (x[k] !== undefined) (row as any)[k] = x[k];
+      // What `propose_thread` `after` may name (hub/src/after.ts): its open « Make it a thread? » card, what it waits for.
+      // Only an unfinished conversation can hold either (Your turn, Running, Waiting): no read for the others.
+      const full = ['you', 'run', 'wait'].includes(x.state) ? await deps.store.getThread(x.id) : null;
+      if (full?.after?.length) row.after = full.after.map(d => ({ id: d.id, title: d.title, state: d.state }));
+      const pc = full?.facts.pendingCard ? await deps.store.getMessage(full.id, full.facts.pendingCard) : null;
+      if (pc?.type === 'propose' && pc.propose?.status === 'open' && !pc.propose.space && !pc.propose.topic) row.card = { title: pc.propose.title };
       if (s) row.summary = { status: s.status, decisions: s.decisions, next_steps: s.next_steps, waiting_on: s.waiting_on };
       return row;
     });

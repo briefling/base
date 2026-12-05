@@ -12,6 +12,7 @@ import { hasKey, lang } from './i18n.ts';
 import { on, cur } from './patch.ts';
 import { voiceAction, voiceAgent } from './preview.ts';
 import { bump, mentionedIds, parseRecent, rankPeople, recentKey } from './recent.ts';
+import { ALL, offersAll } from '../../protocol/everyone.ts';
 import { recorder } from './recorder.ts';
 import { opensViewer } from './viewer.ts';
 import { STRIP_MIN } from './imagestrip.ts';
@@ -21,7 +22,7 @@ import { sentVoice } from './voicemode.ts';
 import type { UiKit } from './modules.ts';
 
 /** The part of main.ts' app state the autocompletion and the attachments read or write. */
-export interface AttachShared { me: string; err: string; people: Map<string, Person[]> }
+export interface AttachShared { me: string; err: string; people: Map<string, Person[]>; trusted: Set<string> }
 export interface AttachDeps {
   rand(): string;
   avatarClass(a: Message['author']): string;
@@ -33,8 +34,9 @@ export interface AttachDeps {
   openViewer(thread: string, fid: string): void;
   /** Re-sticks a tracked scroller that was at the bottom before a late growth; false if the scroller is not tracked. */
   keepAtEnd(el: Element): boolean;
-  /** Voice mode (client/src/voicemodeview.ts): the mic tap unlocks the audio outputs, its note may turn the mode on. */
-  unlock(): void;
+  /** Voice mode (client/src/voicemodeview.ts): the mic tap stops a reading (`play` false), the tap that sends the
+   *  note unlocks the audio outputs (the reply read aloud); the note may turn the mode on. */
+  unlock(play?: boolean): void;
 }
 
 export function attachmentsModule(k: UiKit, S: AttachShared, d: AttachDeps) {
@@ -56,7 +58,9 @@ export function attachmentsModule(k: UiKit, S: AttachShared, d: AttachDeps) {
       const ta = T();
       const q = MENTION_RE.exec(ta.value.slice(0, ta.selectionStart ?? 0));
       if (!q) return null;
-      const list = rankPeople(S.people.get(space) ?? [], q[2], recentOf(space), S.me);
+      // « @all » first for a lead (protocol/everyone.ts; the hub decides, this is only the shortcut).
+      const all: Person[] = offersAll(q[2], S.trusted.has(space)) ? [{ id: `@${ALL}`, name: ALL, kind: 'human' }] : [];
+      const list = [...all, ...rankPeople(S.people.get(space) ?? [], q[2], recentOf(space), S.me)];
       return list.length ? { q: q[2], list } : null;
     };
     const draw = () => {
@@ -70,6 +74,7 @@ export function attachmentsModule(k: UiKit, S: AttachShared, d: AttachDeps) {
         onmousedown: (e: Event) => { e.preventDefault(); pick(p); },
       }, h('span', { class: `avatar sm ${avatarClass({ kind: p.kind, id: p.id })}`, 'aria-hidden': 'true' }, face(p.avatar ?? '', p.name)),
         h('span', { class: 'sug-name' }, p.name), p.kind === 'agent' ? h('span', { class: 'sug-tag' }, t('sug_agent')) : null,
+        p.id === `@${ALL}` ? h('span', { class: 'sug-role' }, t('sug_all')) : null,
         p.role ? h('span', { class: 'sug-role' }, p.role) : null)));
     };
     const pick = (p: Person) => {
@@ -96,7 +101,7 @@ export function attachmentsModule(k: UiKit, S: AttachShared, d: AttachDeps) {
   }
 
   // ---------------------------------------------------------------- attachments
-  const { rec, recStart, recStop } = recorder(k, S, { addFiles, sendReady });
+  const { rec, recStart, recStop } = recorder(k, S, { addFiles, sendReady, dropSend: (key: string) => { sendWait.delete(key); } });
   // Direct upload browser -> S3 with a form presigned by the hub (type and size enforced). The hub never sees the bytes.
   const MAX_COUNT = 10;
   /** `pasted`: the text of a long paste turned into this file (client/src/paste.ts), offered back as text. */
@@ -154,11 +159,11 @@ export function attachmentsModule(k: UiKit, S: AttachShared, d: AttachDeps) {
   const VR_KEY = 'briefling.voiceReply';
   const voiceReplyOn = () => { try { return localStorage.getItem(VR_KEY) === '1'; } catch { return false; } };
   const setVoiceReply = (on: boolean) => { try { if (on) localStorage.setItem(VR_KEY, '1'); else localStorage.removeItem(VR_KEY); } catch { /* private mode */ } };
-  const recording = (key: string) => rec.mr !== null && rec.key === key;
+  const recording = (key: string) => rec.on && rec.key === key;
   const uploading = (key: string) => (pendings.get(key) ?? []).some(p => p.status === 'up');
   function msgText(ta: HTMLTextAreaElement, att: ReturnType<typeof attachments>, go: () => void) {
     if (sendWait.has(att.key)) return '';
-    if (recording(att.key) || uploading(att.key)) { sendWait.set(att.key, go); S.err = ''; recStop(false); render(); return ''; }
+    if (recording(att.key) || uploading(att.key)) { if (recording(att.key)) d.unlock(); sendWait.set(att.key, go); S.err = ''; recStop(false); render(); return ''; }
     const text = ta.value.trim() || (att.payload().files ? ' ' : '');
     if (text) S.err = '';
     return text;
@@ -180,12 +185,15 @@ export function attachmentsModule(k: UiKit, S: AttachShared, d: AttachDeps) {
    * the gesture) drops a held recording. A keyboard click (detail 0) only opens the panel.
    */
   function holdToTalk(key: string, space: string, send: () => void) {
-    if (rec.mr) return;
+    if (rec.on) return;
     const t0 = Date.now();
-    d.unlock(); void recStart(key, space);
+    d.unlock(false); void recStart(key, space);
     const end = (e: Event) => {
       window.removeEventListener('pointerup', end); window.removeEventListener('pointercancel', end);
-      if (Date.now() - t0 < HOLD_MS) return;
+      // A hold counts once the recorder has RUN for HOLD_MS: the mic can take seconds to come (Bluetooth), and a finger
+      // held through « Preparing the mic… » then lifted as the time shows sent a 40 ms take (car trace: nothing kept,
+      // « Microphone unavailable »). Released sooner: a tap, the panel stays.
+      if (Date.now() - t0 < HOLD_MS || !rec.mr || Date.now() - rec.start < HOLD_MS) return;
       if (e.type === 'pointercancel') recStop(true); else send();
     };
     window.addEventListener('pointerup', end); window.addEventListener('pointercancel', end);
@@ -216,7 +224,7 @@ export function attachmentsModule(k: UiKit, S: AttachShared, d: AttachDeps) {
       h('span', { class: 'att-meta' }, p.status === 'up' ? t('att_uploading') : p.status === 'err' ? p.err! : fmtSize(p.file.size)),
       p.pasted !== undefined ? h('button', { class: 'att-unpaste', type: 'button', onclick: () => unpaste(p) }, t('att_unpaste')) : null,
       h('button', { class: 'att-x', title: t('remove'), 'aria-label': t('remove'), onclick: () => remove(p) }, '×')))) : null;
-    const recHere = rec.mr !== null && rec.key === key;
+    const recHere = rec.on && rec.key === key;
     // Recording panel above the field (a real voice mode, no red button next to the field): a big mic,
     // live level bars (moved in place by the recorder), the time (ticked in place), « Reply by voice », Cancel. Sending is
     // the composer's own Send below (a second Send in the panel was a duplicate).
@@ -224,7 +232,10 @@ export function attachmentsModule(k: UiKit, S: AttachShared, d: AttachDeps) {
       h('div', { class: 'rec-row' },
         h('span', { class: 'rec-mic', 'aria-hidden': 'true' }, icon('mic', 22) as unknown as Node),
         h('span', { class: 'rec-lvl', 'aria-hidden': 'true' }, ...Array.from({ length: LIVE_BARS }, () => h('i', {}))),
-        h('span', { class: 'rec-time', 'aria-label': t('recording') }, fmtDur((Date.now() - rec.start) / 1000))),
+        // Until the recorder really runs (the mic can take seconds to come, Bluetooth in a car): no time, « Preparing
+        // the mic… », so nothing is said into a recording that has not started.
+        rec.mr ? h('span', { class: 'rec-time', 'aria-label': t('recording') }, fmtDur((Date.now() - rec.start) / 1000))
+          : h('span', { class: 'rec-time rec-prep' }, t('rec_preparing'))),
       h('div', { class: 'rec-row' },
         h('label', { class: 'rec-vr' }, h('input', { type: 'checkbox', checked: voiceReplyOn(), 'data-k': `rec-vr:${key}`,
           onchange: (e: Event) => setVoiceReply((e.target as HTMLInputElement).checked) }), t('rec_voice_reply')),
@@ -235,10 +246,10 @@ export function attachmentsModule(k: UiKit, S: AttachShared, d: AttachDeps) {
       chips: recPanel || chips ? h('div', {}, recPanel, chips) : null,
       /** Attach + the mic. The mic opens the recording panel; the composer's Send then stops the recording, attaches
        *  it and posts once uploaded (msgText). A lead's voice note then has the reply read aloud
-       *  (client/src/voicemodeview.ts); the mic tap unlocks the audio outputs and stops a reading. */
+       *  (client/src/voicemodeview.ts); the mic tap stops a reading, the send unlocks the audio outputs. */
       clip: (send: () => void) => h('span', { class: 'att-btns' }, input, iconBtn('paperclip', t('attach'), () => cur(input).click()),
-        !canRec || recHere ? null : iconBtn('mic', t('record'), (e: Event) => { if ((e as MouseEvent).detail === 0) { d.unlock(); recStart(key, space); } }, {
-          class: 'btn ic rec-go', disabled: !!rec.mr, 'data-k': `rec-go:${key}`, oncontextmenu: (e: Event) => e.preventDefault(),
+        !canRec || recHere ? null : iconBtn('mic', t('record'), (e: Event) => { if ((e as MouseEvent).detail === 0) { d.unlock(false); recStart(key, space); } }, {
+          class: 'btn ic rec-go', disabled: rec.on, 'data-k': `rec-go:${key}`, oncontextmenu: (e: Event) => e.preventDefault(),
           onpointerdown: (e: PointerEvent) => { if (e.button === 0) holdToTalk(key, space, send); } })),
       key,
       drop: {

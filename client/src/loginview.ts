@@ -13,8 +13,6 @@ export interface LoginShared { me: string; drawer: boolean }
 export interface LoginDeps {
   idp: Idp;
   rand(): string;
-  /** The Cognito Managed Login page (fallback link of the sign-in screen). */
-  hostedLogin(): Promise<never>;
   saveTokens(t: Tokens): void;
   /** Boot state (client/src/boot.ts): the splash and its timeouts. */
   B: Boot;
@@ -32,8 +30,8 @@ export interface LoginDeps {
 }
 
 export function loginModule(k: UiKit, S: LoginShared, d: LoginDeps) {
-  const { h, icon, t, render, errText, send, personAvatar, personName } = k;
-  const { idp, rand, hostedLogin, saveTokens, B, stopBoot, themeSwitch, langBtn, personRole, avatarField, pickAvatar } = d;
+  const { h, t, render, errText, send, personAvatar, personName } = k;
+  const { idp, rand, saveTokens, B, stopBoot, themeSwitch, langBtn, personRole, avatarField, pickAvatar } = d;
   // Sign-in screen: shown instead of the app (render()) while `L` is set, i.e. no valid session. Steps: sign in, choose a
   // password (invitation: temporary password), forgot password (code by mail), new password with that code.
   type LoginStep = 'signin' | 'newpw' | 'forgot' | 'reset';
@@ -106,7 +104,7 @@ export function loginModule(k: UiKit, S: LoginShared, d: LoginDeps) {
       h('div', { class: 'sp-hint' }, t('login_pw_rule', { n: PW_MIN }))];
     const step = {
       signin: { title: t('login_title'), hint: '', go: 'login_submit' as Key, fields: [field('user', t('login_user'), 'text', 'username', { inputmode: 'email' }), field('pw', t('login_password'), 'password', 'current-password')],
-        links: [link(t('login_forgot_link'), () => loginGo('forgot')), link(t('login_hosted'), () => { hostedLogin(); })] },
+        links: [link(t('login_forgot_link'), () => loginGo('forgot'))] },
       newpw: { title: t('login_new_title'), hint: t('login_new_hint'), go: 'login_new_submit' as Key, fields: [hiddenUser, ...newPw],
         links: [link(t('login_back'), () => loginGo('signin'))] },
       forgot: { title: t('login_forgot_title'), hint: t('login_forgot_hint'), go: 'login_send_code' as Key, fields: [field('user', t('login_user'), 'text', 'username', { inputmode: 'email' })],
@@ -114,13 +112,17 @@ export function loginModule(k: UiKit, S: LoginShared, d: LoginDeps) {
       reset: { title: t('login_reset_title'), hint: '', go: 'login_reset_submit' as Key, fields: [hiddenUser, field('code', t('login_code'), 'text', 'one-time-code', { inputmode: 'numeric', maxlength: 12 }), ...newPw],
         links: [link(t('login_resend'), loginResend), link(t('login_back'), () => loginGo('signin'))] },
     }[f.step];
-    const cup = icon('coffee', 44); cup.setAttribute('stroke-width', '1.3');
+    // Background: the Lounge's cups and bulbs (--tex-cups, light and dark). Brand above the card: the app icon (the
+    // favicon, a local file: CSP img-src 'self'), relative so a server under a path finds it too, and the word mark.
     return h('div', { class: 'login', 'data-k': 'login' },
       h('div', { class: 'login-top' }, themeSwitch(), langBtn()),
+      h('div', { class: 'login-brand' },
+        h('img', { class: 'login-logo', src: 'favicon.svg', alt: '', width: '64', height: '64', draggable: 'false' }),
+        h('div', { class: 'word', 'aria-label': 'briefling' }, 'brief', h('span', {}, 'ling')),
+        h('p', { class: 'login-tag' }, t('login_tagline'))),
       // One form per step (key): the browser and password managers see a fresh form, no value carried across steps.
       // novalidate: our own messages (the app's look), not the browser's bubbles.
       h('form', { class: 'login-card', 'data-k': `lg-${f.step}`, novalidate: true, onsubmit: loginSubmit },
-        h('div', { class: 'login-brand', 'aria-hidden': 'true' }, cup as unknown as Node, h('div', { class: 'word' }, 'brief', h('span', {}, 'ling'))),
         h('h1', {}, step.title),
         step.hint ? h('p', { class: 'sp-hint' }, step.hint) : null,
         f.note ? h('div', { class: 'login-note', role: 'status' }, t(f.note.k, { dest: f.note.dest ?? '' })) : null,

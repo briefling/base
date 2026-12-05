@@ -31,3 +31,14 @@ export function frameKind(f: unknown): string {
 export function bodyKind(body: string): string {
   try { return frameKind(JSON.parse(body)); } catch { return '?'; }
 }
+
+const SPACE = /^[A-Za-z0-9_-]{1,64}$/;
+/** Error frame for a frame the hub failed to handle. A reply over API Gateway's 128 KB is a 413 the AWS SDK only knows as
+ *  `UnknownError` (its `$metadata.httpStatusCode`): `too_large`, else `internal`. A failed `sync` names its space, so the
+ *  client shows that space as not loaded instead of an empty one (the space is echoed from the body, never trusted). */
+export function failedFrame(body: string, e: unknown): { v: 2; type: 'error'; code: string; space?: string } {
+  const code = (e as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 413 ? 'too_large' : 'internal';
+  let space: unknown;
+  try { const f = JSON.parse(body); if (f?.type === 'sync') space = f.space; } catch { /* no space */ }
+  return { v: 2, type: 'error', code, ...(typeof space === 'string' && SPACE.test(space) ? { space } : {}) };
+}

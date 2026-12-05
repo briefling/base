@@ -35,7 +35,7 @@ import { openOidc, oidcFromEnv, type OidcConfig } from './oidc.ts';
 import { diskFiles, diskSite } from './localfiles.ts';
 import { openSchedules } from './localsched.ts';
 import { fireSchedule } from './fire.ts';
-import { bodyKind } from './throttle.ts';
+import { bodyKind, failedFrame } from './throttle.ts';
 import { LocalAgents, scan, BRIDGE_FROM, BRIDGE_TAG, CANDIDATES, type ModelPorts, type Scan } from './localagents.ts';
 import { createHash, createHmac } from 'node:crypto';
 import { makeUpdater, type InstallMode, type Updater } from './update.ts';
@@ -379,7 +379,7 @@ export async function startServer(o: ServerOpts): Promise<Running> {
       const body = binary ? '' : data.toString();
       try { await handle(deps, connId, who, body) } catch (e) {
         log(`handle_failed ${bodyKind(body)} ${(e as Error)?.name} ${(e as Error)?.message?.slice(0, 200)}`);
-        await sender.send(connId, { v: 2, type: 'error', code: 'internal' });
+        await sender.send(connId, failedFrame(body, e));
       }
     });
     ws.on('close', async () => {

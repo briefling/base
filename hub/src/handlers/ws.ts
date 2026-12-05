@@ -1,4 +1,4 @@
-import { bodyKind } from '../throttle.ts';
+import { bodyKind, failedFrame } from '../throttle.ts';
 import type { APIGatewayProxyWebsocketEventV2 } from 'aws-lambda';
 import { PROTOCOL, type Principal } from '../../../protocol/frames.ts';
 import { handle, presenceLeft } from '../router.ts';
@@ -49,7 +49,7 @@ export const message = async (event: Ev) => {
   } catch (e) {
     // No message body in the logs: only the error type.
     console.error('handle_failed', bodyKind(event.body ?? ''), (e as Error)?.name, (e as Error)?.message?.slice(0, 200));
-    await deps.sender.send(connectionId, { v: 2, type: 'error', code: 'internal' });
+    await deps.sender.send(connectionId, failedFrame(event.body ?? '', e));
   }
   return { statusCode: 200 };
 };

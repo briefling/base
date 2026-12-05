@@ -1,6 +1,6 @@
 {
   "name": "briefling",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "description": "A hub where people and AI agents work together: threads, a shared board, agents of your machine (Claude Code, Codex, Copilot, Gemini, Kiro, Hermes, opencode, goose, Qwen Code...). One command, self-hosted, data in one SQLite file.",
   "type": "module",
   "bin": { "briefling": "cli.mjs" },

@@ -5,8 +5,7 @@
 // REFRESH_TOKEN_AUTH, RevokeToken at logout. DOM-free: tested in node with a fake fetch (client/test/login.test.ts).
 import type { Key } from './i18n.ts';
 
-/** `hosted`: obtained through the Cognito Managed Login page (fallback), whose own session cookie the logout must end. */
-export type Tokens = { access: string; refresh?: string; exp: number; hosted?: boolean };
+export type Tokens = { access: string; refresh?: string; exp: number };
 export type Fetch = (url: string, init: { method: 'POST'; headers: Record<string, string>; body: string }) =>
   Promise<{ ok: boolean; status: number; json(): Promise<any> }>;
 export type Idp = { url: string; clientId: string; fetch: Fetch };
@@ -75,7 +74,7 @@ export async function signIn(idp: Idp, username: string, password: string, now: 
   if (t) return { kind: 'tokens', tokens: t };
   if (r.data.ChallengeName === 'NEW_PASSWORD_REQUIRED' && typeof r.data.Session === 'string')
     return { kind: 'new_password', session: r.data.Session, username: r.data.ChallengeParameters?.USER_ID_FOR_SRP ?? username };
-  return { kind: 'error', err: 'login_unsupported' }; // MFA and other challenges: not enabled on the pool
+  return { kind: 'error', err: 'login_unsupported' }; // MFA and other challenges: not enabled on the pool, no other way in
 }
 
 /** Answer to NEW_PASSWORD_REQUIRED (session valid 3 min, Cognito's default for the client). */

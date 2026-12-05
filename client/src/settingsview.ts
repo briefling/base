@@ -5,7 +5,8 @@
 // error line, directory); the Lounge's « Draft with the agent » panel, the memory import and the workflow summary come
 // from main.ts as callbacks.
 import type { ActionLock, AgentInvite, AgentPlugin, DirectoryPerson, Driver, EmailInvite, FlowPilot, HubFrame, Message, Parallel, PublicThread, SpaceInfo, SpaceSettings } from '../../protocol/frames.ts';
-import { FLOW_SWITCH_TTL_MS, MAX_EMAIL, normEmail } from '../../protocol/frames.ts';
+import { FLOW_SWITCH_TTL_MS, MAX_EMAIL, MAX_NAME, normEmail, validName } from '../../protocol/frames.ts';
+import { nameFromLogin } from './tokens.ts';
 import { CORRESPONDENTS_MAX, CORRESPONDENT_ROLES, correspondentLabel, type Correspondent, type ExchangeConfig } from '../../protocol/exchanges.ts';
 import { MEMORY_BATCH_MINUTES, MEMORY_BATCH_N, MEMORY_COMPACT_N, TAG_MAX_BOUNDS, MEMORY_COMPACT_WORDS, agentReviews, radarAgents, visibleAgents, type MemoryMode } from '../../protocol/memory.ts';
 import { MODULES, PRESET_NAMES, presetOf, type Preset } from '../../protocol/modules.ts';
@@ -34,7 +35,7 @@ const b64url = (b: Uint8Array) => btoa(String.fromCharCode(...b)).replace(/\+/g,
 const newCid = () => b64url(crypto.getRandomValues(new Uint8Array(32))).slice(0, 20); // same ids as main.ts' rand()
 
 /** Admin data of the Settings (`admin.spaces`): read again on every entry in an admin page. */
-export interface AdminData { spaces: SpaceSettings[]; people: DirectoryPerson[]; agents: string[]; owned: string[]; invites: AgentInvite[]; plugins: Record<string, AgentPlugin>; emailInvites: EmailInvite[] }
+export interface AdminData { spaces: SpaceSettings[]; people: DirectoryPerson[]; agents: string[]; owned: string[]; invites: AgentInvite[]; plugins: Record<string, AgentPlugin>; emailInvites: EmailInvite[]; myName?: string }
 /** The part of main.ts' app state the Settings read and write. */
 export interface SettingsShared {
   me: string;
@@ -68,6 +69,9 @@ export interface SettingsDeps {
   whenShort(ms: number): string;
   /** Opens the profile dialog on an invitee who never signed in (client/src/loginview.ts). */
   openMember(p: DirectoryPerson): void;
+  /** My name as the hub knows it (null = a new account, no space yet) and my sign-in address (tokens.ts loginOf). */
+  myName(): string | null;
+  myLogin(): string | null;
   /** Standalone server only: the agents of this machine (client/src/machineview.ts), under « Invite an agent ». */
   machine?: (space: string) => HTMLElement;
   /** « GitLab » of the Work tab (client/src/gitlabview.ts): saves on its own. */
@@ -115,6 +119,8 @@ export function settingsModule(kit: UiKit, S: SettingsShared, d: SettingsDeps): 
   // (sent with the next save of its space), the pilots of the board-driven spaces.
   const P = {
     form: null as SpaceForm | null, formKey: '',
+    // « Your name » of the new-space form, while the hub knows no name for me (null = not asked): sent as `myName`
+    myName: null as string | null,
     saving: '', notice: '',
     aboutCard: null as { space: string; thread: string; msg: string } | null,
     pilots: new Map<string, FlowPilot[]>(),
@@ -563,7 +569,10 @@ export function settingsModule(kit: UiKit, S: SettingsShared, d: SettingsDeps): 
     if (!S.adm) return shell(head(creating ? t('new_space') : t('settings_title', { space: spaceName(v.kind === 'settings' ? v.id : '') }), ''), h('div', { class: 'blank' }, t('ex_loading')));
     if (!creating && !cur) return shell(head(t('settings'), ''), h('div', { class: 'blank' }, t('space_not_found')));
     const key = creating ? 'new' : cur!.id;
-    if (!P.form || P.formKey !== key) { P.form = creating ? newForm(S.me, S.adm.owned) : formOf(cur!); P.formKey = key; }
+    if (!P.form || P.formKey !== key) {
+      P.form = creating ? newForm(S.me, S.adm.owned) : formOf(cur!); P.formKey = key;
+      P.myName = creating && !d.myName() ? S.adm.myName ?? nameFromLogin(d.myLogin()) : null;
+    }
     // Draft applied from a Lounge card: into the brief field only; the admin reviews and saves (the usual space.save).
     if (!creating && S.aboutApply?.space === cur!.id) {
       const d = S.aboutApply; S.aboutApply = null;
@@ -590,9 +599,11 @@ export function settingsModule(kit: UiKit, S: SettingsShared, d: SettingsDeps): 
     about.value = f.about;
     const save = () => {
       if (err) { S.err = err; render(); return; }
+      if (creating && P.myName !== null && !validName(P.myName)) { S.err = t('err_bad_name'); render(); return; }
       const cid = newCid();
       const card = P.aboutCard?.space === P.form!.id ? { thread: P.aboutCard.thread, msg: P.aboutCard.msg } : null;
-      if (send({ ...payload(P.form!, cid), ...(card ? { aboutCard: card } : {}) })) { P.saving = cid; S.err = ''; render(); }
+      const mine = creating && P.myName !== null ? { myName: validName(P.myName)! } : {};
+      if (send({ ...payload(P.form!, cid), ...(card ? { aboutCard: card } : {}), ...mine })) { P.saving = cid; S.err = ''; render(); }
     };
     const archive = (s: SpaceSettings, on: boolean) => {
       if (on && !confirm(t('archive_confirm', { name: quote(s.name) }))) return;
@@ -727,6 +738,9 @@ export function settingsModule(kit: UiKit, S: SettingsShared, d: SettingsDeps): 
           h('div', { class: 'sp-grid' },
             field(t('name'), null, name),
             creating ? field(t('id'), t('id_hint'), idIn!) : null),
+          // A new account: the hub has no name for me yet, asked here (prefilled: pilot request, else the address).
+          P.myName !== null ? field(t('your_name'), t('your_name_hint'), h('input', { value: P.myName, maxlength: MAX_NAME, 'data-k': 'sp-my-name', 'aria-label': t('your_name'), autocomplete: 'name',
+            oninput: (e: Event) => { P.myName = (e.target as HTMLInputElement).value; S.err = ''; } })) : null,
           // Icon (client/src/spaceiconview.ts): the saved one comes with the space list, not with the settings.
           iconSection(kit, { saved: creating ? '' : S.spaces?.find(s => s.id === cur!.id)?.icon ?? '', value: f.icon,
             set: v => set({ ...P.form!, icon: v }), err: e => { S.err = e; render(); }, disabled: !!P.saving }),
@@ -784,7 +798,7 @@ export function settingsModule(kit: UiKit, S: SettingsShared, d: SettingsDeps): 
 
   function frame(f: HubFrame): boolean {
     // Clean form follows the fresh data (dirty judged against the OLD settings: against the new ones it always differs).
-    if (f.type === 'admin.spaces') { const keep = dirty(); S.adm = { spaces: f.spaces, people: f.people, agents: f.agents, owned: f.owned ?? [], invites: f.invites ?? [], plugins: f.plugins ?? {}, emailInvites: f.emailInvites ?? [] }; if (P.form && P.formKey !== 'new' && !keep) P.form = null; }
+    if (f.type === 'admin.spaces') { const keep = dirty(); S.adm = { spaces: f.spaces, people: f.people, agents: f.agents, owned: f.owned ?? [], invites: f.invites ?? [], plugins: f.plugins ?? {}, emailInvites: f.emailInvites ?? [], ...(f.myName ? { myName: f.myName } : {}) }; if (P.form && P.formKey !== 'new' && !keep) P.form = null; }
     else if (f.type === 'space.saved') { onSpaceSaved(f); }
     else if (f.type === 'space.invited') { onInvited(f); }
     else if (f.type === 'agent.invited' || f.type === 'agent.invites' || f.type === 'agent.removed') { onAgentFrame(f); }

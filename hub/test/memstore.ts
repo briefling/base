@@ -9,7 +9,7 @@ import type { StoredPush } from '../src/push.ts';
 import { NOTIF_TTL_MS, type NotifRow } from '../../protocol/notiflog.ts';
 import { approvedColumn, workColumns } from '../../protocol/flowteam.ts';
 
-const LISTED = ['id', 'space', 'kind', 'from', 'title', 'author', 'owner', 'state', 'archived', 'outcome', 'usage', 'updatedAt', 'version', 'tags', 'heading', 'access'];
+const LISTED = ['id', 'space', 'kind', 'from', 'title', 'author', 'owner', 'state', 'archived', 'closedAt', 'outcome', 'usage', 'updatedAt', 'version', 'tags', 'heading', 'access'];
 const listedOnly = (t: any) => Object.fromEntries(Object.entries(t).filter(([k]) => LISTED.includes(k))) as any;
 
 export function memStore(opts: { failPutOnce?: boolean } = {}) {

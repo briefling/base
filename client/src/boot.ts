@@ -10,22 +10,26 @@ export type Boot = {
   /** First time each space showed in a `subscribed` answer: its own TIMEOUT starts there. */
   asked: Map<string, number>;
   synced: Set<string>;
+  /** Spaces whose `sync` the hub answered with an error (`too_large`, `internal`): not loaded, said at once. */
+  failed: Map<string, string>;
   subscribed: boolean;
   /** The splash has left: never comes back (reconnections show the banner instead). */
   out: boolean;
 };
 
-export const newBoot = (now: number): Boot => ({ start: now, asked: new Map(), synced: new Set(), subscribed: false, out: false });
+export const newBoot = (now: number): Boot => ({ start: now, asked: new Map(), synced: new Set(), failed: new Map(), subscribed: false, out: false });
 
 export function onSubscribed(b: Boot, spaces: string[], now: number) {
   b.subscribed = true;
   for (const s of spaces) if (!b.asked.has(s)) b.asked.set(s, now);
 }
-export const onSynced = (b: Boot, space: string) => { b.synced.add(space); };
+export const onSynced = (b: Boot, space: string) => { b.synced.add(space); b.failed.delete(space); };
+/** The hub's error for a space's `sync`: the space is not loaded now, no TIMEOUT to wait (a later `synced` clears it). */
+export const onSyncFailed = (b: Boot, space: string, code: string) => { if (!b.synced.has(space)) b.failed.set(space, code); };
 
-/** Spaces of `spaces` asked more than TIMEOUT ago that never got a `synced`. */
+/** Spaces of `spaces` whose `sync` failed, or asked more than TIMEOUT ago that never got a `synced`. */
 export const unloaded = (b: Boot, spaces: Iterable<string>, now: number) =>
-  [...spaces].filter(s => !b.synced.has(s) && b.asked.has(s) && now - b.asked.get(s)! >= TIMEOUT);
+  [...spaces].filter(s => !b.synced.has(s) && (b.failed.has(s) || b.asked.has(s) && now - b.asked.get(s)! >= TIMEOUT));
 
 export type Splash =
   | { kind: 'wait' }          // splash up, loading
@@ -36,7 +40,7 @@ export type Splash =
 export function splash(b: Boot, spaces: Iterable<string>, now: number): Splash {
   if (b.out) return { kind: 'gone' };
   if (!b.subscribed) return { kind: now - b.start >= TIMEOUT ? 'slow' : 'wait' };
-  const pending = [...spaces].some(s => !b.synced.has(s) && !(b.asked.has(s) && now - b.asked.get(s)! >= TIMEOUT));
+  const pending = [...spaces].some(s => !b.synced.has(s) && !b.failed.has(s) && !(b.asked.has(s) && now - b.asked.get(s)! >= TIMEOUT));
   return { kind: pending || now - b.start < MIN_SHOW ? 'wait' : 'leave' };
 }
 

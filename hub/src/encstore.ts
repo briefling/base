@@ -28,12 +28,12 @@ export const isSealed = (s: unknown): s is string => typeof s === 'string' && s.
 export type Spec = readonly string[];
 
 export const MESSAGE: Spec = ['text', 'ask.options.*', 'ask.items.*.label', 'ask.items.*.q', 'ask.items.*.options.*',
-  'propose.title', 'propose.why', 'propose.brief', 'propose.context', 'about.text', 'about.base', 'about.why',
+  'propose.title', 'propose.why', 'propose.brief', 'propose.context', 'propose.after.*.title', 'about.text', 'about.base', 'about.why',
   'newAction.rule', 'newAction.why', 'applet.draft.name', 'applet.draft.instruction', 'applet.draft.description', 'applet.why',
   'reminder.title', 'reminder.notes', 'reminder.why', 'doc.title', 'newIssue.title', 'newIssue.body',
   'plan.title', 'plan.why', 'plan.context', 'plan.steps.*.title', 'plan.steps.*.brief', 'elevation.reason', 'replyTo.text'];
 export const THREAD: Spec = ['title', 'text', 'last.text', 'heading.text', 'facts.outcome.action', 'outcome.action=facts.outcome.action',
-  'applet.name', 'applet.instruction', 'nextOpened.*.text', 'background.tasks.*.goal'];
+  'applet.name', 'applet.instruction', 'nextOpened.*.text', 'background.tasks.*.goal', 'after.*.title'];
 export const SUMMARY: Spec = ['status', 'decisions.*', 'next_steps.*.who', 'next_steps.*.what', 'waiting_on'];
 export const EVENT: Spec = ['action'];
 export const MEMORY: Spec = ['text', 'title', 'sources.*', 'review.why'];

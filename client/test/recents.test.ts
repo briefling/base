@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { concernsMe, nowTree, parseFilter, rowClass, recentsTree, recentsFlat, recentsTags, recentsUnread, tagHue, TAG_HUES, tagTerms, toggleTag, type RecentsOpts, type RecentRow } from '../src/recents.ts';
+import { concernsMe, nowFirst, nowTree, parseFilter, rowClass, recentsTree, recentsFlat, recentsTags, recentsUnread, tagHue, TAG_HUES, tagTerms, toggleTag, type RecentsOpts, type RecentRow } from '../src/recents.ts';
 import type { PublicThread } from '../../protocol/frames.ts';
 
 const T = 1_790_000_000_000;
@@ -229,4 +229,11 @@ test('now: « All » brings the past, my branches still first; « Unread » and 
 test('now: « All » in a muted space still brings only my turns (mwg5kolrd49f446b33ad)', () => {
   const rows = nowTree(nowWorld(), { ...NOW, filter: 'all' }, mineOf(['ask']), new Set(['b']));
   assert.deepEqual(rows.filter(r => r.f.space === 'b').map(r => `${r.f.id}${r.ctx ? '?' : ''}`), ['plan?', 'ask']);
+});
+
+test('nowFirst: no space = create for whoever may create one, wait otherwise; a space or no answer yet = nothing', () => {
+  assert.equal(nowFirst([], true), 'create');
+  assert.equal(nowFirst([], false), 'wait');
+  assert.equal(nowFirst([{ id: 'a' }], false), null);
+  assert.equal(nowFirst(null, true), null);
 });

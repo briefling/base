@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { askChoice, askDone, answerWhen, askStart, askAnswerText, askAnswered } from '../src/ask.ts';
+import { askChoice, askDone, answerWhen, askStart, askAnswerText, askAnswered, askGist, decideRows } from '../src/ask.ts';
 
 const opts = ['Approve', 'For this session', 'Always', 'Deny'];
 
@@ -44,6 +44,19 @@ test('askAnswerText: one « label → choice » line per point; an empty Other b
 test('askAnswered: reads each point back from the answer, null for a missing line', () => {
   assert.deepEqual(askAnswered(ITEMS, 'Content → Keep hidden\nWho → only leads'), ['Keep hidden', 'only leads']);
   assert.deepEqual(askAnswered(ITEMS, 'Who → Anyone'), [null, 'Anyone']);
+});
+
+test('askGist: an approval folds to its command, a question to its first line without Markdown', () => {
+  assert.deepEqual(askGist('Command to approve:\n````bash\n\nnpm run deploy -- --prod\nsecond\n````\nReason: x'), { code: 'npm run deploy -- --prod' });
+  assert.deepEqual(askGist('\nWhich **option**? See `docs/x.md`\nmore'), { text: 'Which option? See docs/x.md' });
+});
+
+test('decideRows: the kept choice on, the others off, an Other typed by hand apart', () => {
+  const r = decideRows(ITEMS, 'Content → Keep hidden\nWho → only leads');
+  assert.deepEqual(r[0], { q: 'Empty it?', got: 'Keep hidden', options: [{ text: 'Empty it', on: false }, { text: 'Keep hidden', on: true }], other: null });
+  assert.deepEqual(r[1].options.map(o => o.on), [false, false, false]);
+  assert.equal(r[1].other, 'only leads');
+  assert.deepEqual(decideRows(ITEMS, 'Who → Anyone')[0], { q: 'Empty it?', got: null, options: [{ text: 'Empty it', on: false }, { text: 'Keep hidden', on: false }], other: null });
 });
 
 test('askDone: the approval options read in the past tense, a denial is not ok', () => {

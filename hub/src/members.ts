@@ -2,6 +2,7 @@
 // profile (display name, function, photo) and the admin's edit of an invitee who never signed in. The router keeps the dispatch and the shared member helpers
 // (notifyMembers, settingsOf, directory) that the space settings also use.
 import { agentsOf } from './agentowners.ts';
+import { isAllName } from '../../protocol/everyone.ts';
 import { EMAIL_INVITE_TTL_MS, INVITE_RATE_PER_HOUR, nameKey, normEmail, validAvatar, validName, validRole, type EmailInvite, type HubFrame, type Principal } from '../../protocol/frames.ts';
 import { markFirstStep } from './firststeps.ts';
 import { adminsOf, canAdmin, directory, inviteState, need, notifyMembers, str, type Deps, type Space } from './router.ts';
@@ -137,7 +138,7 @@ export async function member(deps: Deps, f: any, reply: (f: HubFrame) => Promise
 /** Name and function of a profile frame, validated against the spaces of the person `id` (bad_name, bad_role, forbidden, name_taken). */
 async function checked(deps: Deps, id: string, f: any) {
   const name = validName(f.name);
-  need(!!name, 'bad_name');
+  need(!!name && !isAllName(name), 'bad_name'); // « All » reads as @all (protocol/everyone.ts)
   const role = f.role === undefined ? undefined : validRole(f.role); // missing (older tab) = unchanged
   need(role !== null, 'bad_role');
   const mine = (await deps.store.listSpaces()).filter(s => s.members.includes(id));
@@ -154,7 +155,7 @@ async function checked(deps: Deps, id: string, f: any) {
  * chose one (any name other than the standalone's placeholder « Admin ») or another member or agent bears it.
  */
 export async function setFirstName(deps: Deps, id: string, raw: string): Promise<void> {
-  const name = validName(raw); if (!name) return;
+  const name = validName(raw); if (!name || isAllName(name)) return;
   const mine = (await deps.store.listSpaces()).filter(s => s.members.includes(id));
   if (!mine.length || !mine.every(s => !s.names?.[id] || s.names[id] === 'Admin')) return;
   const k = nameKey(name);

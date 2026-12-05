@@ -2,7 +2,7 @@
 // Security: everything is refused by default; space membership is checked here, server-side,
 // from the principal established by the authorizer, never from what the client claims.
 import { frameKind } from './throttle.ts';
-import { type ActionTake, type HiddenOrigin, type LeadRecalled, type HiddenUsage, type Usage, DELETED_TITLE, FAMILY_DEPTH, SPAWNED_CONTEXT_MAX, type SpawnedThread, MAX_TEXT, THREADS_PAGE, topicText, generalId, subtopicFirstId, AMBIENT_MAX, cleanHeading, MAX_STATUS, MAX_ACTIVITY, MAX_ACTION, ASK_TEXT_MAX, MAX_FILES, MAX_ABOUT, MAX_SPACES, SPACE_ID_RE, RESERVED_SPACES, AGENT_RE, REACTIONS, RESOURCE_RE, MAX_PARALLEL, MAX_RESOURCES, DEFAULT_PARALLEL, GH_LOGIN_RE, IDENTITY_RE, MAX_IDENTITIES, typedResource, validResourceRule, VETTING_LABEL, validLabel, MERGE_COLUMN, type Driver, type IssueContext, validRole, validAvatar, type DirectoryPerson, type Parallel, type ActionOpts, ACTION_MAX_HOLDERS, DEFAULT_ACTION, actionOpts, agentSlots, type SpaceSettings, type FileRef, type Thread, type HubFrame, type Message, type Person, type Principal, type PublicThread, type SpaceInfo, type ThreadSummary, cleanTurnSummary, type GhSnapshot, type Outcome, type Pin, type Mute, type SeenMark, SEEN_MAX, type Reaction, type AgentLock, type QueuedTalk, type AgentPlugin, type SearchHit, INLINE_IMAGE_MIME, INLINE_AUDIO_MIME, INLINE_VIDEO_MIME, maxFileBytes, MAX_PUSH_DEVICES, type PushSub, REPO_RE, MAX_REPOS, MAX_REPO_ORGS, SHA_RE, BRANCH_RE, type ThreadEvent, CI_MAX_COMMITS, CI_MAX_WATCHES, CI_DEADLINE_MS, type FlowRecord, type FlowVersion, type FlowVersionMeta, type FlowAgentStatus, type FlowAgentState, type FlowPilot, isApprovalAsk, type AgentAsk } from '../../protocol/frames.ts';
+import { validName, type ActionTake, type HiddenOrigin, type LeadRecalled, type HiddenUsage, type Usage, DELETED_TITLE, FAMILY_DEPTH, SPAWNED_CONTEXT_MAX, type SpawnedThread, MAX_TEXT, THREADS_PAGE, topicText, generalId, subtopicFirstId, AMBIENT_MAX, cleanHeading, MAX_STATUS, MAX_ACTIVITY, MAX_ACTION, ASK_TEXT_MAX, MAX_FILES, MAX_ABOUT, MAX_SPACES, SPACE_ID_RE, RESERVED_SPACES, AGENT_RE, REACTIONS, RESOURCE_RE, MAX_PARALLEL, MAX_RESOURCES, DEFAULT_PARALLEL, GH_LOGIN_RE, IDENTITY_RE, MAX_IDENTITIES, typedResource, validResourceRule, VETTING_LABEL, validLabel, MERGE_COLUMN, type Driver, type IssueContext, validRole, validAvatar, type DirectoryPerson, type Parallel, type ActionOpts, ACTION_MAX_HOLDERS, DEFAULT_ACTION, actionOpts, agentSlots, type SpaceSettings, type FileRef, type Thread, type HubFrame, type Message, type Person, type Principal, type PublicThread, type SpaceInfo, type ThreadSummary, cleanTurnSummary, type GhSnapshot, type Outcome, type Pin, type Mute, type SeenMark, SEEN_MAX, type Reaction, type AgentLock, type QueuedTalk, type AgentPlugin, type SearchHit, INLINE_IMAGE_MIME, INLINE_AUDIO_MIME, INLINE_VIDEO_MIME, maxFileBytes, MAX_PUSH_DEVICES, type PushSub, REPO_RE, MAX_REPOS, MAX_REPO_ORGS, SHA_RE, BRANCH_RE, type ThreadEvent, CI_MAX_COMMITS, CI_MAX_WATCHES, CI_DEADLINE_MS, type FlowRecord, type FlowVersion, type FlowVersionMeta, type FlowAgentStatus, type FlowAgentState, type FlowPilot, isApprovalAsk, type AgentAsk } from '../../protocol/frames.ts';
 import { type FlowDef } from '../../protocol/flowcfg.ts';
 import type { PollVote } from '../../protocol/poll.ts';
 import { type FlowSource, type FlowTeam } from '../../protocol/flowteam.ts';
@@ -23,12 +23,15 @@ import { replyAgent } from '../../protocol/reply.ts';
 import { repliedHumans, replyToFor } from './reply.ts';
 import { flowsTo, frameGate, visibleTo, withAccess } from './access.ts';
 import { agentMentions, withoutMuted } from './mute.ts';
+import { everyoneTo, isAllName } from '../../protocol/everyone.ts';
 import { SEARCH_MAX_Q, SEARCH_MAX_HITS, searchTerms, searchable, matchesAll, fold, snippet } from '../../protocol/search.ts';
 import { type ThreadActivity } from './metrics.ts';
+import { CLOSED_STATS_MAX, CLOSED_WEEKS, closedTime, isClosed, type ClosedItem } from '../../protocol/closed.ts';
 import { applyFact, computeState, initialFacts, type FactEvent } from './state.ts';
+import type { ThreadFacts } from '../../protocol/frames.ts';
 import { addUsage, parseUsage } from './usage.ts';
 import { tagMaxOf } from '../../protocol/tags.ts';
-import { relayMaxOf, validRelayMax, type RelayState } from '../../protocol/relay.ts';
+import { relayMaxOf, validRelayMax, withoutGo, type RelayState } from '../../protocol/relay.ts';
 import { relayMentions } from './relay.ts';
 import { logsAgentOf } from '../../protocol/logs.ts';
 import type { ReadLogs } from './logsread.ts';
@@ -68,6 +71,7 @@ import { flowConfig, flowConfigStatus, flowDone, flowPilotFrame, flowState, flow
 export { bundleSha, flowTarget, flowTargetOf, pushFlowConfig, wakeFlow } from './flowhub.ts';
 import { acquire, decideAction, freeActions, proposeAction, publicAction, release, settleActions } from './actions.ts';
 import { RELAUNCH_TEXT, queuedNow, relaunchOf, talkWhileQueued, type Talk } from './queuetalk.ts';
+import { countedHolders } from '../../protocol/force.ts';
 import { elevationAction, requestElevation } from './elevation.ts';
 import { approvalModeOf, approvalsIn, approvalsPush, approversOf, autoApproval, nextApprovals, type AgentApproval } from '../../protocol/approval.ts';
 import { batchOf, compactOf, memoryAgentOf, memoryMode, memoryTurnEnded, memPendingFor, turnMemory } from './memory.ts';
@@ -76,6 +80,7 @@ import { type RadarConfig, type Signal } from '../../protocol/radar.ts';
 import { agentTopic, approveIssue, askItems, deferredHeading, openSubtopic, proposal, propose, proposeAbout, proposeIssue, titlesInTurn, topicTitle, wakeTitler, wantsHeading } from './cards.ts';
 export { TITLE_SOURCE_MAX, titlePrompt } from './cards.ts';
 import { advancePlan, planAction, proposePlan } from './plans.ts';
+import { afterCheck, afterGo, afterNotify } from './after.ts';
 import { introspect } from './introspect.ts';
 import { MAX_SPACE_AGENTS, agentInvite, agentRemove, agentRevoke, invitesOf, join } from './agents.ts';
 import { agentsOf, defaultOwners, ownersContext, ownersIn, ownersOf } from './agentowners.ts';
@@ -729,6 +734,33 @@ function fitText(threads: PublicThread[], max = SYNC_THREADS_MAX_BYTES) {
   for (let i = threads.length - 1; i >= 0 && size > max; i--) if (threads[i].text) { size -= Buffer.byteLength(JSON.stringify(threads[i].text)); delete threads[i].text; }
   return threads;
 }
+/** Whole `synced` frame under API Gateway's 128 KB (131 072 bytes), with room for the envelope. Over it, PostToConnection
+ *  answers a 413 the AWS SDK reports as `UnknownError`: the space never loads (Briefling Dev, Dec 2: 131 416 bytes,
+ *  37 KB of them the threads' `usage`). */
+export const SYNC_FRAME_MAX_BYTES = 120_000;
+type Synced = Extract<HubFrame, { type: 'synced' }>;
+/** Fits the measured frame, oldest threads first at each step: their cost (`usage`, `taskUsage`; a thread's
+ *  `thread.upserted` brings it back), then the topics' text (the client shows the title), then the threads of the
+ *  first page themselves, the cursor moved back so the next page brings them. Pins, Your turn, In progress and the
+ *  joined families are never dropped. null = it already fit. */
+export function fitSynced(f: Synced, page: Set<string>, max = SYNC_FRAME_MAX_BYTES): { before: number; after: number; dropped: number } | null {
+  const before = Buffer.byteLength(JSON.stringify(f));
+  if (before <= max) return null;
+  let size = before;
+  const cut = (t: PublicThread, k: 'usage' | 'taskUsage' | 'text') => { if (t[k] === undefined) return; size -= Buffer.byteLength(`"${k}":${JSON.stringify(t[k])},`); delete t[k]; };
+  for (let i = f.threads.length - 1; i >= 0 && size > max; i--) { cut(f.threads[i], 'usage'); cut(f.threads[i], 'taskUsage'); }
+  for (let i = f.threads.length - 1; i >= 0 && size > max; i--) cut(f.threads[i], 'text');
+  let dropped = 0;
+  for (let i = f.threads.length - 1; i >= 0 && size > max; i--) {
+    if (!page.has(f.threads[i].id) || f.threads.filter(t => page.has(t.id)).length <= 1) continue; // one kept: the cursor needs it
+    const [t] = f.threads.splice(i, 1); dropped++;
+    f.seen = f.seen.filter(s => s.thread !== t.id);
+    const last = f.threads.findLast(x => page.has(x.id))!;
+    f.cursor = encodeCursor({ updatedAt: last.updatedAt, id: last.id });
+    size = Buffer.byteLength(JSON.stringify(f));
+  }
+  return { before, after: Buffer.byteLength(JSON.stringify(f)), dropped };
+}
 /** Photos within a frame budget (same 128 KB limit): past it, the next people show their initial. bytes: what was kept. */
 const AVATARS_MAX_BYTES = 48_000;
 export function fitAvatars<T extends { avatar?: string }>(people: T[], max = AVATARS_MAX_BYTES): { people: T[]; bytes: number } {
@@ -1135,7 +1167,9 @@ async function fromHuman(deps: Deps, who: Principal, f: any, reply: (f: HubFrame
         ...(f.private ? { access: [who.id] } : {}) },
       // General keeps no `people`: a room everyone writes in would notify everyone of every message (mentions only).
       undefined, x => { if (general) return { ...unarchive(x), general: true, last: { author: who.id, text: topicText(f.text), at: msg.at } }; before = x.people ?? seed;
-        const mentioned = withMentioned(x.mentioned, named.filter(p => p !== who.id), space.members);
+        // A lead's @all (protocol/everyone.ts): its participants count as mentioned (« For me »), never let in (`access`).
+        const all = everyoneTo(msg.text, trusted, false, space.members, before);
+        const mentioned = withMentioned(x.mentioned, [...named, ...all].filter(p => p !== who.id), space.members);
         // Private: whoever this message mentions (human or agent of the space) is let in from now on.
         const access = withAccess(x.access, [...named, ...agentsOf(space).filter(a => mentions(msg.text, a))]);
         return { ...(trusted ? unarchive(x) : x), people: withPerson(before, who.id), ...(mentioned?.length ? { mentioned } : {}), ...(access ? { access } : {}) } });
@@ -1201,10 +1235,13 @@ async function fromHuman(deps: Deps, who: Principal, f: any, reply: (f: HubFrame
     // Photos and topic texts share the frame: what the photos take, the oldest topics' texts give back.
     const { people, bytes } = fitAvatars(all);
     fitText(threads, SYNC_THREADS_MAX_BYTES - bytes);
-    await reply({ v: 2, type: 'synced', space: f.space, threads, people, github: space!.github ? await deps.store.getGithub(f.space) : modOn(space!, 'board') ? await gitlabBoardOf(deps, f.space) : null, repos: space!.github ? reposOf(space!) : [],
+    const synced: Synced = { v: 2, type: 'synced', space: f.space, threads, people, github: space!.github ? await deps.store.getGithub(f.space) : modOn(space!, 'board') ? await gitlabBoardOf(deps, f.space) : null, repos: space!.github ? reposOf(space!) : [],
       pins, seen: await deps.store.seenMarks(who.id, f.space, threads.map(x => x.id)), locks: (await deps.store.listLocks(f.space)).map(l => publicLock(normLock(l)!)),
       actions: (await deps.store.listResources(f.space)).map(publicAction), parallel: parallelOf(space!), cursor: encodeCursor(page.next),
-      ...(boardDriven(space!) ? { driver: 'board' as const, ...await boardColumnsOf(deps, f.space), ...await flowStatesOf(deps, space!) } : {}), ...(lead ? { trusted: true, ...(space!.contributors?.length ? { contributors: space!.contributors } : {}), } : {}), ...(loungeAgent(space!) && wakes(space!, who.id, { kind: 'topic' }) ? { wakeAgent: loungeAgent(space!)! } : {}), ...(nApplets ? { applets: nApplets } : {}), presence: await presenceOf(deps, space!), lastSeen: await lastSeenOf(deps, space!) });
+      ...(boardDriven(space!) ? { driver: 'board' as const, ...await boardColumnsOf(deps, f.space), ...await flowStatesOf(deps, space!) } : {}), ...(lead ? { trusted: true, ...(space!.contributors?.length ? { contributors: space!.contributors } : {}), } : {}), ...(loungeAgent(space!) && wakes(space!, who.id, { kind: 'topic' }) ? { wakeAgent: loungeAgent(space!)! } : {}), ...(nApplets ? { applets: nApplets } : {}), presence: await presenceOf(deps, space!), lastSeen: await lastSeenOf(deps, space!) };
+    const fit = fitSynced(synced, new Set(page.threads.filter(x => !ids.has(x.id)).map(x => x.id)));
+    if (fit) log('sync_trimmed', { space: f.space, ...fit });
+    await reply(synced);
     return;
   }
   if (f.type === 'threads.page') {
@@ -1215,6 +1252,11 @@ async function fromHuman(deps: Deps, who: Principal, f: any, reply: (f: HubFrame
     const threads = fitText((await withSpawned(deps, f.space, page.threads)).filter(x => visibleTo(x, who.id)));
     await reply({ v: 2, type: 'threads.page', space: f.space, threads, seen: await deps.store.seenMarks(who.id, f.space, threads.map(x => x.id)), cursor: encodeCursor(page.next) });
     return;
+  }
+  if (f.type === 'closed.stats') {
+    need(id(f.space) && typeof f.client_id === 'string' && f.client_id.length <= 64);
+    const space = await memberSpace(deps, who, f.space);
+    return void await reply({ v: 2, type: 'closed.stats', client_id: f.client_id, space: space.id, ...await closedStats(deps, space.id, x => visibleTo(x, who.id)) });
   }
   if (f.type === 'search') return await search(deps, who, f, reply);
   if (f.type === 'history') {
@@ -1244,6 +1286,7 @@ async function fromHuman(deps: Deps, who: Principal, f: any, reply: (f: HubFrame
     return;
   }
   if (f.type === 'action' && (f.kind === 'promote' || f.kind === 'dismiss')) return await proposal(deps, who, f, reply);
+  if (f.type === 'action' && f.kind === 'after_go') return await afterGo(deps, who, f);
   if (f.type === 'action' && f.kind === 'create_issue') return await approveIssue(deps, who, f);
   if (f.type === 'action' && (f.kind === 'plan_start' || f.kind === 'plan_stop')) return await planAction(deps, who, f);
   if (f.type === 'action' && f.kind === 'elevation') return await elevationAction(deps, who, f);
@@ -1262,6 +1305,7 @@ async function fromHuman(deps: Deps, who: Principal, f: any, reply: (f: HubFrame
     await leave(deps, space, thread, false); // "Done": the task is finished, the next thread goes
     await stopCi(deps, thread);
     await advancePlan(deps, space, thread); // a plan step finished by the human: the next step opens
+    await afterNotify(deps, thread); // threads waiting on it (hub/src/after.ts)
     return;
   }
   if (f.type === 'turn.stop') {
@@ -1322,6 +1366,7 @@ async function fromHuman(deps: Deps, who: Principal, f: any, reply: (f: HubFrame
     await broadcast(deps, thread.space, { v: 2, type: 'event', event: 'thread.upserted', data: publicThread(thread) });
     if (archive && thread.kind !== 'topic') await leave(deps, space, thread, false); // thread put away: it keeps neither the hand nor its place
     if (archive && thread.kind !== 'topic') await stopCi(deps, thread);
+    if (thread.kind !== 'topic') { await afterNotify(deps, thread); await afterCheck(deps, thread.id); } // dependencies (hub/src/after.ts)
     return;
   }
   if (f.type === 'action' && f.kind === 'subtopic') {
@@ -1450,6 +1495,7 @@ async function fromHuman(deps: Deps, who: Principal, f: any, reply: (f: HubFrame
     await broadcast(deps, thread.space, { v: 2, type: 'event', event: 'thread.upserted', data: publicThread(thread) });
     // Closed or Later, by a trusted human: the thread gives the hand back (or leaves the queue). Not an untrusted member.
     if (f.kind !== 'reopen' && thread.kind !== 'topic' && space.trusted.includes(who.id)) { await leave(deps, space, thread, false); await stopCi(deps, thread); if (f.kind === 'done') await closedLeads(deps, space, thread, []); }
+    if (thread.kind !== 'topic') { await afterNotify(deps, thread); await afterCheck(deps, thread.id); } // dependencies (hub/src/after.ts)
     return;
   }
   throw new Refused('unknown_type');
@@ -1515,7 +1561,11 @@ export async function peopleOf(deps: Deps, t: StoredThread): Promise<string[]> {
 
 /** `notify`: the members a new message is for (`messageTo`): told to their tabs (alert) and queued for their Web Push. */
 export async function afterHumanMessage(deps: Deps, space: Space, who: Principal, thread: StoredThread, msg: Message, event: 'message.created' | 'message.updated' = 'message.created', notify: string[] = [], approver = false) {
-  notify = await withoutMuted(deps, space, notify, msg.text, repliedHumans(space, msg)); // a muted space rings only for a mention or a reply (hub/src/mute.ts)
+  // A lead's @all (protocol/everyone.ts): General = every member, elsewhere its participants; a new message only.
+  const all = everyoneTo(msg.text, space.trusted.includes(who.id), !!thread.general, space.members, thread.people);
+  if (event === 'message.created') notify = [...new Set([...notify, ...all])].filter(p => p !== who.id);
+  // a muted space rings only for a mention, a reply or a lead's @all (hub/src/mute.ts)
+  notify = await withoutMuted(deps, space, notify, msg.text, [...repliedHumans(space, msg), ...all]);
   await broadcast(deps, space.id, { v: 2, type: 'event', event, data: msg, ...(notify.length ? { notify } : {}) });
   await broadcast(deps, space.id, { v: 2, type: 'event', event: 'thread.upserted', data: publicThread(thread) });
   // Best effort, like the Your turn push: a queue failure never fails the post that already happened.
@@ -1547,6 +1597,8 @@ export async function afterHumanMessage(deps: Deps, space: Space, who: Principal
   const agents = addressed(space, last, msg, thread);
   for (const a of agents.filter(x => x !== thread.owner)) { thread = await speaker(deps, thread, a); await deliverPending(deps, space, thread, msg, last, a); }
   if (!agents.includes(thread.owner)) return;
+  // Waits for its dependencies (hub/src/after.ts): kept, delivered with the brief when it starts.
+  if (thread.after?.length) return;
   // Board-driven space: no hand nor resources (the flow holds the hand only for a task), delivered at once.
   const work = !boardDriven(space);
   // A new exchange: the thread leaves the resource queues (the agent re-acquires what it needs).
@@ -1784,7 +1836,7 @@ export const actionsContext = (p: Parallel) => p.resources.map(name => {
 /** Threads an agent may hold at once in the space (its own max, else the space's; strict = 1). A max lowered below the
  * threads it holds cuts nothing: the next ones wait until it is under the max again. */
 const slots = (s: Space, agent: string) => agentSlots(parallelOf(s), agent);
-const publicLock = (l: StoredLock): AgentLock => ({ space: l.space, agent: l.agent, holders: l.holders, queue: l.queue, since: l.since, version: l.version });
+const publicLock = (l: StoredLock): AgentLock => ({ space: l.space, agent: l.agent, holders: l.holders, queue: l.queue, since: l.since, version: l.version, ...(l.forced?.length ? { forced: l.forced } : {}) });
 export const omit = <T>(o: Record<string, T>, k: string) => { const { [k]: _, ...rest } = o; return rest };
 
 /** A stored hand with its optional maps filled in. */
@@ -1803,19 +1855,19 @@ export async function mutateLock(deps: Deps, space: string, agent: string, fn: (
     const next = { ...n, version: base.version + 1 };
     if (!(await deps.store.putLock(next, cur ? cur.version : null))) continue;
     // Only if what humans see changed (not for `delivered`).
-    if (next.holders.join() !== base.holders.join() || next.queue.join() !== base.queue.join()) await broadcast(deps, space, { v: 2, type: 'event', event: 'lock.updated', data: publicLock(next) });
+    if (next.holders.join() !== base.holders.join() || next.queue.join() !== base.queue.join() || (next.forced ?? []).join() !== (base.forced ?? []).join()) await broadcast(deps, space, { v: 2, type: 'event', event: 'lock.updated', data: publicLock(next) });
     return;
   }
   throw new Error('lock_conflict');
 }
 
 /** A queue head getting a place: who queued it, and its talk turns while waiting (queuetalk.ts). */
-type Next = { thread: string; by: string; talk?: Talk };
+export type Next = { thread: string; by: string; talk?: Talk };
 /** Free places go to the queue heads, in order. Returns the new hand and who must be handed over. */
 function promote(space: Space, l: StoredLock, now: number): { lock: StoredLock; next: Next[] } {
   let { holders, queue, by, delivered } = l, talk = l.talk ?? {};
   const next: Next[] = [];
-  while (holders.length < slots(space, l.agent) && queue.length) {
+  while (countedHolders({ holders, forced: l.forced }) < slots(space, l.agent) && queue.length) { // a forced place is one more: never handed on
     const [n, ...rest] = queue;
     next.push({ thread: n, by: by[n], ...(talk[n] ? { talk: talk[n] } : {}) });
     holders = [...holders, n]; queue = rest; by = omit(by, n); talk = omit(talk, n); delivered = { ...delivered, [n]: 0 };
@@ -1832,7 +1884,7 @@ export async function take(deps: Deps, space: Space, thread: StoredThread, at: n
   await mutateLock(deps, space.id, thread.owner, l => {
     go = false;
     if (l.holders.includes(thread.id)) { if ((l.delivered[thread.id] ?? 0) >= at) return null; go = true; return { ...l, delivered: { ...l.delivered, [thread.id]: at } }; } // already delivered by the handover
-    if (l.holders.length < slots(space, thread.owner)) { go = true; return { ...l, holders: [...l.holders, thread.id], queue: l.queue.filter(x => x !== thread.id), by: omit(l.by, thread.id), talk: omit(l.talk ?? {}, thread.id), since: deps.now(), delivered: { ...l.delivered, [thread.id]: at } }; }
+    if (countedHolders(l) < slots(space, thread.owner)) { go = true; return { ...l, holders: [...l.holders, thread.id], queue: l.queue.filter(x => x !== thread.id), by: omit(l.by, thread.id), talk: omit(l.talk ?? {}, thread.id), since: deps.now(), delivered: { ...l.delivered, [thread.id]: at } }; }
     if (l.queue.includes(thread.id)) return null; // keeps its place
     return { ...l, queue: [...l.queue, thread.id], by: { ...l.by, [thread.id]: by } };
   });
@@ -1849,7 +1901,7 @@ export async function leave(deps: Deps, space: Space, thread: StoredThread, only
   await mutateLock(deps, space.id, thread.owner, l => {
     next = [];
     let base = l;
-    if (l.holders.includes(thread.id)) base = { ...l, holders: l.holders.filter(x => x !== thread.id), delivered: omit(l.delivered, thread.id), since: deps.now() };
+    if (l.holders.includes(thread.id)) base = { ...l, holders: l.holders.filter(x => x !== thread.id), delivered: omit(l.delivered, thread.id), since: deps.now(), ...(l.forced?.length ? { forced: l.forced.filter(x => x !== thread.id) } : {}) };
     else if (!onlyHolder && l.queue.includes(thread.id)) base = { ...l, queue: l.queue.filter(x => x !== thread.id), by: omit(l.by, thread.id), talk: omit(l.talk ?? {}, thread.id) };
     else return null;
     const p = promote(space, base, deps.now());
@@ -1868,7 +1920,7 @@ async function fillPlaces(deps: Deps, space: Space, agent: string) {
 }
 
 /** Handover: the thread leaving the queue gets the last trusted message that was waiting (or its kickoff from the Lounge). */
-async function handOver(deps: Deps, space: Space, agent: string, next: Next) {
+export async function handOver(deps: Deps, space: Space, agent: string, next: Next) {
   const thread = await deps.store.getThread(next.thread);
   const skip = () => leave(deps, space, thread ?? ({ id: next.thread, owner: agent } as StoredThread), true);
   if (!thread || thread.archived || thread.facts.manual || thread.owner !== agent) return await skip(); // put away or changed meanwhile
@@ -2120,6 +2172,10 @@ async function instanceFrame(deps: Deps, who: Principal, inst: Instance, cur: St
         if (flowEnded) heldSince = b.flow!.turn;
         if (flowEnded) x = { ...x, flow: { ...b.flow!, turn: 0 }, ...(usage ? { taskUsage: addUsage(b.taskUsage, usage) } : {}) };
         if (topic || guest || b.turns) x = { ...x, turns: { ...turnsOf(b), [as!]: { at: f.at, active: f.type === 'turn.started' } }, ...(topic ? { lastTurnAt: Math.max(b.lastTurnAt, f.at) } : {}) };
+        // Inherited go (protocol/relay.ts): the turn the mention woke starts it, its end spends it.
+        const pg = b.relay?.goes?.[as!];
+        if (pg && f.type === 'turn.started' && !pg.live) x = { ...x, relay: { ...b.relay!, goes: { ...b.relay!.goes, [as!]: { ...pg, live: true } } } };
+        if (pg && f.type === 'turn.ended' && pg.live) x = { ...x, relay: withoutGo(b.relay!, as!) };
         // An applet's run closes once its agent said done and its turn (the delivery message included) is over; a run
         // opened as a topic never closes on its own (Lounge rules).
         if (f.type === 'turn.ended' && own && b.applet && b.kind !== 'topic' && b.facts.outcome?.kind === 'done' && !b.archived) x = { ...x, archived: { by: b.owner, at: deps.now() } };
@@ -2292,7 +2348,7 @@ export async function mutateThread(deps: Deps, threadId: string | null, e: FactE
     const stale = turnAt !== undefined && turnAt <= base.lastTurnAt;
     const ev = typeof e === 'function' ? e(base) : e; // before `patch`, which may read what it computed
     const facts = stale || ev.type === 'noop' ? base.facts : applyFact(base.facts, ev as FactEvent);
-    const patched = patch(base);
+    const patched = closing(base, facts, patch(base), deps.now());
     // touch = false: not activity (a topic title), the conversation keeps its place and read state.
     const next: StoredThread = { ...patched, facts, state: computeState(facts, patched.board?.labels), updatedAt: touch || !cur ? deps.now() : base.updatedAt, version: base.version + 1, lastTurnAt: stale || turnAt === undefined ? patched.lastTurnAt : turnAt };
     if (await deps.store.putThread(next, cur ? cur.version : null)) {
@@ -2306,6 +2362,26 @@ export async function mutateThread(deps: Deps, threadId: string | null, e: FactE
   throw new Error('thread_conflict');
 }
 
+/** Closures of the last CLOSED_WEEKS weeks (one more: the client cuts them in its own time zone), for the Closed
+ *  view's timeline and week totals. One whole-partition read like the metrics: closed ⊂ active since (closing is
+ *  activity), so the `updatedAt` filter of listThreads drops none. */
+export async function closedStats(deps: Deps, space: string, keep: (t: Pick<Thread, 'access'>) => boolean): Promise<{ since: number; items: ClosedItem[] }> {
+  const since = deps.now() - (CLOSED_WEEKS + 1) * 7 * 86_400_000;
+  const items = (await deps.store.listThreads(space, since)).filter(x => keep(x) && isClosed(x))
+    .map((x): ClosedItem => [x.id, closedTime(x), Math.round((x.usage?.usd ?? 0) * 1e4) / 1e4]).filter(x => x[1] >= since)
+    .sort((a, b) => b[1] - a[1]).slice(0, CLOSED_STATS_MAX);
+  return { since, items };
+}
+
+/** `closedAt`: set when the thread becomes closed by a human or the board (`facts.manual` done), kept while it stays so,
+ *  dropped when it leaves it (reopened, a message). Its closing date for the Closed view (protocol/closed.ts). */
+export function closing(base: StoredThread, facts: ThreadFacts, next: StoredThread, now: number): StoredThread {
+  if (facts.manual === 'done') return base.facts.manual === 'done' ? next : { ...next, closedAt: now };
+  if (next.closedAt === undefined) return next;
+  const { closedAt: _, ...rest } = next;
+  return rest;
+}
+
 /** The mail-exchange origin a thread keeps from the topic it is opened from (request → topic → thread, hub only). */
 export const exchangeOf = (parent: StoredThread) => parent.exchange ? { exchange: parent.exchange } : {};
 
@@ -2314,8 +2390,8 @@ export const unarchive = (f: StoredThread): StoredThread => { if (!f.archived) r
 
 // `version` lets the client ignore a broadcast that arrives late (concurrent Lambdas, order not guaranteed).
 const publicThread = (f: StoredThread): PublicThread => ({ id: f.id, space: f.space, title: f.title, owner: f.owner, state: f.state, updatedAt: f.updatedAt, version: f.version,
-  ...(f.kind ? { kind: f.kind } : {}), ...(f.from ? { from: f.from } : {}), ...(f.fromMsg ? { fromMsg: f.fromMsg } : {}), ...(f.general ? { general: true } : {}), ...(f.last ? { last: f.last } : {}), ...(f.author ? { author: f.author } : {}), ...(f.authorAgent ? { authorAgent: true } : {}), ...(f.text ? { text: f.text } : {}), ...(f.heading ? { heading: f.heading } : {}), ...(f.tags ? { tags: f.tags } : {}), ...(f.spawned ? { spawned: f.spawned } : {}), ...(f.nextOpened?.length ? { nextOpened: f.nextOpened } : {}), ...(f.leadsRecalled?.length ? { leadsRecalled: f.leadsRecalled } : {}), ...(f.plan ? { plan: f.plan } : {}), ...(f.issue ? { issue: f.issue } : {}), ...(f.issuePending ? { issuePending: true } : {}),
-  ...(f.archived ? { archived: f.archived } : {}), ...(f.people?.length ? { people: f.people } : {}), ...(f.mentioned?.length ? { mentioned: f.mentioned } : {}), ...(f.access ? { access: f.access } : {}), ...(f.invited?.length ? { invited: f.invited } : {}), ...(f.facts.unseenReply ? { unseen: f.facts.unseenReply } : {}), ...(f.facts.outcome ? { outcome: f.facts.outcome } : {}), ...(f.facts.pendingAsk ? { pendingAsk: f.facts.pendingAsk } : {}), ...(f.facts.pendingAsk && f.facts.pendingApproval ? { pendingApproval: true as const } : {}),
+  ...(f.kind ? { kind: f.kind } : {}), ...(f.from ? { from: f.from } : {}), ...(f.fromMsg ? { fromMsg: f.fromMsg } : {}), ...(f.general ? { general: true } : {}), ...(f.last ? { last: f.last } : {}), ...(f.author ? { author: f.author } : {}), ...(f.authorAgent ? { authorAgent: true } : {}), ...(f.text ? { text: f.text } : {}), ...(f.heading ? { heading: f.heading } : {}), ...(f.tags ? { tags: f.tags } : {}), ...(f.spawned ? { spawned: f.spawned } : {}), ...(f.nextOpened?.length ? { nextOpened: f.nextOpened } : {}), ...(f.leadsRecalled?.length ? { leadsRecalled: f.leadsRecalled } : {}), ...(f.plan ? { plan: f.plan } : {}), ...(f.after?.length ? { after: f.after } : {}), ...(f.issue ? { issue: f.issue } : {}), ...(f.issuePending ? { issuePending: true } : {}),
+  ...(f.archived ? { archived: f.archived } : {}), ...(f.closedAt ? { closedAt: f.closedAt } : {}), ...(f.people?.length ? { people: f.people } : {}), ...(f.mentioned?.length ? { mentioned: f.mentioned } : {}), ...(f.access ? { access: f.access } : {}), ...(f.invited?.length ? { invited: f.invited } : {}), ...(f.facts.unseenReply ? { unseen: f.facts.unseenReply } : {}), ...(f.facts.outcome ? { outcome: f.facts.outcome } : {}), ...(f.facts.pendingAsk ? { pendingAsk: f.facts.pendingAsk } : {}), ...(f.facts.pendingAsk && f.facts.pendingApproval ? { pendingApproval: true as const } : {}),
   ...(f.usage ? { usage: f.usage } : {}), ...(f.taskUsage ? { taskUsage: f.taskUsage } : {}), ...(f.board ? { board: f.board } : {}), ...(f.stopping ? { stopping: f.stopping } : {}), ...(f.ci?.length ? { ci: f.ci } : {}), ...(f.background?.tasks.length ? { background: f.background } : {}),
   // working: every conversation with a turn on, a plain thread too (its owner): a card posted mid-turn makes it `you`, and
   // the client keeps the « X is working… » line from this list until the turn ends.
@@ -2421,7 +2497,7 @@ async function outcome(deps: Deps, thread: StoredThread, f: any, reply: (f: HubF
   }
   await reply({ v: 2, type: 'ack', client_id: f.client_id, thread: thread.id, msg_id: '' });
   // Done: the agent gives the hand back, the next thread of the space goes. "Waiting" keeps it (not finished).
-  if (out.kind === 'done') { await leave(deps, space!, next, false); await advancePlan(deps, space!, next); await closedLeads(deps, space!, next, settled as string[]); }
+  if (out.kind === 'done') { await leave(deps, space!, next, false); await advancePlan(deps, space!, next); await afterNotify(deps, next); await closedLeads(deps, space!, next, settled as string[]); }
   if (out.kind === 'done' && next.from) await welcomeTaskDone(deps, next).catch(e => console.error('welcome_step_failed', (e as Error)?.name)); // « a first real task » (hub/src/welcome.ts)
   const by = human ? human.author.id : next.opener;
   if (learned && by && !next.access && space!.trusted.includes(by)) await addLesson(deps, space!, next, by, learned).catch(e => console.error('lesson_failed', (e as Error)?.message?.slice(0, 200)));
@@ -2513,7 +2589,9 @@ export async function kickoff(deps: Deps, space: Space, thread: StoredThread, by
     parent = await deps.store.getThread(thread.from!);
     const src = await deps.store.lastMessages(thread.from!, 100);
     // A plan step: its card may be older than the parent's last 100 messages, read it directly.
-    card = thread.plan ? await deps.store.getMessage(thread.plan.parent, thread.plan.card) ?? undefined : src.find(m => m.type === 'propose' && m.propose?.thread === thread.id);
+    // A thread that waited on its dependencies: its card too (hub/src/after.ts).
+    card = thread.plan ? await deps.store.getMessage(thread.plan.parent, thread.plan.card) ?? undefined
+      : (thread.fromCard ? await deps.store.getMessage(thread.from!, thread.fromCard) : null) ?? src.find(m => m.type === 'propose' && m.propose?.thread === thread.id);
     before = card && parent?.kind === 'topic' && (!thread.plan || thread.plan.step === 0) ? src.filter(m => m.id < card!.id) : [];
   }
   const [first, ...later] = msgs;
@@ -2761,8 +2839,9 @@ async function admin(deps: Deps, who: Principal, f: any, reply: (f: HubFrame) =>
   if (f.type === 'admin.spaces') {
     const d = await directory(deps);
     const mine = d.spaces.filter(s => isSpaceAdmin(s, who.id) || (platform && s.members.includes(who.id)));
-    // A validated account with no space of its own yet opens the creation form (hub/src/accounts.ts).
-    need(mine.length > 0 || !!(await deps.store.getProfile(who.id))?.validated, 'forbidden');
+    // A validated account with no space of its own yet opens the creation form (hub/src/accounts.ts), and so does a
+    // global admin with no space (a fresh platform: the first admin's « New space » waited forever on `forbidden`).
+    need(mine.length > 0 || platform || !!(await deps.store.getProfile(who.id))?.validated, 'forbidden');
     const ids = new Set(mine.map(s => s.id)), seen = new Set(mine.flatMap(s => s.members)), served = new Set(mine.flatMap(s => agentsOf(s)));
     const pending = await deps.users?.pending() ?? new Map<string, number>();
     // Directory: the members of their spaces only, a global admin too (accounts are listed on the Platform page only,
@@ -2778,6 +2857,8 @@ async function admin(deps: Deps, who: Principal, f: any, reply: (f: HubFrame) =>
       agents: theirs, owned,
       invites: (await invitesOf(deps, d.instances)).filter(i => ids.has(i.space)),
       plugins: Object.fromEntries(Object.entries(plugins).filter(([a]) => shown.has(a))),
+      // No name yet (a new account): its pilot request's name prefills « Your name » of the new-space form.
+      ...await (async () => { if (d.people.has(who.id)) return {}; const n = validName((await deps.store.listPilots()).find(p => p.account === who.id)?.name); return n ? { myName: n } : {}; })(),
       // pending invitations by e-mail (hub/src/members.ts) of the spaces in this list: one read per open space
       emailInvites: (await Promise.all(mine.filter(s => !s.archived).map(s => invitesView(deps, s)))).flat() });
     return;
@@ -2868,6 +2949,7 @@ async function admin(deps: Deps, who: Principal, f: any, reply: (f: HubFrame) =>
   const cur = d.spaces.find(s => s.id === f.space) ?? null;
   if (f.version === null) { need(!RESERVED_SPACES.includes(f.space), 'reserved'); need(!cur, 'exists'); }
   else { need(!!cur, 'forbidden'); need((cur!.version ?? 0) === f.version, 'stale'); }
+  need(!f.agents.some((a: string) => isAllName(a) && !cur?.agents?.includes(a)), 'bad_agent'); // « @all » (protocol/everyone.ts)
   // Icon (hub/src/spaceicon.ts): missing = unchanged, '' = the folder; a heavy image is refused, never shrunk here.
   const icon = iconAfterSave(f.icon, cur?.icon);
   need(!('error' in icon), 'error' in icon ? icon.error : undefined);
@@ -2916,6 +2998,10 @@ async function admin(deps: Deps, who: Principal, f: any, reply: (f: HubFrame) =>
   // An agent new to this space: brought by its owner only (hub/src/myagents.ts mayBring), the global admin aside.
   if (!global) for (const a of f.agents as string[]) need(agentsOf(cur ?? {}).includes(a) || await mayBring(deps, d.spaces, who.id, a), 'forbidden');
   const names = { ...(cur?.names ?? {}) };
+  // A creator the hub knows no name for (a new account): the name typed in the form (« Your name »), else the id's start.
+  if (f.version === null && f.myName !== undefined && !d.people.has(who.id)) {
+    const n = validName(f.myName); need(!!n && !isAllName(n), 'bad_name'); names[who.id] = n!;
+  }
   for (const m of f.members as string[]) names[m] ??= d.people.get(m) ?? m.slice(0, 6);
   const roles = { ...(cur?.roles ?? {}) };
   for (const m of f.members as string[]) if (!roles[m] && d.roles.get(m)) roles[m] = d.roles.get(m)!;
@@ -2964,7 +3050,7 @@ async function admin(deps: Deps, who: Principal, f: any, reply: (f: HubFrame) =>
   if (boardDriven(next) && !boardDriven(cur!)) {
     // Switch to the board driver: no more hand nor queues (a queued thread would wait forever), and the import of
     // the open issues starts now instead of at the next poll.
-    for (const l of await deps.store.listLocks(next.id)) await mutateLock(deps, next.id, l.agent, x => x.holders.length || x.queue.length ? { ...x, holders: [], queue: [], by: {}, delivered: {}, talk: {} } : null);
+    for (const l of await deps.store.listLocks(next.id)) await mutateLock(deps, next.id, l.agent, x => x.holders.length || x.queue.length ? { ...x, holders: [], queue: [], by: {}, delivered: {}, talk: {}, forced: [] } : null);
     if (next.github) await deps.queueGithub?.({ kind: 'poll', space: next.id });
     // GitLab board: the import runs in the GitHub Lambda (time), or here on a standalone server (no queue).
     else if (deps.queueGithub) await deps.queueGithub({ kind: 'glpoll', space: next.id });

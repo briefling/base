@@ -2,6 +2,7 @@
 // the gates and the dispatch: the admin gate of `admin()` for agent.invite/revoke/remove, the join connection kind for
 // agent.join.
 import { createHash, randomBytes } from 'node:crypto';
+import { isAllName } from '../../protocol/everyone.ts';
 import { AGENT_CODE_BYTES, AGENT_INVITE_TTL_MS, AGENT_RE, type AgentInvite, type HubFrame, type Principal } from '../../protocol/frames.ts';
 import { agentsOf, withDefaultOwner } from './agentowners.ts';
 import { mayBring } from './myagents.ts';
@@ -68,7 +69,7 @@ export async function dropAgent(deps: Deps, spaceId: string, agent: string): Pro
 
 export async function agentInvite(deps: Deps, who: Principal, f: any, reply: (f: HubFrame) => Promise<boolean>) {
   const agent = agentOf(f.agent);
-  need(AGENT_RE.test(agent), 'bad_agent');
+  need(AGENT_RE.test(agent) && !isAllName(agent), 'bad_agent'); // « all » reads as @all (protocol/everyone.ts)
   const space = await deps.store.getSpace(f.space);
   need(!!space && !space.archived, 'forbidden');
   const instances = await deps.store.listInstances();

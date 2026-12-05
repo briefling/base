@@ -10,6 +10,7 @@ import { ACTION_LOG_MAX, ACTION_MAX_HOLDERS, AGENT_RE, DEFAULT_ACTION, MAX_RESOU
 import { MAX_SPACE_AGENTS } from './agents.ts';
 import { logEvent } from './details.ts';
 import { queuedNow } from './queuetalk.ts';
+import { passedGo } from '../../protocol/relay.ts';
 import { type Deps, type Space, type StoredResource, type StoredThread, Refused, addressed, afterSpaceChange, agentsOf, boardDriven, broadcast, canAdmin, canSee, deliver, id,
   inTurn, mutateThread, need, omit, parallelOf, publicThread, str, turnAuthor, wakes } from './router.ts';
 
@@ -24,8 +25,8 @@ const without = (deps: Deps, r: StoredResource, thread: string, agent?: string):
   return { ...r, holders: r.holders.filter((_, i) => keep[i]), agents: r.agents.filter((_, i) => keep[i]), since: now, ...(log ? { log } : {}) };
 };
 /** The take's line, newest last, the oldest dropped past ACTION_LOG_MAX (written with the record: no index, no extra write). */
-const take = (thread: string, agent: string, by: string | null | undefined, go: boolean, at: number): ActionTake =>
-  ({ thread, agent, ...(by ? { by } : {}), ...(go ? { go: true as const } : {}), at });
+const take = (thread: string, agent: string, by: string | null | undefined, go: boolean, at: number, via?: string): ActionTake =>
+  ({ thread, agent, ...(by ? { by } : {}), ...(go ? { go: true as const } : {}), ...(via ? { via } : {}), at });
 const logged = (r: StoredResource, t: ActionTake) => [...(r.log ?? []), t].slice(-ACTION_LOG_MAX);
 
 /** Read-modify-write of an action, optimistic lock, 3 attempts. Returns the record as written (or as read when `fn` changes nothing). */
@@ -45,11 +46,11 @@ export async function mutateAction(deps: Deps, space: string, action: string, fn
 
 /**
  * Did a human who may make `agent` act here wake its current turn? The last such message addressed to it must be newer
- * than the last time another agent's mention (or poll) woke it (`relay.woke`, hub/src/relay.ts): a mention is never a
- * go. No human message for it at all: the agent in charge's turn acts for the opener of a card or a routine's lead.
- * Returns the human who gave the go (null: none).
+ * than the last time another agent's mention (or poll) woke it (`relay.woke`, hub/src/relay.ts): a mention alone is
+ * never a go. No human message for it at all: the agent in charge's turn acts for the opener of a card or a routine's
+ * lead. Returns the human who gave the go (null: none). Only a direct go: it is what a mention may pass on.
  */
-export async function humanGo(deps: Deps, space: Space, thread: StoredThread, agent: string): Promise<string | null> {
+export async function directGo(deps: Deps, space: Space, thread: StoredThread, agent: string): Promise<string | null> {
   const woke = thread.relay?.woke?.[agent] ?? 0;
   const last = await deps.store.lastMessages(thread.id, 100);
   for (let i = last.length - 1; i >= 0; i--) {
@@ -59,6 +60,19 @@ export async function humanGo(deps: Deps, space: Space, thread: StoredThread, ag
     return m.at > woke ? m.author.id : null;
   }
   return agent === thread.owner && !woke ? await turnAuthor(deps, space, thread) : null;
+}
+
+/**
+ * The human go for `action` in `agent`'s current turn: its own (directGo), else the one passed on by the mention that
+ * woke this turn (inherited go, protocol/relay.ts `passedGo`): the mentioning agent had a direct go and named `action`.
+ * Only that action, only that woken turn, never in a chain (a passed go is never passed on). `via`: the agent that
+ * passed it on.
+ */
+export async function humanGo(deps: Deps, space: Space, thread: StoredThread, agent: string, action: string): Promise<{ by: string; via?: string } | null> {
+  const own = await directGo(deps, space, thread, agent);
+  if (own) return { by: own };
+  const g = passedGo(thread.relay, agent, action);
+  return g && wakes(space, g.by, thread) ? { by: g.by, via: g.from } : null;
 }
 
 /**
@@ -82,9 +96,9 @@ export async function acquire(deps: Deps, thread: StoredThread, as: string, f: a
   const o = actionOpts(p, name);
   if (!allowedTo(o, as)) throw new Refused('not_allowed', o.agents.join(', '));
   const by = await turnAuthor(deps, space!, thread); need(!!by, 'no_turn');
-  const go = o.go ? await humanGo(deps, space!, thread, as) : null;
+  const go = o.go ? await humanGo(deps, space!, thread, as, name) : null;
   if (o.go && !go) throw new Refused('no_go');
-  const who = go ?? by!;
+  const who = go?.by ?? by!, via = go?.via;
   let granted = false, queued = false, holder: string | null = null, position = 0, changed = false;
   await mutateAction(deps, space!.id, name, r => {
     granted = false; queued = false; holder = null; position = 0; changed = false;
@@ -92,7 +106,7 @@ export async function acquire(deps: Deps, thread: StoredThread, as: string, f: a
     if (!r.holders.includes(thread.id) && r.holders.length < o.max) {
       granted = true; changed = true;
       return { ...r, holders: [...r.holders, thread.id], agents: [...r.agents, as], queue: r.queue.filter(x => x !== thread.id), by: omit(r.by, thread.id), since: deps.now(),
-        log: logged(r, take(thread.id, as, who, o.go, deps.now())) };
+        log: logged(r, take(thread.id, as, who, o.go, deps.now(), via)) };
     }
     holder = r.holders[0] ?? null;
     if (guest) return null; // a guest never parks the thread of the agent in charge
@@ -102,7 +116,7 @@ export async function acquire(deps: Deps, thread: StoredThread, as: string, f: a
     changed = true; position = r.queue.length + 1;
     return { ...r, queue: [...r.queue, thread.id], by: { ...r.by, [thread.id]: who } };
   });
-  if (changed) await logEvent(deps, thread, granted ? { at: deps.now(), kind: 'resource', resource: name, op: 'acquired', agent: as, by: who, ...(o.go ? { go: true as const } : {}) }
+  if (changed) await logEvent(deps, thread, granted ? { at: deps.now(), kind: 'resource', resource: name, op: 'acquired', agent: as, by: who, ...(o.go ? { go: true as const } : {}), ...(via ? { via } : {}) }
     : { at: deps.now(), kind: 'resource', resource: name, op: 'queued', agent: as });
   if (queued) {
     const t = await mutateThread(deps, thread.id, { type: 'parked', resource: name });

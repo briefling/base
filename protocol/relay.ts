@@ -16,8 +16,37 @@ export const relayMaxOf = (s: { relayMax?: number }): number => validRelayMax(s.
  * and the late write of its message, relay it once). `capped`: the limit notice is posted.
  * `woke`: when another agent's mention (or poll) last woke each agent here, kept across counts: such a turn is no human
  * go for an action (hub/src/actions.ts humanGo).
+ * `goes`: the human go passed on with that wake (inherited go): the waking agent had a human's go and its mention named
+ * actions that need one. Valid for that wake only (`at` = its `woke`), cleared at the end of the woken agent's turn.
  */
-export interface RelayState { since: string; n: Record<string, number>; seen: Record<string, string>; capped?: true; woke?: Record<string, number> }
+export interface RelayState { since: string; n: Record<string, number>; seen: Record<string, string>; capped?: true; woke?: Record<string, number>; goes?: Record<string, RelayGo> }
+/**
+ * A human go passed on by a mention: `by` gave it to `from`, which named `actions` when it woke the agent at `at`.
+ * `live`: the woken turn started (its end then removes the go; an older turn ending before it never does).
+ */
+export interface RelayGo { by: string; from: string; actions: string[]; at: number; live?: true }
+
+/**
+ * Actions named in a mentioning message, among `actions` (the space's actions that need a human go): the exact name,
+ * not inside a longer word or name (`stack:prod` never matches `stack:prod-eu`).
+ */
+export function namedActions(text: string, actions: readonly string[]): string[] {
+  const words = new Set(text.split(/[^\w:.-]+/).map(w => w.replace(/[.:-]+$/, '')));
+  return actions.filter(a => words.has(a));
+}
+
+/** The go passed on to `agent` for `action` by its current wake, if any. */
+export function passedGo(relay: RelayState | undefined, agent: string, action: string): RelayGo | null {
+  const g = relay?.goes?.[agent];
+  return g && g.at === relay?.woke?.[agent] && g.actions.includes(action) ? g : null;
+}
+
+/** `relay` without `agent`'s passed go (its woken turn ended). */
+export function withoutGo(relay: RelayState, agent: string): RelayState {
+  const { [agent]: _, ...goes } = relay.goes ?? {};
+  const { goes: __, ...rest } = relay;
+  return Object.keys(goes).length ? { ...rest, goes } : rest;
+}
 
 export type RelayStep = { wake: string[]; next: RelayState; notice: boolean };
 

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { retryThrottled, frameKind, bodyKind, RETRY_WAITS_MS } from '../src/throttle.ts';
+import { retryThrottled, frameKind, bodyKind, failedFrame, RETRY_WAITS_MS } from '../src/throttle.ts';
 
 const tooMany = (name = 'TooManyRequestsException') => Object.assign(new Error('Too Many Requests'), { name });
 
@@ -36,4 +36,13 @@ test('frameKind / bodyKind: short log-safe labels, never the content', () => {
   assert.equal(frameKind(null), '?');
   assert.equal(bodyKind('{"v":2,"type":"post","text":"hello"}'), 'post');
   assert.equal(bodyKind('{not json'), '?');
+});
+
+test('failedFrame: a 413 reply is too_large, a failed sync names its space (checked id only)', () => {
+  const big = Object.assign(new Error('UnknownError'), { name: 'Unknown', $metadata: { httpStatusCode: 413 } });
+  assert.deepEqual(failedFrame('{"v":2,"type":"sync","space":"briefling"}', big), { v: 2, type: 'error', code: 'too_large', space: 'briefling' });
+  assert.deepEqual(failedFrame('{"v":2,"type":"sync","space":"briefling"}', new Error('boom')), { v: 2, type: 'error', code: 'internal', space: 'briefling' });
+  assert.deepEqual(failedFrame('{"v":2,"type":"post","space":"briefling"}', big), { v: 2, type: 'error', code: 'too_large' });
+  for (const space of ['../x', '', 'a'.repeat(65), 42, null]) assert.deepEqual(failedFrame(JSON.stringify({ v: 2, type: 'sync', space }), new Error('x')), { v: 2, type: 'error', code: 'internal' });
+  assert.deepEqual(failedFrame('{not json', new Error('x')), { v: 2, type: 'error', code: 'internal' });
 });

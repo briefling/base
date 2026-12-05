@@ -171,10 +171,10 @@ export function storeContract(name: string, open: () => Promise<Backend>, quirks
     const sp = uid('s'), old = uid('t'), recent = uid('t');
     await s.putThread(thread(old, sp, { updatedAt: 100 }), null);
     await s.putThread(thread(recent, sp, { updatedAt: 500, kind: 'topic', from: 'x', author: 'blair', outcome: { kind: 'done', at: 1 },
-      usage: { usd: 1 }, tags: { tags: ['hub'] }, heading: { text: 'h', by: { kind: 'agent', id: 'g' }, at: 1 }, archived: { by: 'b', at: 2 } }), null);
+      usage: { usd: 1 }, tags: { tags: ['hub'] }, heading: { text: 'h', by: { kind: 'agent', id: 'g' }, at: 1 }, archived: { by: 'b', at: 2 }, closedAt: 3 }), null);
     const rows: any[] = await s.listThreads(sp, 500);
     assert.deepEqual(rows.map(t => t.id), [recent]);
-    for (const f of ['id', 'space', 'kind', 'from', 'title', 'author', 'owner', 'state', 'archived', 'usage', 'updatedAt', 'version', 'tags', 'heading'])
+    for (const f of ['id', 'space', 'kind', 'from', 'title', 'author', 'owner', 'state', 'archived', 'closedAt', 'usage', 'updatedAt', 'version', 'tags', 'heading'])
       assert.ok(rows[0][f] !== undefined, `field ${f}`);
     assert.equal((await s.listThreads(sp, 0)).length, 2);
   });

@@ -38,11 +38,12 @@ test('Later: ideas of the space only, last activity first', () => {
   assert.deepEqual(laterOf(all, 's').map(f => f.id), ['new', 'old']);
 });
 
-test('Closed: one list, finished (last activity) and archived (archive date) mixed, most recent first', () => {
-  const all = [th('c1', 'done', { updatedAt: 1 }), th('fin', 'calm', { updatedAt: 6.5, ...done }), th('c2', 'done', { updatedAt: 8 }), th('idea', 'idea'),
+test('Closed: one list, finished and archived mixed, by closing date (never the activity after it), most recent first', () => {
+  const all = [th('c1', 'done', { updatedAt: 1 }), th('fin', 'calm', { updatedAt: 20, outcome: { kind: 'done', at: 6.5 } }), th('c2', 'done', { updatedAt: 8 }), th('idea', 'idea'),
     th('a1', 'calm', { updatedAt: 9, archived: { at: 5 } }), th('a2', 'done', { updatedAt: 1, archived: { at: 7 } }),
+    th('lead', 'done', { updatedAt: 30, closedAt: 7.5 }),
     th('t', 'calm', { kind: 'topic', archived: { at: 6 } }), th('x', 'done', { space: 'x' }), th('q', 'calm', { updatedAt: 10 })];
-  assert.deepEqual(closedOf(all, 's').map(f => f.id), ['c2', 'a2', 'fin', 't', 'a1', 'c1']);
+  assert.deepEqual(closedOf(all, 's').map(f => f.id), ['c2', 'lead', 'a2', 'fin', 't', 'a1', 'c1']);
 });
 
 test('filter counters: In progress = the space list (no topic, no shelf, archived out), Later = its ideas; other spaces out', () => {

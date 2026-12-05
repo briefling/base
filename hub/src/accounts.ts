@@ -36,7 +36,7 @@ export function spacesLeft(p: Profile | null): number {
 export const canCreateSpace = (p: Profile | null): boolean => spacesLeft(p) > 0;
 
 /** Validates (or unvalidates) an account, its quota kept unless one is given. */
-export async function setValidated(deps: Deps, user: string, validated: boolean, quota?: AccountQuota): Promise<void> {
+export async function setValidated(deps: Pick<Deps, 'store'>, user: string, validated: boolean, quota?: AccountQuota): Promise<void> {
   const cur = await deps.store.getProfile(user);
   const q = quota ?? cur?.quota;
   await deps.store.putProfile(user, { validated, ...(q?.spaces !== undefined ? { quota: q } : {}) });

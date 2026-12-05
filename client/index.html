@@ -24,12 +24,15 @@
 <!-- Splash: static so it animates before app.js loads (CSS only, no inline style: CSP). Inside #app on purpose: a stale cached app.js
      replaces it on its first render (never stuck); the current one moves it out of #app first, then takes it down (client/src/boot.ts). -->
 <div id="app"><div id="splash" class="splash" role="status" aria-live="polite">
-<svg class="cup" viewBox="0 0 24 24" width="72" height="72" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-<path class="steam s1" d="M6 2v2"/><path class="steam s2" d="M10 2v2"/><path class="steam s3" d="M14 2v2"/>
-<path d="M16 8a1 1 0 0 1 1 1v8a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1h14a4 4 0 1 1 0 8h-1"/>
-</svg>
+<!-- The logo (paths of favicon.svg): the two voices draw themselves (pathLength=1), the small bubble breathes, 5 s loop. -->
+<svg class="logo" viewBox="0 0 64 64" width="76" height="76" aria-hidden="true"><defs><linearGradient id="splash-c" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff7a3d"/><stop offset="1" stop-color="#d2402a"/></linearGradient></defs>
+<rect width="64" height="64" rx="15" fill="url(#splash-c)"/>
+<g transform="translate(32 32) scale(1.540) translate(-32.917 -40.019)" fill="none" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+<path class="voice v1" pathLength="1" d="M23 44V40A10 10 0 0 1 36 30.5" stroke="#fff"/>
+<path class="voice v2" pathLength="1" d="M42 36A10 10 0 0 1 33 50H23" stroke="#ffd9c2"/>
+<g class="in"><path d="M23 50V40A10 10 0 1 1 33 50Z" transform="translate(33 40) scale(0.5) translate(-33 -40)" fill="#fff" fill-opacity="0.25" stroke="none"/></g>
+</g></svg>
 <div class="word">brief<span>ling</span></div>
-<div class="dots" aria-hidden="true"><i></i><i></i><i></i></div>
 <div class="msg"></div>
 </div></div>
 </body>

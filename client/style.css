@@ -21,33 +21,51 @@ button{font:inherit;cursor:pointer}
 .splash{position:fixed;inset:0;z-index:50;background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;padding-bottom:6vh;
   animation:splash-in .5s ease-out both;transition:opacity .4s ease}
 .splash.out{opacity:0;pointer-events:none}
-.splash .cup{color:var(--muted);overflow:visible;animation:splash-up .7s .1s ease-out both}
+.splash .logo{display:block;animation:splash-up .7s .1s ease-out both}
+/* Logo loop (5 s): white voice draws, peach voice 6 % later, small bubble appears and breathes twice, voices erase.
+   Dash 1 + gap 1.1 on pathLength=1, offsets ±1.02: nothing of the dash (nor its round cap) touches the path when hidden. */
+.splash .voice{stroke-dasharray:1 1.1;stroke-dashoffset:1.02;animation:splash-voice 5s ease-in-out infinite both}
+.splash .v2{animation-name:splash-voice2}
+.splash .in{transform-box:fill-box;transform-origin:center;opacity:0;animation:splash-bubble 5s ease-in-out infinite both}
+@keyframes splash-voice{0%{stroke-dashoffset:1.02}14%,80%{stroke-dashoffset:0}94%,100%{stroke-dashoffset:-1.02}}
+@keyframes splash-voice2{0%,6%{stroke-dashoffset:1.02}20%,86%{stroke-dashoffset:0}100%{stroke-dashoffset:-1.02}}
+@keyframes splash-bubble{0%,14%{opacity:0;transform:scale(.4)}22%,52%,80%{opacity:1;transform:none}37%,67%{opacity:.45;transform:scale(.82)}92%,100%{opacity:0;transform:none}}
 .splash .word{font-size:30px;font-weight:300;letter-spacing:-.01em;color:var(--ink);margin-top:14px;animation:splash-up .7s .25s ease-out both}
 .splash .word span{color:var(--you)}
-.splash .dots{display:flex;gap:6px;margin-top:18px;height:6px}
-.splash .dots i{width:5px;height:5px;border-radius:50%;background:var(--faint);animation:splash-dot 1.4s ease-in-out infinite both}
-.splash .dots i:nth-child(2){animation-delay:.2s}.splash .dots i:nth-child(3){animation-delay:.4s}
 .splash .msg{min-height:20px;margin-top:16px;font-size:13.5px;color:var(--muted);text-align:center;padding:0 24px}
 .splash.slow .msg{color:var(--err)}
 @keyframes splash-in{from{opacity:0}}
 @keyframes splash-up{from{opacity:0;transform:translateY(6px)}}
-@keyframes splash-dot{0%,80%,100%{opacity:.25;transform:scale(.8)}40%{opacity:1;transform:none}}
-@media (prefers-reduced-motion:reduce){.splash,.splash .cup,.splash .word,.splash .dots i{animation:none;transition:none}}
+@media (prefers-reduced-motion:reduce){.splash,.splash .logo,.splash .word,.splash .voice,.splash .in{animation:none;transition:none}
+  .splash .voice{stroke-dasharray:none;stroke-dashoffset:0}.splash .in{opacity:1}}
 /* Hidden while the sign-in screen is up (no session), back once signed in (its entrance animation replays). */
 .splash.hide{display:none}
 /* In-app sign-in (client/src/login.ts): a card centred on the app background, app font and theme, theme + language at the top. */
-.login{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:56px 16px 8vh;position:relative}
+/* Sign-in screen (client/src/loginview.ts): the Lounge's cups and bulbs (--tex-cups, light and dark) under a warm glow,
+   the app icon and word mark above a centred card. Phone: from the top, roomier fields, 16px text (no iOS zoom). */
+.login{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:64px 16px 8vh;position:relative;
+  background:radial-gradient(ellipse 55% 42% at 50% 40%,color-mix(in srgb,var(--pri) 13%,transparent),transparent 72%),var(--tex-cups) 0 0/240px 240px,var(--bg)}
 .login-top{position:absolute;top:14px;right:16px;display:flex;align-items:center;gap:8px}
-.login-card{width:min(380px,100%);background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:0 16px 48px var(--shadow-l);padding:26px 26px 18px;display:flex;flex-direction:column}
-.login-brand{display:flex;flex-direction:column;align-items:center;color:var(--muted);margin-bottom:16px}
-.login-brand .word{font-size:26px;font-weight:300;letter-spacing:-.01em;color:var(--ink);margin-top:6px}.login-brand .word span{color:var(--you)}
-.login-card h1{font-size:17px;font-weight:600;color:var(--ink);text-align:center}
-.login-card>p.sp-hint{text-align:center;margin-top:6px}
-.login-note{margin-top:14px;font-size:13px;color:var(--ink);background:var(--hover);border:1px solid var(--line);border-radius:8px;padding:7px 10px}
+.login-brand{display:flex;flex-direction:column;align-items:center;text-align:center;margin-bottom:22px;animation:splash-up .6s ease-out both}
+.login-logo{display:block;width:64px;height:64px;border-radius:16px;box-shadow:0 10px 26px color-mix(in srgb,var(--pri) 32%,transparent),0 2px 6px var(--shadow-l)}
+.login-brand .word{font-size:34px;font-weight:300;letter-spacing:-.02em;line-height:1.1;color:var(--ink);margin-top:14px}.login-brand .word span{color:var(--you)}
+.login-tag{margin-top:6px;font-size:14px;color:var(--muted)}
+.login-card{width:min(400px,100%);background:color-mix(in srgb,var(--card) 94%,transparent);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);
+  border:1px solid var(--line);border-radius:18px;box-shadow:0 2px 6px var(--shadow),0 24px 60px var(--shadow-l);padding:26px 28px 20px;display:flex;flex-direction:column}
+.login-card h1{font-size:19px;font-weight:600;letter-spacing:-.01em;color:var(--ink);text-align:center;margin-bottom:4px}
+.login-card>p.sp-hint{text-align:center;margin-top:4px}
+.login-card .sp-field input:not(.vh):not([type=checkbox]){height:44px;font-size:15px;border-radius:10px}
+.login-note{margin-top:14px;font-size:13px;color:var(--ink);background:var(--hover);border:1px solid var(--line);border-radius:10px;padding:8px 11px}
 .login-card .login-err{margin:14px 0 0}
-.login-go{margin-top:20px;width:100%}
-.login-links{display:flex;justify-content:space-between;gap:12px;margin-top:14px;flex-wrap:wrap}
-.login-links .linkbtn{font-size:12.5px}.login-links .linkbtn:only-child{margin:0 auto}
+.login-go{margin-top:22px;width:100%;height:46px;font-size:15px;border-radius:10px}
+.login-links{display:flex;justify-content:space-between;gap:12px;margin-top:16px;flex-wrap:wrap}
+.login-links .linkbtn{font-size:13px}.login-links .linkbtn:only-child{margin:0 auto}
+@media (max-width:520px){
+  .login{justify-content:flex-start;padding:68px 14px 32px}
+  .login-brand{margin-bottom:18px}.login-logo{width:56px;height:56px;border-radius:14px}.login-brand .word{font-size:30px;margin-top:12px}
+  .login-card{padding:22px 18px 18px;border-radius:16px}
+  .login-card .sp-field input:not(.vh):not([type=checkbox]){font-size:16px}
+}
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 /* After the first load: connection banner (WebSocket lost / browser offline), centred at the top, no layout shift. */
 .netbar{position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:40;display:flex;align-items:center;gap:7px;font-size:12.5px;
@@ -231,33 +249,38 @@ html.resizing,html.resizing *{cursor:col-resize!important;user-select:none!impor
    the scrolled content (`.sc-in`, inside the scroller), so it scrolls with the messages: a mask on a ::before of the view stayed still,
    and `background-attachment:local` on the scroller lagged behind the text (iOS/WebKit async scrolling repaints it late).
    The header and composer have their own background and stay clean. */
-:root{--tex-cups:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240' fill='none' stroke='%231d1b18' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cg opacity='.06'%3E%3Cdefs%3E%3Cpath id='c' d='M10 2v2M14 2v2M6 2v2M16 8a1 1 0 0 1 1 1v8a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1h14a4 4 0 1 1 0 8h-1'/%3E%3Cpath id='b' d='M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5M9 18h6M10 22h4M12 -3v-2M4 0l-1.5-1.5M20 0l1.5-1.5'/%3E%3Cpath id='s' d='M12 4v5M12 15v5M4 12h5M15 12h5'/%3E%3C/defs%3E%3Cuse href='%23c' transform='translate%2834 36%29 rotate%28-14%29 scale%281.3%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%28150 28%29 rotate%2810%29 scale%281.0%29 translate%28-12 -12%29'/%3E%3Cuse href='%23c' transform='translate%2896 104%29 rotate%2818%29 scale%281.1%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%28204 112%29 rotate%28-12%29 scale%281.2%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%2840 178%29 rotate%288%29 scale%281.05%29 translate%28-12 -12%29'/%3E%3Cuse href='%23c' transform='translate%28150 196%29 rotate%28-20%29 scale%281.15%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%28100 30%29 rotate%280%29 scale%280.5%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%2830 110%29 rotate%280%29 scale%280.45%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%28210 206%29 rotate%280%29 scale%280.5%29 translate%28-12 -12%29'/%3E%3C/g%3E%3C/svg%3E");--tex-grid:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='60' fill='none' stroke='%231f5fbf' stroke-linecap='round'%3E%3Cg opacity='.14'%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 6.5H60M6.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 12.5H60M12.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 18.5H60M18.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 24.5H60M24.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 30.5H60M30.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 36.5H60M36.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 42.5H60M42.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 48.5H60M48.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 54.5H60M54.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='0.6'/%3E%3Cpath d='M0 30.5H60M30.5 0V60' stroke-width='0.6'/%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='1.1'/%3E%3C/g%3E%3C/svg%3E")}
-:root[data-theme="dark"]{--tex-cups:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240' fill='none' stroke='%23e8e6e3' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cg opacity='.07'%3E%3Cdefs%3E%3Cpath id='c' d='M10 2v2M14 2v2M6 2v2M16 8a1 1 0 0 1 1 1v8a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1h14a4 4 0 1 1 0 8h-1'/%3E%3Cpath id='b' d='M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5M9 18h6M10 22h4M12 -3v-2M4 0l-1.5-1.5M20 0l1.5-1.5'/%3E%3Cpath id='s' d='M12 4v5M12 15v5M4 12h5M15 12h5'/%3E%3C/defs%3E%3Cuse href='%23c' transform='translate%2834 36%29 rotate%28-14%29 scale%281.3%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%28150 28%29 rotate%2810%29 scale%281.0%29 translate%28-12 -12%29'/%3E%3Cuse href='%23c' transform='translate%2896 104%29 rotate%2818%29 scale%281.1%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%28204 112%29 rotate%28-12%29 scale%281.2%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%2840 178%29 rotate%288%29 scale%281.05%29 translate%28-12 -12%29'/%3E%3Cuse href='%23c' transform='translate%28150 196%29 rotate%28-20%29 scale%281.15%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%28100 30%29 rotate%280%29 scale%280.5%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%2830 110%29 rotate%280%29 scale%280.45%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%28210 206%29 rotate%280%29 scale%280.5%29 translate%28-12 -12%29'/%3E%3C/g%3E%3C/svg%3E");--tex-grid:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='60' fill='none' stroke='%236ea8ff' stroke-linecap='round'%3E%3Cg opacity='.14'%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 6.5H60M6.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 12.5H60M12.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 18.5H60M18.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 24.5H60M24.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 30.5H60M30.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 36.5H60M36.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 42.5H60M42.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 48.5H60M48.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 54.5H60M54.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='0.6'/%3E%3Cpath d='M0 30.5H60M30.5 0V60' stroke-width='0.6'/%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='1.1'/%3E%3C/g%3E%3C/svg%3E")}
-@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--tex-cups:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240' fill='none' stroke='%23e8e6e3' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cg opacity='.07'%3E%3Cdefs%3E%3Cpath id='c' d='M10 2v2M14 2v2M6 2v2M16 8a1 1 0 0 1 1 1v8a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1h14a4 4 0 1 1 0 8h-1'/%3E%3Cpath id='b' d='M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5M9 18h6M10 22h4M12 -3v-2M4 0l-1.5-1.5M20 0l1.5-1.5'/%3E%3Cpath id='s' d='M12 4v5M12 15v5M4 12h5M15 12h5'/%3E%3C/defs%3E%3Cuse href='%23c' transform='translate%2834 36%29 rotate%28-14%29 scale%281.3%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%28150 28%29 rotate%2810%29 scale%281.0%29 translate%28-12 -12%29'/%3E%3Cuse href='%23c' transform='translate%2896 104%29 rotate%2818%29 scale%281.1%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%28204 112%29 rotate%28-12%29 scale%281.2%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%2840 178%29 rotate%288%29 scale%281.05%29 translate%28-12 -12%29'/%3E%3Cuse href='%23c' transform='translate%28150 196%29 rotate%28-20%29 scale%281.15%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%28100 30%29 rotate%280%29 scale%280.5%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%2830 110%29 rotate%280%29 scale%280.45%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%28210 206%29 rotate%280%29 scale%280.5%29 translate%28-12 -12%29'/%3E%3C/g%3E%3C/svg%3E");--tex-grid:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='60' fill='none' stroke='%236ea8ff' stroke-linecap='round'%3E%3Cg opacity='.14'%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 6.5H60M6.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 12.5H60M12.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 18.5H60M18.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 24.5H60M24.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 30.5H60M30.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 36.5H60M36.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 42.5H60M42.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 48.5H60M48.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 54.5H60M54.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='0.6'/%3E%3Cpath d='M0 30.5H60M30.5 0V60' stroke-width='0.6'/%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='1.1'/%3E%3C/g%3E%3C/svg%3E")}}
+:root{--tex-cups:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240' fill='none' stroke='%231d1b18' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cg opacity='.06'%3E%3Cdefs%3E%3Cpath id='c' d='M10 2v2M14 2v2M6 2v2M16 8a1 1 0 0 1 1 1v8a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1h14a4 4 0 1 1 0 8h-1'/%3E%3Cpath id='b' d='M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5M9 18h6M10 22h4M12 -3v-2M4 0l-1.5-1.5M20 0l1.5-1.5'/%3E%3Cpath id='s' d='M12 4v5M12 15v5M4 12h5M15 12h5'/%3E%3C/defs%3E%3Cuse href='%23c' transform='translate%2834 36%29 rotate%28-14%29 scale%281.3%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%28150 28%29 rotate%2810%29 scale%281.0%29 translate%28-12 -12%29'/%3E%3Cuse href='%23c' transform='translate%2896 104%29 rotate%2818%29 scale%281.1%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%28204 112%29 rotate%28-12%29 scale%281.2%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%2840 178%29 rotate%288%29 scale%281.05%29 translate%28-12 -12%29'/%3E%3Cuse href='%23c' transform='translate%28150 196%29 rotate%28-20%29 scale%281.15%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%28100 30%29 rotate%280%29 scale%280.5%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%2830 110%29 rotate%280%29 scale%280.45%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%28210 206%29 rotate%280%29 scale%280.5%29 translate%28-12 -12%29'/%3E%3C/g%3E%3C/svg%3E");--tex-grid:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='60' fill='none' stroke='%234a453e' stroke-linecap='round'%3E%3Cg opacity='.14'%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 6.5H60M6.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 12.5H60M12.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 18.5H60M18.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 24.5H60M24.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 30.5H60M30.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 36.5H60M36.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 42.5H60M42.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 48.5H60M48.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 54.5H60M54.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='0.6'/%3E%3Cpath d='M0 30.5H60M30.5 0V60' stroke-width='0.6'/%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='1.1'/%3E%3C/g%3E%3C/svg%3E")}
+:root[data-theme="dark"]{--tex-cups:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240' fill='none' stroke='%23e8e6e3' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cg opacity='.07'%3E%3Cdefs%3E%3Cpath id='c' d='M10 2v2M14 2v2M6 2v2M16 8a1 1 0 0 1 1 1v8a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1h14a4 4 0 1 1 0 8h-1'/%3E%3Cpath id='b' d='M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5M9 18h6M10 22h4M12 -3v-2M4 0l-1.5-1.5M20 0l1.5-1.5'/%3E%3Cpath id='s' d='M12 4v5M12 15v5M4 12h5M15 12h5'/%3E%3C/defs%3E%3Cuse href='%23c' transform='translate%2834 36%29 rotate%28-14%29 scale%281.3%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%28150 28%29 rotate%2810%29 scale%281.0%29 translate%28-12 -12%29'/%3E%3Cuse href='%23c' transform='translate%2896 104%29 rotate%2818%29 scale%281.1%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%28204 112%29 rotate%28-12%29 scale%281.2%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%2840 178%29 rotate%288%29 scale%281.05%29 translate%28-12 -12%29'/%3E%3Cuse href='%23c' transform='translate%28150 196%29 rotate%28-20%29 scale%281.15%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%28100 30%29 rotate%280%29 scale%280.5%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%2830 110%29 rotate%280%29 scale%280.45%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%28210 206%29 rotate%280%29 scale%280.5%29 translate%28-12 -12%29'/%3E%3C/g%3E%3C/svg%3E");--tex-grid:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='60' fill='none' stroke='%23c8c4be' stroke-linecap='round'%3E%3Cg opacity='.14'%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 6.5H60M6.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 12.5H60M12.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 18.5H60M18.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 24.5H60M24.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 30.5H60M30.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 36.5H60M36.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 42.5H60M42.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 48.5H60M48.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 54.5H60M54.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='0.6'/%3E%3Cpath d='M0 30.5H60M30.5 0V60' stroke-width='0.6'/%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='1.1'/%3E%3C/g%3E%3C/svg%3E")}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--tex-cups:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240' fill='none' stroke='%23e8e6e3' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cg opacity='.07'%3E%3Cdefs%3E%3Cpath id='c' d='M10 2v2M14 2v2M6 2v2M16 8a1 1 0 0 1 1 1v8a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1h14a4 4 0 1 1 0 8h-1'/%3E%3Cpath id='b' d='M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5M9 18h6M10 22h4M12 -3v-2M4 0l-1.5-1.5M20 0l1.5-1.5'/%3E%3Cpath id='s' d='M12 4v5M12 15v5M4 12h5M15 12h5'/%3E%3C/defs%3E%3Cuse href='%23c' transform='translate%2834 36%29 rotate%28-14%29 scale%281.3%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%28150 28%29 rotate%2810%29 scale%281.0%29 translate%28-12 -12%29'/%3E%3Cuse href='%23c' transform='translate%2896 104%29 rotate%2818%29 scale%281.1%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%28204 112%29 rotate%28-12%29 scale%281.2%29 translate%28-12 -12%29'/%3E%3Cuse href='%23b' transform='translate%2840 178%29 rotate%288%29 scale%281.05%29 translate%28-12 -12%29'/%3E%3Cuse href='%23c' transform='translate%28150 196%29 rotate%28-20%29 scale%281.15%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%28100 30%29 rotate%280%29 scale%280.5%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%2830 110%29 rotate%280%29 scale%280.45%29 translate%28-12 -12%29'/%3E%3Cuse href='%23s' transform='translate%28210 206%29 rotate%280%29 scale%280.5%29 translate%28-12 -12%29'/%3E%3C/g%3E%3C/svg%3E");--tex-grid:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='60' fill='none' stroke='%23c8c4be' stroke-linecap='round'%3E%3Cg opacity='.14'%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 6.5H60M6.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 12.5H60M12.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 18.5H60M18.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 24.5H60M24.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 30.5H60M30.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 36.5H60M36.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 42.5H60M42.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 48.5H60M48.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 54.5H60M54.5 0V60' stroke-width='0.3'/%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='0.6'/%3E%3Cpath d='M0 30.5H60M30.5 0V60' stroke-width='0.6'/%3E%3Cpath d='M0 0.5H60M0.5 0V60' stroke-width='1.1'/%3E%3C/g%3E%3C/svg%3E")}}
 .conv.topic,.list.feed{position:relative;isolation:isolate}
 .conv.topic .msgs>.sc-in,.list.feed .feed-msgs>.sc-in{background-image:var(--tex-cups);background-size:240px 240px}
-.conv.empty.topic{background-image:var(--tex-cups);background-size:240px 240px} /* new-topic screen: nothing scrolls */
+.conv.empty.topic{background-image:var(--tex-cups);background-size:240px 240px;overflow-x:clip} /* new-topic screen: nothing scrolls; the glow below never adds a sideways scroll */
+/* The sign-in screen's warm glow, as a wide flat ellipse centred behind the new-topic composer card. */
+.conv.empty.topic .composer{box-shadow:0 2px 6px var(--shadow),0 24px 60px var(--shadow-l)}
+.conv.empty.topic .composer::before{content:'';position:absolute;z-index:-1;left:-45%;right:-45%;top:-220px;bottom:-220px;pointer-events:none;
+  background:radial-gradient(ellipse 50% 50% at 50% 50%,color-mix(in srgb,var(--pri) 13%,transparent),transparent 72%)}
 .state{padding:16px 26px 14px;border-bottom:1px solid var(--line);background:var(--card)}
-/* Telling a topic from a thread at a glance: the topic header gets a coffee tint with a paper grain (fractal noise
-   mask painted with --ink, so it follows the theme; it replaced a linen weave that looked like wire mesh on iPhone),
-   the thread discussion a graph paper (1, 5 and 10 mm lines); thread header, composers and empty screens stay plain.
-   z-index:1 keeps header tooltips above the messages. */
-.conv.topic>.state{position:relative;z-index:1;background:color-mix(in srgb,var(--card) 90%,#c8893a)}
-:root[data-theme="dark"] .conv.topic>.state{background:color-mix(in srgb,var(--card) 92%,#c8893a)}
-@media (prefers-color-scheme: dark){:root:not([data-theme="light"]) .conv.topic>.state{background:color-mix(in srgb,var(--card) 92%,#c8893a)}}
-.conv.topic>.state::before{content:'';position:absolute;inset:0;z-index:-1;pointer-events:none;background:var(--ink);opacity:.1;
-  -webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1.4 -.45'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E") 0 0/160px 160px repeat;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1.4 -.45'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E") 0 0/160px 160px repeat}
-/* Blueprint: a light blue wash on the thread background, the graph paper drawn in blue. */
-.conv.work{position:relative;isolation:isolate;background:color-mix(in srgb,var(--bg) 95%,#2f6fd0)}
+/* Telling a topic from a thread at a glance (Dec 2, mock v6 of the Lounge topic): a 4 px gradient band along the
+   top of the header and a very light radial halo under it (centre above the top edge, 12 %), blue for a topic, orange for
+   a thread, plus a « Topic » / « Thread » pill in the crumb (.kind-pill). It replaced the coffee tint + paper grain of the
+   topic header and the black/yellow hazard tape of the thread one. The halo sits at z-index:-1 in the header's own
+   stacking context (z-index:1, which also keeps header tooltips above the messages): above its card, under its text. */
+.conv.topic>.state,.conv.work>.state{position:relative;z-index:1}
+.conv.topic>.state{--h1:#2563eb;--h2:#0ea5e9;--h3:#6366f1;--kp:#2563eb}
+.conv.work>.state{--h1:#ea7a1a;--h2:#f59e0b;--h3:#e0567a;--kp:#c2620f}
+:root[data-theme="dark"] .conv.topic>.state{--kp:#7fb0ff}
+:root[data-theme="dark"] .conv.work>.state{--kp:#ffb066}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]) .conv.topic>.state{--kp:#7fb0ff}:root:not([data-theme="light"]) .conv.work>.state{--kp:#ffb066}}
+.conv.topic>.state::before,.conv.work>.state::before{content:'';position:absolute;left:0;right:0;top:0;height:4px;pointer-events:none;
+  background:linear-gradient(90deg,var(--h1),var(--h2),var(--h3))}
+.conv.topic>.state::after,.conv.work>.state::after{content:'';position:absolute;inset:0;z-index:-1;pointer-events:none;
+  background:radial-gradient(ellipse 60% 110% at 50% -8%,color-mix(in srgb,var(--h1) 12%,transparent),color-mix(in srgb,var(--h2) 5.4%,transparent) 50%,transparent)}
+.kind-pill{display:inline-flex;align-items:center;font-size:11px;font-weight:600;padding:1px 8px;border-radius:20px;white-space:nowrap;
+  color:var(--kp);background:color-mix(in srgb,var(--kp) 13%,transparent)}
+.kind-pill .with-ic{gap:4px}
+/* A thread's discussion: the graph paper (--tex-grid) in neutral grey, on the plain background (no blue wash any more). */
+.conv.work{position:relative;isolation:isolate}
 .conv.work .msgs>.sc-in{background-image:var(--tex-grid);background-size:60px 60px}
-:root[data-theme="dark"] .conv.work{background:color-mix(in srgb,var(--bg) 93%,#3b7be0)}
-@media (prefers-color-scheme: dark){:root:not([data-theme="light"]) .conv.work{background:color-mix(in srgb,var(--bg) 93%,#3b7be0)}}
-/* Thread marker: a thin black/yellow hazard tape along the top of a thread header, fading in from the left
-   (transparent at the left edge, full at the right one),
-   same colours in both themes. Threads only: topics, the Lounge and empty screens keep a plain header. */
-.conv.work>.state::after{content:'';position:absolute;left:0;right:0;top:0;height:4px;pointer-events:none;opacity:.85;
-  background:repeating-linear-gradient(-45deg,#f2c200 0 9px,#1b1b1b 9px 18px);
-  -webkit-mask:linear-gradient(90deg,transparent,#000);mask:linear-gradient(90deg,transparent,#000)}
 .state .crumb{font-size:12px;color:var(--muted);display:flex;gap:10px;align-items:center}
 .state .row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:3px}
 .state h1{font-size:22px}
@@ -280,6 +303,7 @@ html.resizing,html.resizing *{cursor:col-resize!important;user-select:none!impor
 .btn.ic{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;padding:0;border-color:transparent;background:transparent;color:var(--muted)}
 .btn.ic:hover:not(:disabled){background:var(--hover);color:var(--ink)}
 .btn.ic.pin.on,.btn.ic.pin.on:hover:not(:disabled){color:var(--idea)}
+.btn.ic.force.off{opacity:.4;cursor:not-allowed}.btn.ic.force.off:hover{background:transparent;color:var(--muted)}
 .btn.ic.emo{font-size:16px;line-height:1}
 /* Hover menu of a card (pin, archive): top right, like Slack. */
 .thread{position:relative}
@@ -310,9 +334,6 @@ html.resizing,html.resizing *{cursor:col-resize!important;user-select:none!impor
 .ask .q pre{font-weight:400;max-height:260px}
 .ask .opts{display:flex;gap:8px;flex-wrap:wrap}.ask .ans{font-size:13px;color:var(--muted)}
 .ask .opts .btn{border-radius:999px;padding-left:14px;padding-right:14px}
-/* Answered: inert pills, the chosen one filled green with a check, the others pale outlines. */
-.ask .opts.done{align-items:center;gap:6px;font-size:13px;font-weight:600;color:var(--text);overflow-wrap:anywhere}
-.ask .opts.done svg{flex:none;color:var(--done)}.ask .opts.done.no svg{color:var(--err)}
 /* Who answered and when, under an answered card; the full date in the tooltip. */
 .ask .ans-by{margin-top:4px;font-size:12px;color:var(--muted)}
 .decide .dpts{display:flex;flex-direction:column}
@@ -595,7 +616,7 @@ input::placeholder,textarea::placeholder{color:var(--ph);font-style:italic;opaci
 .ask.done{--k:var(--calm);--ks:var(--calm-s)}
 .ask,.propose:not(.off){box-sizing:border-box;border:1px solid var(--line);border-radius:14px;background:var(--card);box-shadow:0 1px 2px var(--shadow),0 6px 18px var(--shadow);overflow:hidden}
 /* .msgs is a flex column: an item with overflow:hidden gets min-height 0 and shrinks to nothing in a long conversation. */
-.msgs .sc-in>.ask,.msgs .sc-in>.propose,.msgs .sc-in>.opened,.msgs .sc-in>.ni-done{flex-shrink:0}
+.msgs .sc-in>.ask,.msgs .sc-in>.propose,.msgs .sc-in>.opened,.msgs .sc-in>.ni-done,.msgs .sc-in>.sline{flex-shrink:0}
 .k-band{display:flex;align-items:center;gap:10px;padding:9px 14px;background:var(--ks)}
 .k-ic{flex:none;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:50%;background:var(--k);color:var(--k-on)}
 .k-lab{min-width:0}
@@ -618,23 +639,65 @@ input::placeholder,textarea::placeholder{color:var(--ph);font-style:italic;opaci
 .pb-more{display:inline-flex;align-items:center;gap:4px;margin-top:4px;padding:0;border:0;background:none;font:inherit;font-size:13px;font-weight:600;color:var(--k);cursor:pointer}
 .pb-more:hover{text-decoration:underline}.pb-more:focus-visible{outline:2px solid var(--k);outline-offset:2px;border-radius:4px}
 .propose .pc{font-size:12.5px;color:var(--muted);margin:6px 0 0}
+.propose .k-after{margin:8px 0 0;display:flex;flex-direction:column;gap:6px}
+.propose .k-after .ka-h{font-size:12.5px;font-weight:600;color:var(--muted)}
+.propose .k-after .ka-i{display:flex;align-items:center;gap:8px;font-size:13.5px;min-width:0}
+.propose .k-after .ka-i.off .ka-t{color:var(--muted);text-decoration:line-through}
+.propose .k-after .ka-t{min-width:0;overflow-wrap:anywhere}
+.propose .k-after .ka-doubt{flex:none;white-space:nowrap}
+.propose .k-after .switch{flex:none}
+.await.after:not(.dropped){border-color:var(--wait);background:var(--wait-s)}
+.await.after .af-done{color:var(--muted)}
+.await.after a{color:inherit;text-decoration:underline;text-underline-offset:2px}
 .propose.off{border:none;background:none;padding:2px 0;color:var(--muted);font-size:13px}
 .propose.off a{color:var(--run)}
 /* Dismissed card: one dotted, muted line « Thread dismissed: <title> », unfolds to its content, read-only. */
-.propose.dismissed{border:1px dashed var(--line);border-radius:10px;padding:0;font-size:13.5px;color:var(--read)}
-.propose.dismissed>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:7px;padding:7px 12px;min-width:0}
-.propose.dismissed>summary::-webkit-details-marker{display:none}
-.propose.dismissed>summary:hover{background:var(--hover);border-radius:9px}
-.propose.dismissed>summary:focus-visible{outline:2px solid var(--run);outline-offset:1px;border-radius:9px}
-.propose.dismissed>summary>svg{flex:none;color:var(--muted);transition:transform .15s}
-.propose.dismissed[open]>summary>svg:first-child{transform:rotate(90deg)}
-.propose.dismissed .d-lbl{flex:none;color:var(--muted)}
-.propose.dismissed .d-t{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
-.propose.dismissed[open] .d-t{white-space:normal;overflow-wrap:anywhere}
-.propose.dismissed .d-body{padding:2px 14px 12px 33px}
-.propose.dismissed .d-body .pb{max-height:none;padding:0;border:0;background:none}
-.propose.dismissed .d-body .pc{margin:0 0 8px}
-.propose.dismissed .d-steps{margin:0;padding-left:20px}
+/* Confirmed card folded to a status line (cards.ts stateLine): tinted by the outcome (--k: green approved/decided/applied,
+   red denied/dismissed, blue opened, grey replaced), a bar on the left, « label · detail » cut at 2 lines, who and when
+   on the right. A click unfolds what it was; « To decide » keeps each question and the choice kept under the line. */
+.sline{margin:6px 26px 6px 70px}
+.sline,.sline.propose.off{--k:var(--done);--ks:var(--done-s);max-width:620px;box-sizing:border-box;border:1px solid color-mix(in srgb,var(--k) 35%,var(--line));border-left:3px solid var(--k);border-radius:10px;background:color-mix(in srgb,var(--ks) 60%,var(--card));font-size:13.5px;color:var(--ink);padding:0}
+.sline.s-no,.sline.s-no.propose.off{--k:var(--err);--ks:var(--err-s)}
+.sline.s-run,.sline.s-run.propose.off{--k:var(--run);--ks:var(--run-s)}
+.sline.s-off,.sline.s-off.propose.off{--k:var(--calm);--ks:var(--calm-s)}
+.sline>summary{list-style:none;cursor:pointer;padding:7px 12px;min-width:0;border-radius:0 8px 8px 0}
+.sline>summary::-webkit-details-marker{display:none}
+.sline>summary:hover{background:color-mix(in srgb,var(--k) 7%,transparent)}
+.sline>summary:focus-visible{outline:2px solid var(--k);outline-offset:1px}
+.sline.flat,.sline.flat.propose.off{padding:7px 12px}
+.sl-top{display:flex;align-items:flex-start;gap:8px;min-width:0;line-height:1.45}
+.sl-top>svg{flex:none;margin-top:3px;color:var(--k)}
+.sl-top>svg:last-child:not(:first-child){color:var(--muted);transition:transform .15s}
+.sline[open] .sl-top>svg:last-child:not(:first-child){transform:rotate(90deg)}
+.sl-txt{flex:1;min-width:0;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.sline[open] .sl-txt{display:block}
+.sl-lbl{font-weight:700;color:var(--k)}
+.sl-d{color:var(--text)}
+/* A command stays whole on its line (cut with « … »), never broken at a dash. */
+.sl-d code{display:inline-block;max-width:100%;box-sizing:border-box;vertical-align:bottom;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12.5px;padding:0 4px;border-radius:4px;background:color-mix(in srgb,var(--ink) 7%,transparent)}
+.sl-d a{color:var(--run)}
+.sl-ans{font-weight:700;color:var(--ink)}
+.sl-when{flex:none;margin-left:auto;font-size:12px;color:var(--muted);white-space:nowrap}
+.sl-body{padding:2px 14px 12px 34px;overflow-wrap:anywhere}
+.sl-body .q{font-size:14px;font-weight:600;margin:2px 0 6px;overflow-wrap:anywhere}
+.sl-body .q pre{font-weight:400;max-height:260px}
+.sl-body .ans-by{margin-top:6px;font-size:12px;color:var(--muted)}
+.sl-body .pb{max-height:none;padding:0;border:0;background:none}
+.sl-body .pc{margin:0 0 8px}
+.sl-body .d-steps{margin:0;padding-left:20px}
+.sl-pts{display:flex;flex-direction:column;gap:6px;margin:6px 0 2px 22px}
+.sl-pt+.sl-pt{border-top:1px solid color-mix(in srgb,var(--k) 18%,var(--line));padding-top:6px}
+.sl-q,.sl-at{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.sl-q{font-size:13px;line-height:1.4;color:var(--muted)}
+.sl-a{display:flex;align-items:flex-start;gap:6px;margin-top:2px;font-weight:600;color:var(--ink);line-height:1.4}
+.sl-a svg{flex:none;margin-top:3px;color:var(--k)}
+.sline[open] .sl-pts{display:none}
+.sl-fp+.sl-fp{margin-top:10px}
+.sl-qf{font-weight:600;color:var(--ink);margin-bottom:3px}
+.sl-o{display:flex;align-items:flex-start;gap:6px;padding:1px 0;color:var(--muted);text-decoration:line-through;line-height:1.4}
+.sl-o.on{color:var(--k);font-weight:600;text-decoration:none}
+.sl-o.nil{color:var(--ink);text-decoration:none}
+.sl-o svg{flex:none;margin-top:3px}.sl-dot{flex:none;width:12px;text-align:center}
 .propose .ni-title{font-size:16.5px;font-weight:700;line-height:1.3;margin:0 0 10px;overflow-wrap:anywhere}
 .propose.ni .pb{max-height:320px;overflow:auto}
 .propose .opts .pc{margin:0;align-self:center}
@@ -673,12 +736,15 @@ input::placeholder,textarea::placeholder{color:var(--ph);font-style:italic;opaci
 .pl-line.pl-done{color:var(--done)}.pl-line.pl-stopped{color:var(--muted)}
 /* Thread opened from a card: small link card to it, the whole surface is clickable. */
 /* Same round icon and colour as the card it came from (type class on the link). */
-.opened{display:flex;align-items:center;gap:9px;max-width:620px;margin:6px 26px 6px 70px;padding:5px 12px 5px 5px;border:1px solid color-mix(in srgb,var(--k,var(--line)) 30%,var(--line));border-radius:999px;background:color-mix(in srgb,var(--ks,var(--card)) 45%,var(--card));color:var(--ink);text-decoration:none;font-size:13.5px;box-sizing:border-box}
+/* Opened thread or issue: the status line of the other confirmed cards (.sline), clickable on its whole surface. */
+.opened{display:flex;align-items:center;gap:9px;max-width:620px;margin:6px 26px 6px 70px;padding:5px 12px 5px 6px;border:1px solid color-mix(in srgb,var(--k,var(--line)) 35%,var(--line));border-left:3px solid var(--k,var(--line));border-radius:10px;background:color-mix(in srgb,var(--ks,var(--card)) 60%,var(--card));color:var(--ink);text-decoration:none;font-size:13.5px;box-sizing:border-box}
 .opened .k-ic{width:26px;height:26px}
 .opened:hover{background:color-mix(in srgb,var(--ks,var(--hover)) 85%,var(--card));border-color:color-mix(in srgb,var(--k,var(--faint)) 50%,var(--line))}
 .opened:focus-visible{outline:2px solid var(--run);outline-offset:1px}
 .opened>svg{flex:none;color:var(--muted)}
+.opened .o-lbl{font-weight:700;color:var(--k)}
 .opened .ot{flex:1;min-width:0;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.opened .ot:has(.o-lbl){white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
 .opened .chip{margin-top:0;flex:none}
 
 .overview{grid-column:2 / 4;display:flex;flex-direction:column;min-height:0;background:var(--panel)}
@@ -1713,7 +1779,7 @@ select:hover{border-color:var(--faint)}select:focus{outline:2px solid var(--you)
   .await,.queued,.archived{margin:8px 10px 0}.lockline{margin:6px 10px 0}
   .m{padding:6px 12px 2px}
   .ask,.propose{margin-left:12px;margin-right:12px}
-  .opened{margin:6px 12px}
+  .opened,.sline{margin:6px 12px}
   .working{margin:8px 12px 0 56px;flex-wrap:wrap;row-gap:2px}
   .working .w-what{flex:1 1 8em;min-width:0}
   .w-feed{margin:4px 12px 0 70px}
@@ -2466,13 +2532,25 @@ button.rm-check:hover{border-color:var(--rmc)}button.rm-check:active{transform:s
 /* One line, one height: the filters' segment, the text filter and « + Topic » are all 32 px, 13 px text,
    8 px corners (the segment's pills 6 px inside its 2 px padding). */
 .rc-flt>.seg,.bar-seg{height:32px;box-sizing:border-box}.rc-flt>.seg button,.bar-seg button{height:28px;padding:0 10px;font-size:13px}
-.rc-flt>.rc-q{height:32px;box-sizing:border-box;padding:0 10px}
+.rc-qw>.rc-q{height:32px;box-sizing:border-box;padding:0 10px}
 /* Phone: the filters and « + Topic » on one line, the text filter on its own full-width line under them. */
-@media (max-width:700px){.rc-flt:has(.topic-btn){flex-wrap:wrap}.rc-flt:has(.topic-btn) .rc-q{order:1;flex-basis:100%}.rc-flt .btn.ic.topic-btn{margin-left:auto}}
+@media (max-width:700px){.rc-flt:has(.topic-btn){flex-wrap:wrap}.rc-flt:has(.topic-btn) .rc-qw{order:1;flex-basis:100%}.rc-flt .btn.ic.topic-btn{margin-left:auto}}
 .rc-flt{display:flex;gap:8px;align-items:center}
 .rc-q{flex:1;min-width:0;font:inherit;font-size:13px;padding:5px 9px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
+/* The text filter's own clear cross, at its right end, only when it holds text (the native one hidden: none in
+   Firefox, uneven in WebKit). */
+.rc-qw{position:relative;flex:1;min-width:0;display:flex}
+.rc-qw:has(.rc-qx)>.rc-q{padding-right:32px}
+.rc-q::-webkit-search-cancel-button{display:none}
+.rc-qx{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:24px;height:24px;padding:0;border:0;border-radius:6px;background:none;color:var(--muted);display:grid;place-items:center;cursor:pointer}
+.rc-qx:hover,.rc-qx:focus-visible{color:var(--ink);background:var(--hover)}
 .rc-list{flex:1;min-height:0;overflow-y:auto;padding:6px 8px 16px 4px}
-.rc-list>.blank{padding:24px 12px}.rc-more{padding:10px 14px;font-size:12px;color:var(--muted)}
+.rc-list>.blank{padding:24px 12px}
+/* Now with no space yet (main.ts firstStep): a centred block, the button below the sentence. */
+.now-first{max-width:420px;margin:48px auto 0;padding:0 20px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px}
+.now-first h3{margin:0;font-size:16px;font-weight:600;color:var(--text)}
+.now-first p{margin:0;font-size:13px;line-height:1.5;color:var(--muted)}
+.now-first .btn{margin-top:6px}.rc-more{padding:10px 14px;font-size:12px;color:var(--muted)}
 /* Rail opaque (mixed with the pane's background), not see-through: crossing segments (rail + elbow) darkened where
    they overlapped. */
 .rc-row{--rail:color-mix(in srgb,var(--muted) 45%,var(--card));display:flex;align-items:center;gap:6px;min-height:34px;padding-right:6px;border-radius:8px;color:var(--ink);text-decoration:none}
@@ -2866,3 +2944,55 @@ button.rm-check:hover{border-color:var(--rmc)}button.rm-check:active{transform:s
 @keyframes vm-eq{0%,100%{height:30%}50%{height:100%}}
 @media (prefers-reduced-motion:reduce){.vm-player .vm-eq i{animation:none;height:60%}}
 @media (max-width:700px){.vm-player{margin:0 8px}}
+/* Closed (client/src/closedview.ts): timeline of the last weeks + list by week and day. Wide list (alone across the
+   width): the timeline is a left column of week rows; narrow (a conversation open next to it, phone): a band of week
+   columns above the list. Decided on the list's own width (container query), not the window's. */
+.list.closed-v{container-type:inline-size}
+.closed-v .cl-body{flex:1;min-height:0;display:flex;flex-direction:column}
+.closed-v .cl-list{min-height:0}
+.cl-time{flex:none;padding:8px 12px 10px;border-bottom:1px solid var(--line)}
+.cl-th{font-size:11.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);font-weight:650;padding:0 6px 8px}
+.cl-rows{display:none}
+.cl-cells{display:grid;grid-template-columns:repeat(7,13px);gap:3px}
+.cl-c{display:block;width:13px;height:13px;border-radius:3px;background:var(--chip);border:0;padding:0}
+button.cl-c{cursor:pointer}button.cl-c:hover{outline:2px solid var(--ink);outline-offset:0}
+.cl-c.lv1{background:color-mix(in srgb,var(--done) 28%,var(--card))}.cl-c.lv2{background:color-mix(in srgb,var(--done) 50%,var(--card))}
+.cl-c.lv3{background:color-mix(in srgb,var(--done) 74%,var(--card))}.cl-c.lv4{background:var(--done)}
+.cl-c.fut{background:none;outline:1px dashed var(--line);outline-offset:-1px}
+.cl-mo{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--faint);margin:10px 6px 3px}
+.cl-mo:first-child{margin-top:0}
+.cl-tw{display:grid;grid-template-columns:20px auto minmax(0,1fr);align-items:center;gap:9px;padding:3px 8px;border-radius:6px;cursor:pointer;box-shadow:inset 3px 0 transparent}
+.cl-tw:hover{background:var(--hover)}
+.cl-tw.vis{background:var(--you-s);box-shadow:inset 3px 0 var(--pri)}
+.cl-dn{font-size:12px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}
+.cl-tn{font-size:12px;color:var(--muted);text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}.cl-tn b{color:var(--ink);font-weight:650}
+.cl-band{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:3px}
+.cl-bw{display:flex;flex-direction:column;gap:3px;padding:3px;border-radius:6px;border:1.5px solid transparent;cursor:pointer;min-width:0}
+.cl-bw .cl-cells{grid-template-columns:minmax(0,1fr);gap:2px}.cl-bw .cl-c{width:auto;height:8px;border-radius:2px}
+.cl-bw.vis{border-color:var(--pri);background:var(--you-s)}
+.cl-bm{font-size:10.5px;line-height:13px;height:13px;color:var(--faint);white-space:nowrap;overflow:visible}
+.cl-wk{margin:0 12px}
+.cl-wh{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;width:100%;border:0;text-align:left;padding:14px 4px 6px;color:var(--ink);background:var(--panel);position:sticky;top:0;z-index:2}
+.cl-wn{font-size:17px;font-weight:700}.cl-wr,.cl-wc{font-size:13px;color:var(--muted)}.cl-wc b{color:var(--ink);font-weight:650}
+.cl-wh>svg{margin-left:auto;align-self:center;color:var(--faint)}
+.cl-wk:not(.open) .cl-wh{position:static;padding:9px 12px;margin:6px 0;border:1px solid var(--line);border-radius:var(--r);background:var(--card)}
+.cl-wk:not(.open) .cl-wh:hover{background:var(--hover)}.cl-wk:not(.open) .cl-wn{font-size:14px}
+.cl-wk.open+.cl-wk:not(.open){margin-top:14px}
+.cl-dh{display:flex;align-items:center;gap:8px;padding:10px 4px 2px;font-size:13px}
+.cl-dw{font-weight:650}.cl-dw::first-letter{text-transform:uppercase}.cl-dc{color:var(--muted)}.cl-dh .cl-dc b{font-weight:500}
+.cl-dl{flex:1;border-top:1px solid var(--line)}
+.thread.cl-row{display:grid;grid-template-columns:18px minmax(0,1fr) auto 48px;grid-template-areas:"mk tx av usd" ". tg tg tg";align-items:center;gap:2px 10px;margin:2px 0;padding:8px 10px}
+.cl-row>.cl-mk{grid-area:mk;display:flex;color:var(--done)}.cl-row>.cl-mk.arch{color:var(--faint)}
+.cl-row>.cl-tx{grid-area:tx;min-width:0}.cl-row .t{font-weight:600;font-size:14px}
+.cl-row>.cl-tags{grid-area:tg;display:flex;flex-wrap:wrap;gap:4px}.cl-row .cl-tags .rc-tg{margin:0;cursor:inherit}
+.cl-row>.avatar{grid-area:av;width:22px;height:22px;font-size:11px;border-radius:50%;margin-top:0}
+.cl-row>.cl-usd{grid-area:usd;font-size:12.5px;font-weight:600;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+@container (min-width:640px){
+  .closed-v .cl-body{flex-direction:row}
+  .closed-v .cl-time{width:310px;overflow:auto;border-bottom:0;border-right:1px solid var(--line);padding:6px 10px 16px}
+  .closed-v .cl-rows{display:block}.closed-v .cl-band{display:none}
+  .closed-v .cl-list{flex:1;padding:0 8px 16px}
+  .closed-v .cl-wk{max-width:980px}
+  .thread.cl-row{grid-template-columns:18px minmax(0,1fr) auto auto 56px;grid-template-areas:"mk tx tg av usd"}
+  .cl-row>.cl-tags{justify-content:flex-end}
+}

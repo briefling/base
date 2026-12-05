@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { newBoot, onSubscribed, onSynced, splash, unloaded, nextCheck, MIN_SHOW, TIMEOUT } from '../src/boot.ts';
+import { newBoot, onSubscribed, onSynced, onSyncFailed, splash, unloaded, nextCheck, MIN_SHOW, TIMEOUT } from '../src/boot.ts';
 
 const T0 = 1_000_000;
 
@@ -69,4 +69,18 @@ test('a space asked again on reconnection keeps its first deadline', () => {
   onSubscribed(b, ['x', 'y'], T0 + 8000);
   assert.deepEqual(unloaded(b, ['x', 'y'], T0 + TIMEOUT), ['x']);
   assert.deepEqual(unloaded(b, ['x', 'y'], T0 + 8000 + TIMEOUT), ['x', 'y']);
+});
+
+test('a space whose sync failed is marked at once (with the hub\'s code), stops holding the splash, cleared by its synced', () => {
+  const b = newBoot(0);
+  onSubscribed(b, ['a', 'big'], 100);
+  onSynced(b, 'a');
+  onSyncFailed(b, 'big', 'too_large');
+  assert.deepEqual(unloaded(b, ['a', 'big'], 2000), ['big']); // no TIMEOUT to wait
+  assert.equal(b.failed.get('big'), 'too_large');
+  assert.equal(splash(b, ['a', 'big'], 2000).kind, 'leave');
+  onSynced(b, 'big'); // a later sync succeeded
+  assert.deepEqual(unloaded(b, ['a', 'big'], 2000), []);
+  onSyncFailed(b, 'big', 'internal'); // a failure after a load keeps what was loaded
+  assert.deepEqual(unloaded(b, ['a', 'big'], 2000), []);
 });

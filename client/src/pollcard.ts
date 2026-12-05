@@ -15,6 +15,8 @@ export interface PollCardDeps {
   S: { me: string; askPicks: Map<string, AskPick[]>; askSent: Set<string> };
   who(m: Message): string;
   answeredByEl(ans: Message): HTMLElement;
+  /** Neither answered nor waiting: the grey line of cards.ts, with the votes per choice when unfolded. */
+  offEl(m: Message, all: Message[], th: PublicThread, votes: (i: number, j: number) => Node | null): HTMLElement;
   richText(text: string, space: string): Node[];
   mdOpts(space: string): { fold: string } | undefined;
   newCid(): string;
@@ -35,8 +37,9 @@ export function pollCard(kit: UiKit, d: PollCardDeps) {
     const lead = kit.trusted(th.space);
     const name = (kind: 'human' | 'agent', who: string) => kind === 'agent' ? cap(who) : who === S.me ? t('you_lc') : kit.personName(who) ?? who;
     const rows = pollRows(items, poll.votes, S.me, name);
+    if (!ans && !live) return d.offEl(m, all, th, (i, j) => whoEl(rows[i][j]));
     const n = voterCount(poll.votes);
-    const sub = live ? t('poll_wait', { agent }) : ans ? t('card_by', { agent }) : t('decide_closed');
+    const sub = live ? t('poll_wait', { agent }) : t('card_by', { agent });
     const intro = m.text.trim() ? h('div', { class: 'q md' }, renderMarkdown(m.text, x => d.richText(x, th.space), d.mdOpts(th.space))) : null;
     const voters = h('div', { class: 'poll-voters' }, poll.voters.length ? t('poll_voters', { agents: poll.voters.map(cap).join(', ') }) : t('poll_voters_leads'),
       ' · ', tn('poll_count', n));
@@ -55,9 +58,9 @@ export function pollCard(kit: UiKit, d: PollCardDeps) {
           ...it.options.map((o, j) => still(o, got[i] === o, rows[i][j])), free ? still(free, true, []) : null));
       })), d.answeredByEl(ans));
     }
-    if (!live || !lead) return card(h('div', { class: 'dpts' }, ...items.map((it, i) => h('div', { class: 'dp' }, head(it),
+    if (!lead) return card(h('div', { class: 'dpts' }, ...items.map((it, i) => h('div', { class: 'dp' }, head(it),
       h('div', { class: 'dopts' }, ...it.options.map((o, j) => still(o, false, rows[i][j], j === 0)))))),
-      live ? h('div', { class: 'ans' }, t('poll_leads_only')) : null);
+      h('div', { class: 'ans' }, t('poll_leads_only')));
 
     const mine = poll.votes[voteKey('human', S.me)];
     const picks = S.askPicks.get(id) ?? myPollPicks(poll.votes, S.me) ?? askStart(items);

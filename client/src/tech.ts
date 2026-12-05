@@ -4,7 +4,7 @@
 import type { Key } from './i18n.ts';
 
 /** Timeline rows about code, CI, locks and refused tool calls (details.ts keys): folded for a non-technical reader. */
-const TECH_ROWS = new Set<Key>(['det_push', 'det_push_branch', 'det_ci', 'det_merge', 'det_res_acquired', 'det_res_took', 'det_res_took_for', 'det_res_took_go', 'det_res_queued', 'det_res_released', 'det_refused']);
+const TECH_ROWS = new Set<Key>(['det_push', 'det_push_branch', 'det_ci', 'det_merge', 'det_res_acquired', 'det_res_took', 'det_res_took_for', 'det_res_took_go', 'det_res_took_via', 'det_res_queued', 'det_res_released', 'det_refused']);
 export const techRow = (key: Key) => TECH_ROWS.has(key);
 
 export type Run<T> = { tech: false; row: T } | { tech: true; rows: T[] };

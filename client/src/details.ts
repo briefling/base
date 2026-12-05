@@ -69,7 +69,7 @@ export function timelineRows(d: ThreadDetails): TimelineRow[] {
         // A take that names its agent is one line « Marcel took X · go Nadia », closed by its release (end + length)
         const k = `${e.resource}|${e.agent ?? ''}`;
         if (e.op === 'acquired' && e.agent) {
-          const r: TimelineRow = { at: e.at, tone: 'run', key: e.go ? 'det_res_took_go' : e.by ? 'det_res_took_for' : 'det_res_took', vars: { resource: e.resource }, who: e.agent, ...(e.by ? { by: e.by } : {}) };
+          const r: TimelineRow = { at: e.at, tone: 'run', key: e.go ? (e.via ? 'det_res_took_via' : 'det_res_took_go') : e.by ? 'det_res_took_for' : 'det_res_took', vars: { resource: e.resource, ...(e.via ? { via: e.via.charAt(0).toUpperCase() + e.via.slice(1) } : {}) }, who: e.agent, ...(e.by ? { by: e.by } : {}) };
           takes.set(k, r); rows.push(r); break;
         }
         // a release without an agent (Done, archiving) frees every agent's take of it in this thread
@@ -92,7 +92,8 @@ export function timelineRows(d: ThreadDetails): TimelineRow[] {
         rows.push({ at: e.at, tone: 'red', key: 'det_refused', vars: { frame: e.frame, code: e.code }, who: e.agent });
         break;
       case 'relay': // woken by another agent's mention (hub/src/relay.ts)
-        rows.push({ at: e.at, tone: 'calm', key: 'det_relay', vars: { by: e.by.charAt(0).toUpperCase() + e.by.slice(1) }, who: e.agent });
+        // with a human go passed on (inherited go): who gave it, for which actions; `giver` is a person id (main.ts names it)
+        rows.push({ at: e.at, tone: 'calm', key: e.go ? 'det_relay_go' : 'det_relay', vars: { by: e.by.charAt(0).toUpperCase() + e.by.slice(1), ...(e.go ? { giver: e.go.by, actions: e.go.actions.join(', ') } : {}) }, who: e.agent });
         break;
     }
   }

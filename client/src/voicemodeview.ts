@@ -76,9 +76,12 @@ export function voiceModeModule(k: UiKit, S: VoiceModeShared, d: VoiceModeDeps) 
   }
 
   const isOn = (thread: string) => vm.thread === thread;
-  /** The audio output unlocked inside a tap (iOS plays nothing that a gesture did not start once). */
-  function unlock() {
+  /** The audio output unlocked inside a tap (iOS plays nothing that a gesture did not start once). `play` false (the
+   *  mic tap): only stop the reading; playing then, even muted, put iOS in playback before the mic and made a
+   *  Bluetooth headset switch twice, so the output is unlocked by the tap that sends the note instead. */
+  function unlock(play = true) {
     barge(); // I talk again: the reply being read stops there
+    if (!play) return;
     const el = audioEl(); el.muted = true; el.play().catch(() => {}).finally(() => { el.muted = false; });
   }
   const allowed = (f: PublicThread) => !f.general && S.trusted.has(f.space) && typeof MediaRecorder !== 'undefined';

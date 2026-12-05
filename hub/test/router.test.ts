@@ -808,6 +808,51 @@ test('sync: bounded frame, the text of the oldest topics is dropped first (title
   assert.ok(Object.values(w.threads).filter((f: any) => !f.memoryReview).every((f: any) => f.text));
 });
 
+// A busy space with its cost broken down per activity (Briefling Dev, Dec 2): 150 conversations, each `usage` ~1 KB.
+async function heavySpace(title = (i: number) => `t${i}`) {
+  const w = world(); await connected(w);
+  for (let i = 0; i < 150; i++) await w.send('c-blair', BLAIR, { type: 'post', client_id: `k${i}`, space: 'civic', kind: 'topic', text: `${i} ` + 'é'.repeat(390) });
+  const ids = Object.values(w.threads).filter((f: any) => !f.memoryReview).map((f: any) => f.id);
+  const spend = { usd: 1.234567, input: 123456789, output: 1234567, cacheRead: 123456789, cacheWrite: 1234567, reasoning: 123456, calls: 1234 };
+  const usage = { ...spend, status: 'priced', activity: Object.fromEntries(['answer', 'read', 'code', 'test', 'deploy', 'git', 'coordination', 'review', 'compress', 'other'].map(a => [a, spend])) };
+  for (const [i, t] of ids.entries()) Object.assign(w.threads[t], { usage, taskUsage: usage, title: title(i) });
+  for (const [i, t] of ids.slice(0, 100).entries()) await w.send('c-blair', BLAIR, { type: 'pin', thread: t, on: true, at: i + 1 });
+  w.sent.length = 0;
+  await w.send('c-blair', BLAIR, { type: 'sync', space: 'civic' });
+  const synced = to(w, 'c-blair').find(f => f.type === 'synced') as any;
+  return { w, ids, synced };
+}
+
+test('sync: the whole frame stays under 128 KB, the oldest threads\' cost goes first, then their text', async () => {
+  const { w, synced } = await heavySpace();
+  // Unbudgeted, this frame is refused by API Gateway (413, `handle_failed sync Unknown UnknownError`): space empty.
+  assert.ok(synced, 'synced sent');
+  assert.ok(Buffer.byteLength(JSON.stringify(synced)) <= 120_000);
+  assert.equal(synced.threads.length, 150); // nothing dropped: the cost and the texts were enough
+  const costed = synced.threads.filter((f: any) => f.usage);
+  assert.ok(costed.length > 0 && costed.length < 150);
+  // the most recent keep their cost, the cut starts with the oldest
+  assert.ok(synced.threads.slice(0, costed.length).every((f: any) => f.usage && f.taskUsage));
+  // storage untouched
+  assert.ok(Object.values(w.threads).filter((f: any) => !f.memoryReview).every((f: any) => f.usage && f.text));
+});
+
+test('sync: still too heavy, the oldest threads of the first page wait for the next page (cursor moved back)', async () => {
+  const { w, ids, synced } = await heavySpace(i => `${i} ` + 'x'.repeat(700));
+  assert.ok(synced && Buffer.byteLength(JSON.stringify(synced)) <= 120_000);
+  assert.ok(synced.threads.every((f: any) => !f.usage && !f.text));
+  const pinned = new Set(ids.slice(0, 100)), sent = new Set(synced.threads.map((f: any) => f.id));
+  assert.ok([...pinned].every(t => sent.has(t)), 'pins never dropped');
+  assert.ok(sent.size < 150 && synced.cursor);
+  assert.ok(synced.seen.every((s: any) => sent.has(s.thread)));
+  // the next page brings exactly the dropped ones back
+  w.sent.length = 0;
+  await w.send('c-blair', BLAIR, { type: 'threads.page', space: 'civic', cursor: synced.cursor });
+  const next = to(w, 'c-blair').find(f => f.type === 'threads.page') as any;
+  const back = new Set([...sent, ...next.threads.map((f: any) => f.id)]);
+  assert.ok(ids.every(t => back.has(t)), 'every thread reachable');
+});
+
 test('write conflict: the update is replayed on the fresh version', async () => {
   const w = world(); await connected(w);
   await w.send('c-blair', BLAIR, { type: 'post', client_id: 'k1', space: 'civic', text: 'x' });
@@ -1355,9 +1400,9 @@ test('actions: human go required = refused on a turn woken by another agent\'s m
   const w = await twoAgents();
   w.spaces.civic.parallel = { mode: 'strict', max: 1, resources: ['emulator', 'gateway'], actions: { gateway: { agents: [], max: 1, go: false } } };
   const th = await threadOfGeorges(w);
-  await agentTurn(w, 'c-mini', MINI, th, 30, 'o2', 'Pushed. @Gideon can you test it on the emulator?');
+  await agentTurn(w, 'c-mini', MINI, th, 30, 'o2', 'Pushed. @Gideon can you test it?');
   await w.send('c-gi', GI, { type: 'turn.started', thread: th, at: 50 });
-  assert.equal((await takeAs(w, 'c-gi', GI, th)).code, 'no_go', 'woken by Gaston\'s mention: no human go');
+  assert.equal((await takeAs(w, 'c-gi', GI, th)).code, 'no_go', 'woken by Gaston\'s mention naming no action: no human go');
   assert.equal((await takeAs(w, 'c-gi', GI, th, 'gateway')).granted, true, 'no go needed for this one');
   await w.send('c-gi', GI, { type: 'turn.ended', thread: th, at: 51 });
   await w.send('c-blair', BLAIR, { type: 'post', client_id: 'k2', space: 'civic', thread: th, text: '@Gideon go, run it' });
@@ -1373,6 +1418,57 @@ test('actions: human go required = refused on a turn woken by another agent\'s m
   assert.deepEqual(ev, [['acquired', 'gideon', 'blair', true], ['released', 'gideon', undefined, undefined]], 'the thread\'s info reads the same take');
   const sent = w.sent.filter((s: any) => s.f.event === 'action.updated' && s.f.data.action === 'emulator').at(-1) as any;
   assert.equal(sent.f.data.log.length, 1, 'the members get the history with the action');
+});
+
+test('actions, inherited go: the mention of an agent with a human go passes it on for the named action, that woken turn only, never in a chain', async () => {
+  const w = await twoAgents();
+  w.spaces.civic.parallel = { mode: 'strict', max: 1, resources: ['emulator', 'stack:prod'] }; // both need a go (default)
+  const th = await threadOfGeorges(w); // Blair asked Gaston: Gaston's turn has a human go
+  await agentTurn(w, 'c-mini', MINI, th, 30, 'o2', 'Pushed. @Gideon please deploy, take stack:prod (I have no AWS access).');
+  const d = deliveredTo(w, 'c-gi');
+  assert.equal(d.length, 1);
+  assert.match(d[0].message.text, /blair gave Gaston a go and Gaston passed it on to you for stack:prod only, for this turn only/);
+  assert.deepEqual(w.threads[th].relay.goes.gideon.actions, ['stack:prod']);
+  assert.deepEqual(w.events[th].filter((e: any) => e.kind === 'relay').map(({ at, ...e }: any) => e), [{ kind: 'relay', agent: 'gideon', by: 'gaston', go: { by: 'blair', actions: ['stack:prod'] } }]);
+  await w.send('c-gi', GI, { type: 'turn.started', thread: th, at: 50 });
+  assert.equal((await takeAs(w, 'c-gi', GI, th, 'emulator')).code, 'no_go', 'another action: refused');
+  const ok = await takeAs(w, 'c-gi', GI, th, 'stack:prod');
+  assert.equal(ok.granted, true, JSON.stringify(ok));
+  assert.deepEqual(resOf(w, 'stack:prod').log.map((x: any) => [x.agent, x.by, x.go, x.via]), [['gideon', 'blair', true, 'gaston']], 'history: go of Blair, passed on by Gaston');
+  assert.deepEqual(w.events[th].filter((e: any) => e.kind === 'resource' && e.op === 'acquired').map((e: any) => [e.agent, e.by, e.via]), [['gideon', 'blair', 'gaston']]);
+  // chain: Gideon, woken with a passed go, mentions Gaston naming the action: nothing is passed on
+  await w.send('c-gi', GI, { type: 'message.final', thread: th, msg_id: 'g2', text: 'Deployed. @gaston take stack:prod again to roll back if needed.' });
+  await w.send('c-gi', GI, { type: 'turn.ended', thread: th, at: 51 });
+  assert.equal(w.threads[th].relay.goes, undefined, 'the woken turn ended: its go is spent');
+  assert.equal(deliveredTo(w, 'c-mini').length, 1, 'Gaston woken');
+  assert.doesNotMatch(deliveredTo(w, 'c-mini')[0].message.text, /passed it on/);
+  await w.send('c-mini', MINI, { type: 'turn.started', thread: th, at: 60 });
+  assert.equal((await takeAs(w, 'c-mini', MINI, th, 'stack:prod')).code, 'no_go', 'no chain: Gaston, woken by Gideon, inherits nothing');
+  await w.send('c-mini', MINI, { type: 'message.final', thread: th, msg_id: 'o3', text: 'Fine, no rollback.' });
+  await w.send('c-mini', MINI, { type: 'turn.ended', thread: th, at: 61 });
+  // next turn of Gideon (not woken by that mention): refused
+  await w.send('c-gi', GI, { type: 'turn.started', thread: th, at: 70 });
+  assert.equal((await takeAs(w, 'c-gi', GI, th, 'stack:prod')).code, 'no_go', 'the next turn: refused');
+  await w.send('c-gi', GI, { type: 'turn.ended', thread: th, at: 71 });
+});
+
+test('actions, inherited go: none passed by an agent without a go of its own, nor for an action not named', async () => {
+  const { namedActions } = await import('../../protocol/relay.ts');
+  assert.deepEqual(namedActions('take stack:prod, then emulator.', ['stack:prod', 'emulator', 'gateway']), ['stack:prod', 'emulator']);
+  assert.deepEqual(namedActions('stack:prod-eu and stack:production', ['stack:prod']), [], 'exact name only');
+  assert.deepEqual(namedActions('`stack:prod` now', ['stack:prod']), ['stack:prod']);
+  const w = await twoAgents();
+  w.spaces.civic.parallel = { mode: 'strict', max: 1, resources: ['emulator', 'stack:prod'] };
+  const th = await threadOfGeorges(w);
+  // Gaston is woken by Gideon's mention (no human go), then mentions Gideon naming the action: nothing to pass on
+  await agentTurn(w, 'c-mini', MINI, th, 30, 'o2', '@Gideon can you look?');
+  await agentTurn(w, 'c-gi', GI, th, 40, 'g1', '@gaston looks fine.');
+  w.sent.length = 0;
+  await agentTurn(w, 'c-mini', MINI, th, 50, 'o3', '@Gideon then take stack:prod and deploy.');
+  assert.equal(deliveredTo(w, 'c-gi').length, 1);
+  assert.equal(w.threads[th].relay.goes, undefined, 'Gaston had no human go: none passed on');
+  await w.send('c-gi', GI, { type: 'turn.started', thread: th, at: 60 });
+  assert.equal((await takeAs(w, 'c-gi', GI, th, 'stack:prod')).code, 'no_go');
 });
 
 test('actions: N holders at once, the next one queued; lowering N keeps the holders', async () => {
@@ -2418,6 +2514,126 @@ test('thread from a thread: opened while the parent is already done -> kicked of
   assert.equal(d.length, 1);
   assert.ok(d[0].message.text.startsWith('Thread opened from the thread '));
   assert.deepEqual(d[0].context.unseen, []);
+});
+
+// ---------------------------------------------------------------- dependencies between threads (hub/src/after.ts)
+test('after: a thread opened from a card naming a running thread waits (no place, a message kept), then starts when it ends done', async () => {
+  const w = world(); await connected(w);
+  const a = await threadInTurn(w);
+  const brief = '- Document the deploy';
+  await w.send('c-mini', MINI, { type: 'thread.propose', client_id: 'p1', thread: a, title: 'Docs', brief, after: [{ id: a, doubt: true }] });
+  const card = w.msgs.find(m => m.type === 'propose');
+  assert.deepEqual(card.propose.after, [{ id: a, title: w.threads[a].title, doubt: true }]);
+  await w.send('c-blair', BLAIR, { type: 'action', thread: a, kind: 'promote', msg: card.id, title: 'Docs' });
+  const b = Object.values(w.threads).find((f: any) => f.from === a) as any;
+  assert.deepEqual(b.after, [{ id: a, title: w.threads[a].title, state: 'wait' }]);
+  assert.equal(b.facts.after, 'wait');
+  assert.equal(b.state, 'wait');
+  assert.equal(b.fromCard, card.id);
+  assert.deepEqual(w.threads[a].blocks, [b.id]);
+  assert.deepEqual(lockOf(w).queue, [], 'no place taken, not even in the queue');
+  assert.ok(to(w, 'c-joachim').some((f: any) => f.event === 'thread.upserted' && f.data.id === b.id && f.data.after?.[0]?.state === 'wait'));
+  // a lead's message while it waits: kept, no turn, delivered with the brief at the start
+  w.sent.length = 0;
+  await w.send('c-blair', BLAIR, { type: 'post', client_id: 'k5', space: 'civic', thread: b.id, text: 'Also the README' });
+  assert.equal(delivered(w).length, 0);
+  // A ends waiting: B still waits; A done: B starts with its brief and the message
+  await finish(w, a, 'waiting', 20);
+  assert.equal(w.threads[b.id].facts.after, 'wait');
+  assert.equal(delivered(w).length, 0);
+  await w.send('c-blair', BLAIR, { type: 'action', thread: a, kind: 'handled', at: w.threads[a].facts.outcome.at });
+  const d = delivered(w);
+  assert.equal(d.length, 1);
+  assert.equal(d[0].thread, b.id);
+  assert.deepEqual(d[0].message.author, BLAIR);
+  assert.ok(d[0].message.text.startsWith(`Thread opened from the thread "${w.threads[a].title}"`) && d[0].message.text.endsWith(brief));
+  assert.ok(d[0].context.unseen.some((u: any) => u.text === 'Also the README'));
+  assert.equal(w.threads[b.id].after, undefined);
+  assert.equal(w.threads[b.id].facts.after, null);
+  assert.equal(holderOf(w), b.id);
+});
+
+test('after: a card naming an open card; dismissed -> Your turn « launch anyway » (leads only); opened -> follows its thread', async () => {
+  const w = world(); await connected(w);
+  const a = await threadInTurn(w);
+  const s = await topicInTurn(w);
+  await w.send('c-mini', MINI, { type: 'thread.propose', client_id: 'p1', thread: s, title: 'Schema', brief: '- schema' });
+  const c1 = w.msgs.find(m => m.type === 'propose');
+  await w.send('c-mini', MINI, { type: 'thread.propose', client_id: 'p2', thread: a, title: 'API', brief: '- api', after: [{ id: s, card: true }] });
+  const c2 = w.msgs.filter(m => m.type === 'propose').at(-1);
+  assert.deepEqual(c2.propose.after, [{ id: s, card: c1.id, title: 'Schema' }]);
+  await w.send('c-blair', BLAIR, { type: 'action', thread: a, kind: 'promote', msg: c2.id, title: 'API' });
+  const b = Object.values(w.threads).find((f: any) => f.from === a) as any;
+  assert.deepEqual(w.threads[b.id].after, [{ id: s, card: c1.id, title: 'Schema', state: 'wait' }]);
+  assert.deepEqual(w.threads[s].cardWaiters, [{ card: c1.id, thread: b.id }]);
+  // space_threads shows what after may name: the open card of a conversation, what a thread waits for
+  w.sent.length = 0;
+  await w.send('c-mini', MINI, { type: 'space.threads', client_id: 'i1', thread: a });
+  const rows = (to(w, 'c-mini').at(-1) as any).threads;
+  assert.deepEqual(rows.find((x: any) => x.id === s).card, { title: 'Schema' });
+  assert.deepEqual(rows.find((x: any) => x.id === b.id).after, [{ id: s, title: 'Schema', state: 'wait' }]);
+  assert.equal(rows.find((x: any) => x.id === a).card, undefined, 'its card was opened');
+  // Not now on the awaited card: dropped, Your turn
+  await w.send('c-blair', BLAIR, { type: 'action', thread: s, kind: 'dismiss', msg: c1.id });
+  assert.deepEqual(w.threads[b.id].after.map((x: any) => x.state), ['dropped']);
+  assert.equal(w.threads[b.id].state, 'you');
+  assert.deepEqual(w.threads[s].cardWaiters, []);
+  await w.send('c-joachim', JOACHIM, { type: 'action', thread: b.id, kind: 'after_go' });
+  assert.equal(refusal(w, 'c-joachim'), 'forbidden');
+  await w.send('c-blair', BLAIR, { type: 'action', thread: b.id, kind: 'after_go' });
+  assert.equal(w.threads[b.id].after, undefined);
+  assert.deepEqual(lockOf(w).queue, [b.id], 'A holds the only place: B queued like any started thread');
+  await w.send('c-blair', BLAIR, { type: 'action', thread: b.id, kind: 'after_go' });
+  assert.equal(refusal(w, 'c-blair'), 'stale');
+});
+
+test('after: an awaited card opened becomes its thread; a dependency switched off is not awaited; Closed counts as dropped, reopen waits again', async () => {
+  const w = world(); w.spaces.civic.parallel = { mode: 'cooperative', max: 5, resources: [] }; await connected(w);
+  const a = await threadInTurn(w);
+  const s = await topicInTurn(w);
+  await w.send('c-mini', MINI, { type: 'thread.propose', client_id: 'p1', thread: s, title: 'Schema', brief: '- schema' });
+  const c1 = w.msgs.find(m => m.type === 'propose');
+  await w.send('c-mini', MINI, { type: 'thread.propose', client_id: 'p2', thread: a, title: 'API', brief: '- api', after: [{ id: s, card: true }, { id: a }] });
+  const c2 = w.msgs.filter(m => m.type === 'propose').at(-1);
+  // the human keeps only the card: A is not awaited
+  await w.send('c-blair', BLAIR, { type: 'action', thread: a, kind: 'promote', msg: c2.id, title: 'API', after: [c1.id] });
+  const b = (Object.values(w.threads).find((f: any) => f.from === a) as any).id;
+  assert.equal(w.threads[b].after.length, 1);
+  await w.send('c-blair', BLAIR, { type: 'action', thread: s, kind: 'promote', msg: c1.id, title: 'Schema' });
+  const x = (Object.values(w.threads).find((f: any) => f.from === s) as any).id;
+  assert.deepEqual(w.threads[b].after, [{ id: x, title: 'Schema', state: 'wait' }], 'followed to the thread opened from it');
+  assert.deepEqual(w.threads[x].blocks, [b]);
+  // X Closed by a lead: dropped; reopened: waits again; done: B starts
+  await w.send('c-blair', BLAIR, { type: 'action', thread: x, kind: 'done' });
+  assert.equal(w.threads[b].state, 'you');
+  await w.send('c-blair', BLAIR, { type: 'action', thread: x, kind: 'reopen' });
+  assert.equal(w.threads[b].state, 'wait');
+  const before = delivered(w).length;
+  await finish(w, x, 'done', 40);
+  assert.equal(w.threads[b].after, undefined);
+  assert.ok(delivered(w).slice(before).some((f: any) => f.thread === b && f.message.text.includes('- api')));
+});
+
+test('after: refused when not a thread (or open card) of this space, private beyond the card, twice, too many, or on a card for a topic', async () => {
+  const w = world(); await connected(w);
+  const a = await threadInTurn(w);
+  const s = await topicInTurn(w);
+  const code = async (after: unknown, extra: object = {}) => {
+    await w.send('c-mini', MINI, { type: 'thread.propose', client_id: 'p', thread: a, title: 'T', brief: '- t', after, ...extra });
+    return (to(w, 'c-mini').at(-1) as any).code ?? 'ok';
+  };
+  assert.equal(await code([{ id: 'nope' }]), 'bad_after');
+  assert.equal(await code([{ id: s }]), 'bad_after', 'a topic never finishes done');
+  assert.equal(await code([{ id: s, card: true }]), 'bad_after', 'no open thread card there');
+  assert.equal(await code([{ id: a, card: true }]), 'bad_after', 'its own card is the one replaced');
+  assert.equal(await code([{ id: a }, { id: a }]), 'bad_after');
+  assert.equal(await code([{ id: a }, { id: a }, { id: a }, { id: a }]), 'bad_frame');
+  assert.equal(await code([{ id: a, doubt: 'yes' }]), 'bad_frame');
+  assert.equal(await code([{ id: a }], { topic: true }), 'bad_frame');
+  w.threads[s].access = ['blair', 'gaston'];
+  await w.send('c-mini', MINI, { type: 'thread.propose', client_id: 'p1', thread: s, title: 'Secret', brief: '- s' });
+  assert.equal(await code([{ id: s, card: true }]), 'bad_after', 'a private card never shows on a public one');
+  assert.equal(await code([{ id: a }]), 'ok');
 });
 
 test('Lounge: Not now -> card dismissed, the agent can propose another one', async () => {
@@ -6808,6 +7024,49 @@ test('notify + mute: a muted member gets no message ring (tab nor push) unless m
   await w.send('c-blair', BLAIR, { type: 'mute.set', space: 'civic', on: false, at: 2 });
   await w.send('c-joachim', JOACHIM, { type: 'post', client_id: 'k5', space: 'civic', thread, text: 'Back' });
   assert.deepEqual(await flush(), ['blair: joachim wrote · Civic'], 'unmuted: rings again');
+});
+
+test('notify: a lead\'s @all rings the participants (mute or not), every member in General; a non-lead\'s is plain text (protocol/everyone.ts)', async () => {
+  const { w, flush } = await notifyWorld();
+  await w.send('c-blair', BLAIR, { type: 'post', client_id: 'k1', space: 'civic', text: 'Look at the sensors' });
+  const thread = Object.keys(w.threads)[0];
+  await w.send('c-joachim', JOACHIM, { type: 'post', client_id: 'k2', space: 'civic', thread, text: 'I can help' });
+  await flush();
+  await w.send('c-joachim', JOACHIM, { type: 'mute.set', space: 'civic', on: true, at: 1 });
+  await w.send('c-blair', BLAIR, { type: 'post', client_id: 'k3', space: 'civic', thread, text: '@all deploy at 5' });
+  assert.deepEqual(await flush(), ['joachim: @all deploy at 5'], 'the participant rings through his mute; Aurore never wrote here');
+  assert.deepEqual(w.threads[thread].mentioned, ['joachim'], '« For me »: counted as mentioned');
+  assert.equal(w.threads[thread].access, undefined, 'opens nothing');
+  await w.send('c-joachim', JOACHIM, { type: 'mute.set', space: 'civic', on: false, at: 2 });
+  await w.send('c-blair', BLAIR, { type: 'mute.set', space: 'civic', on: true, at: 3 });
+  await w.send('c-joachim', JOACHIM, { type: 'post', client_id: 'k4', space: 'civic', thread, text: '@all ping' });
+  assert.deepEqual(await flush(), [], 'not a lead: plain text, Blair\'s mute holds');
+  await w.send('c-blair', BLAIR, { type: 'mute.set', space: 'civic', on: false, at: 4 });
+  // General: every member but the author, muted or not
+  await w.send('c-aurore', { kind: 'human', id: 'aurore' }, { type: 'mute.set', space: 'civic', on: true, at: 5 });
+  w.sent.length = 0;
+  await w.send('c-blair', BLAIR, { type: 'post', client_id: 'g1', space: 'civic', general: true, text: 'Standup now @All' });
+  assert.deepEqual(await flush(), ['aurore: Standup now @All', 'joachim: Standup now @All']);
+  assert.deepEqual(notified(w, 'c-joachim'), [['joachim', 'aurore']], 'the open tabs alert too');
+  await w.send('c-joachim', JOACHIM, { type: 'post', client_id: 'g2', space: 'civic', general: true, text: '@all hi' });
+  assert.deepEqual(await flush(), [], 'General, not a lead: nobody');
+  // a lead's private topic: @all lets nobody in
+  await w.send('c-blair', BLAIR, { type: 'post', client_id: 'p1', space: 'civic', kind: 'topic', private: true, text: 'Secret @all' });
+  const priv = Object.values(w.threads).find((t: any) => t.access)!;
+  assert.deepEqual(priv.access, ['blair']);
+  assert.deepEqual(await flush(), []);
+  // an edit that adds @all rings nobody
+  const m = w.msgs.find(x => x.text === 'Look at the sensors')!;
+  await w.send('c-blair', BLAIR, { type: 'message.edit', client_id: 'e1', thread, msg: m.id, rev: 0, text: 'Look at the sensors @all' });
+  assert.deepEqual(await flush(), []);
+});
+
+test('@all: « All » is refused as a display name and as a new agent', async () => {
+  const w = world(); await connected(w);
+  await w.send('c-joachim', JOACHIM, { type: 'profile.save', client_id: 'p1', name: ' ALL ' });
+  assert.deepEqual(errOf(w, 'c-joachim'), ['bad_name']);
+  await w.send('c-blair', BLAIR, agentInv('all'));
+  assert.deepEqual(errOf(w, 'c-blair'), ['bad_agent']);
 });
 
 test('notify: an agent\'s @mention rings the members it names (mute or not), one per conversation and turn, never on an edit', async () => {
@@ -14145,6 +14404,35 @@ test('self-service space: a validated account with no space yet opens the form; 
   assert.deepEqual(w.spaces.evil.agents, []);
 });
 
+test('self-service space: a global admin with no space (fresh platform, no profile) opens the form and creates; a plain account still cannot', async () => {
+  const w = world();
+  w.admins.add('mallory');
+  await w.send('c-mallory', MALLORY, { type: 'admin.spaces' });
+  const adm = lastOf(w, 'c-mallory', 'admin.spaces');
+  assert.deepEqual([adm.spaces, adm.agents, adm.people], [[], [], []], 'the form, nothing of the platform');
+  await w.send('c-mallory', MALLORY, solo('first', 'mallory'));
+  assert.deepEqual(w.spaces.first.members, ['mallory']);
+  w.admins.delete('mallory'); w.sent.length = 0;
+  await w.send('c-joachim', JOACHIM, { type: 'admin.spaces' });
+  assert.deepEqual(errOf(w, 'c-joachim'), ['forbidden'], 'not validated, not admin, no space');
+});
+
+test('self-service space: « Your name » of a new account (pilot request name offered; typed name kept; never renames a known member)', async () => {
+  const w = world();
+  await w.deps.store.putProfile('mallory', { validated: true });
+  w.pilots.p1 = { pk: 'PILOTS', sk: 'PILOT#p1', id: 'p1', at: 1, status: 'accepted', account: 'mallory', name: 'Mallory Ray', email: 'm@example.org', company: 'Acme', role: 'CTO', teamSize: '1-5', agents: ['hermes'], lang: 'fr' } as any;
+  await w.send('c-mallory', MALLORY, { type: 'admin.spaces' });
+  assert.equal(lastOf(w, 'c-mallory', 'admin.spaces').myName, 'Mallory Ray', 'the pilot request name, while no name is known');
+  await w.send('c-mallory', MALLORY, solo('bad', 'mallory', { myName: 'a@b' }));
+  assert.deepEqual([errOf(w, 'c-mallory'), w.spaces.bad], [['bad_name'], undefined]);
+  await w.send('c-mallory', MALLORY, solo('first', 'mallory', { myName: '  Mallory  R. ' }));
+  assert.equal(w.spaces.first.names?.mallory, 'Mallory R.');
+  await w.send('c-mallory', MALLORY, { type: 'admin.spaces' });
+  assert.equal(lastOf(w, 'c-mallory', 'admin.spaces').myName, undefined, 'a name known: nothing offered');
+  await w.send('c-mallory', MALLORY, solo('second', 'mallory', { myName: 'Other' }));
+  assert.equal(w.spaces.second.names?.mallory, 'Mallory R.', 'a known name is never changed by a space save');
+});
+
 test('space without an agent: humans talk in the Lounge and the Bar, no thread; the first agent attached is the one in charge', async () => {
   const w = world();
   await w.deps.store.putProfile('joachim', { validated: true });
@@ -14510,4 +14798,74 @@ test('platform console, sheets (read only, global admins): an account\'s agents 
   await w.send('c-blair', BLAIR, { type: 'platform.agents', client_id: 'a', user: 'bad id' });
   await w.send('c-blair', BLAIR, { type: 'platform.space', client_id: 's', space: 'nowhere' });
   assert.deepEqual(errOf(w, 'c-blair'), ['bad_frame', 'not_found']);
+});
+
+// ---------------------------------------------------------------- Closed view: closing date and closed.stats
+import { closedStats, mutateThread } from '../src/router.ts';
+import { closedTime, CLOSED_WEEKS } from '../../protocol/closed.ts';
+
+test('closedAt: set when a lead closes, kept through later activity, dropped on reopen', async () => {
+  const w = world(); await connected(w);
+  await w.send('c-blair', BLAIR, { type: 'post', client_id: 'k1', space: 'civic', text: 'Ship it' });
+  const th = Object.keys(w.threads)[0];
+  assert.equal(w.threads[th].closedAt, undefined);
+  await w.send('c-blair', BLAIR, { type: 'action', thread: th, kind: 'done' });
+  const at = w.threads[th].closedAt;
+  assert.equal(w.threads[th].state, 'done');
+  assert.ok(at && at <= w.threads[th].updatedAt && at >= w.threads[th].updatedAt - 1, 'hub time of the closure');
+  const up = to(w, 'c-joachim').filter((f: any) => f.type === 'event' && f.event === 'thread.upserted').at(-1) as any;
+  assert.equal(up.data.closedAt, at, 'public: the members see it');
+  await mutateThread(w.deps, th, { type: 'noop' });                   // later activity (a message, a title…)
+  assert.ok(w.threads[th].updatedAt > at);
+  assert.equal(w.threads[th].closedAt, at, 'not moved by later activity');
+  assert.equal(closedTime(publicThread(w.threads[th])), at);
+  await w.send('c-blair', BLAIR, { type: 'action', thread: th, kind: 'done' }); // closed again: the first date stays
+  assert.equal(w.threads[th].closedAt, at);
+  await w.send('c-blair', BLAIR, { type: 'action', thread: th, kind: 'reopen' });
+  assert.equal('closedAt' in w.threads[th], false, 'reopened: no closing date left');
+  await w.send('c-blair', BLAIR, { type: 'action', thread: th, kind: 'done' });
+  assert.ok(w.threads[th].closedAt > at, 'closed anew: a new date');
+  await w.send('c-blair', BLAIR, { type: 'post', client_id: 'k2', space: 'civic', thread: th, text: 'One more thing' });
+  assert.equal(w.threads[th].state === 'done', false);
+  assert.equal('closedAt' in w.threads[th], false, 'a lead\'s message reopens it: date dropped');
+});
+
+test('closedTime: archive, human closure, agent done, then last activity for an old human closure', () => {
+  const base = { updatedAt: 900 } as const;
+  assert.equal(closedTime({ ...base, state: 'done', closedAt: 500, archived: { by: 'b', at: 700 } }), 700);
+  assert.equal(closedTime({ ...base, state: 'done', closedAt: 500, outcome: { kind: 'done', at: 300 } }), 500);
+  assert.equal(closedTime({ ...base, state: 'calm', outcome: { kind: 'done', at: 300 } }), 300, 'agent done: not the later activity');
+  assert.equal(closedTime({ ...base, state: 'done', outcome: { kind: 'done', at: 300 } }), 300, 'closed before closedAt existed, after a done');
+  assert.equal(closedTime({ ...base, state: 'done' }), 900, 'nothing better than the last activity');
+  assert.equal(closedTime({ ...base, state: 'calm', closedAt: 500 }), 900, 'a stale closedAt off the done state is ignored');
+});
+
+test('closed.stats: closures of the last weeks, readable ones only, with their spend; members only', async () => {
+  const w = world(); await connected(w);
+  for (const [i, text] of ['lead', 'agent', 'archived', 'open', 'private', 'old', 'topic'].entries())
+    await w.send('c-blair', BLAIR, { type: 'post', client_id: `c${i}`, space: 'civic', text });
+  const ids = Object.keys(w.threads);
+  const [lead, agent, archived, open, priv, old, topic] = ids.map(x => w.threads[x]);
+  const DAY = 86_400_000, NOW = (CLOSED_WEEKS + 5) * 7 * DAY;
+  Object.assign(lead, { kind: 'thread', state: 'done', facts: { ...lead.facts, manual: 'done' }, closedAt: NOW - DAY, updatedAt: NOW - 10, usage: { usd: 1.23456 } });
+  Object.assign(agent, { kind: 'thread', state: 'calm', facts: { ...agent.facts, outcome: { kind: 'done', at: NOW - 2 * DAY } }, updatedAt: NOW - 5 });
+  Object.assign(archived, { kind: 'topic', archived: { by: 'blair', at: NOW - 3 * DAY }, updatedAt: NOW - 3 * DAY });
+  Object.assign(open, { kind: 'thread', state: 'calm', updatedAt: NOW - 4 });
+  Object.assign(priv, { kind: 'thread', state: 'done', facts: { ...priv.facts, manual: 'done' }, closedAt: NOW - DAY, updatedAt: NOW - DAY, access: ['blair'] });
+  Object.assign(old, { kind: 'thread', state: 'done', facts: { ...old.facts, manual: 'done' }, closedAt: NOW - 100 * DAY, updatedAt: NOW - 100 * DAY });
+  Object.assign(topic, { kind: 'topic', state: 'done', updatedAt: NOW - 6 });  // a live topic stays in the Lounge
+  const deps = { ...w.deps, now: () => NOW };
+  const got = await closedStats(deps, 'civic', () => true);
+  assert.equal(got.since, NOW - (CLOSED_WEEKS + 1) * 7 * DAY);
+  assert.deepEqual(got.items, [[lead.id, NOW - DAY, 1.2346], [priv.id, NOW - DAY, 0], [agent.id, NOW - 2 * DAY, 0], [archived.id, NOW - 3 * DAY, 0]].sort((a: any, b: any) => b[1] - a[1] || 0));
+  // Through the frame: Joachim does not get Blair's private thread; a non-member is refused.
+  w.sent.length = 0;
+  await w.send('c-joachim', JOACHIM, { type: 'closed.stats', client_id: 'cs1', space: 'civic' });
+  const r = to(w, 'c-joachim').find((f: any) => f.type === 'closed.stats') as any;
+  assert.equal(r.client_id, 'cs1');
+  assert.equal(r.space, 'civic');
+  assert.ok(!r.items.some((x: any) => x[0] === priv.id), 'private conversation of others left out');
+  assert.ok(r.items.some((x: any) => x[0] === lead.id));
+  await w.send('c-m', MALLORY, { type: 'closed.stats', client_id: 'cs2', space: 'civic' });
+  assert.equal((to(w, 'c-m').find((f: any) => f.type === 'error') as any)?.code, 'forbidden');
 });

@@ -37,7 +37,15 @@ Environment variables: `BRIEFLING_PORT`, `BRIEFLING_DATA`, `BRIEFLING_AGENT_CWD`
 folder you started from), `BRIEFLING_UPDATE_CHECK=0` (no update check), `BRIEFLING_AGENT_ALLOW=0` (the agents keep their own permission
 settings; by default the agents it launches may edit files, run commands and call briefling's tools without asking), and for sign-in through an OIDC provider (several people, another machine)
 `BRIEFLING_OIDC_ISSUER`, `BRIEFLING_OIDC_ADMINS`, `BRIEFLING_URL`. Without OIDC the server only listens on 127.0.0.1.
+Content and files are encrypted under a master key (`BRIEFLING_MASTER_KEY` or `--master-key FILE`; by default
+`master.key` in the data folder): keep it apart and back it up, losing it loses the content.
 The source is at https://github.com/briefling/base.
+
+## What it leaves out
+
+Same app as the team hub on AWS, without what needs an AWS service: summaries and the memory auto mode, Web Push, GitHub,
+invitations by e-mail and writing to an agent by mail. Previews need your own TURN server (`BRIEFLING_TURN_URLS`,
+`BRIEFLING_TURN_SECRET`). What changed in each version: *What's new*, at the foot of the app's menu.
 
 ## Licence
 

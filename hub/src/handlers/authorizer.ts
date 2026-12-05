@@ -10,7 +10,7 @@ import { PROTOCOL, AGENT_CODE_RE } from '../../../protocol/frames.ts';
 import { VISITOR_PREFIX, visitorToken } from '../../../protocol/preview.ts';
 
 const WEB = process.env.WEB_CLIENT_ID!;
-const INSTANCES = process.env.INSTANCE_CLIENT_IDS!.split(','); // static instances (infra/app.ts)
+const INSTANCES = process.env.INSTANCE_CLIENT_IDS!.split(',').filter(Boolean); // static instances (infra/app.ts)
 const INSTANCE_SCOPE = process.env.INSTANCE_SCOPE!;
 const TABLE = process.env.TABLE!;
 // Any client of this pool: invited agents' clients are created by the hub at run time. Instances are then held to the
